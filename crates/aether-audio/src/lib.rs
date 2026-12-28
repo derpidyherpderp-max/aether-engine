@@ -3,16 +3,23 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use kira::backend::mock::{MockBackend, MockBackendSettings};
 use kira::backend::Backend;
 use kira::listener::ListenerHandle;
-use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
+use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
 use kira::sound::PlaybackState;
 use kira::track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle};
-use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Tween};
+use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, Tween};
 use thiserror::Error;
+
+const TEST_TONE_SAMPLE_RATE: u32 = 48_000;
+const MIN_DB: f32 = -60.0;
+const MAX_DB: f32 = 6.0;
+const METER_DECAY_RATE: f32 = 6.0;
+const ACTIVE_VOICE_FLOOR: f32 = 0.35;
 
 /// Logical mixer buses routed into Kira's main output track.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -24,6 +31,19 @@ pub enum AudioBus {
 }
 
 impl AudioBus {
+    /// Ordered list of all mixer buses.
+    pub const ALL: [Self; 4] = [Self::Master, Self::Sfx, Self::Music, Self::Ui];
+
+    /// Human-readable display label for mixer strips.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Master => "Master",
+            Self::Sfx => "SFX",
+            Self::Music => "Music",
+            Self::Ui => "UI",
+        }
+    }
+
     fn index(self) -> usize {
         match self {
             Self::Master => 0,
@@ -110,7 +130,7 @@ impl<B: Backend> ActiveMixer<B> {
         self.listener.set_orientation(rotation, tween);
     }
 
-    fn prune_stopped(&mut self) {
+    fn prune_stopped(&mut self) -> Vec<SoundInstanceId> {
         let stopped: Vec<SoundInstanceId> = self
             .sounds
             .iter()
@@ -118,10 +138,24 @@ impl<B: Backend> ActiveMixer<B> {
                 (handle.state() == PlaybackState::Stopped).then_some(*id)
             })
             .collect();
-        for id in stopped {
+        for &id in &stopped {
             self.sounds.remove(&id);
             self.spatial_tracks.remove(&id);
         }
+        stopped
+    }
+
+    fn is_voice_active(&self, id: SoundInstanceId) -> bool {
+        self.sounds
+            .get(&id)
+            .is_some_and(|handle| handle.state() != PlaybackState::Stopped)
+    }
+
+    fn active_voice_count(&self) -> usize {
+        self.sounds
+            .values()
+            .filter(|handle| handle.state() != PlaybackState::Stopped)
+            .count()
     }
 
     fn play_static(
@@ -129,8 +163,8 @@ impl<B: Backend> ActiveMixer<B> {
         id: SoundInstanceId,
         data: StaticSoundData,
         bus: AudioBus,
-    ) -> Result<(), AudioError> {
-        self.prune_stopped();
+    ) -> Result<Vec<SoundInstanceId>, AudioError> {
+        let pruned = self.prune_stopped();
         let handle = match bus {
             AudioBus::Master => self.manager.play(data),
             AudioBus::Sfx => self.sfx_track.play(data),
@@ -139,7 +173,7 @@ impl<B: Backend> ActiveMixer<B> {
         }
         .map_err(|e| AudioError::PlayFailed(e.to_string()))?;
         self.sounds.insert(id, handle);
-        Ok(())
+        Ok(pruned)
     }
 
     fn play_spatial(
@@ -147,8 +181,8 @@ impl<B: Backend> ActiveMixer<B> {
         id: SoundInstanceId,
         data: StaticSoundData,
         position: Vec3,
-    ) -> Result<(), AudioError> {
-        self.prune_stopped();
+    ) -> Result<Vec<SoundInstanceId>, AudioError> {
+        let pruned = self.prune_stopped();
         let mut track = self
             .sfx_track
             .add_spatial_sub_track(&self.listener, position, SpatialTrackBuilder::new())
@@ -158,7 +192,7 @@ impl<B: Backend> ActiveMixer<B> {
             .map_err(|e| AudioError::PlayFailed(e.to_string()))?;
         self.sounds.insert(id, handle);
         self.spatial_tracks.insert(id, track);
-        Ok(())
+        Ok(pruned)
     }
 
     fn update_emitter(&mut self, id: SoundInstanceId, position: Vec3) {
@@ -182,10 +216,14 @@ enum AudioBackend {
     Mock(Box<ActiveMixer<MockBackend>>),
 }
 
-/// High-level Kira audio mixer supporting bus mixing, 3D spatial emitters, and headless fallback.
+/// High-level Kira audio mixer supporting bus mixing, mute/solo, dB controls, metering, 3D spatial emitters, and headless fallback.
 pub struct AudioEngine {
     backend: AudioBackend,
     bus_volumes: [f32; 4],
+    mute: [bool; 4],
+    solo: [bool; 4],
+    meter_levels: [f32; 4],
+    voice_buses: HashMap<SoundInstanceId, AudioBus>,
     listener_position: Vec3,
     listener_rotation: Quat,
     emitter_positions: HashMap<SoundInstanceId, Vec3>,
@@ -242,6 +280,10 @@ impl AudioEngine {
         Self {
             backend,
             bus_volumes: [1.0; 4],
+            mute: [false; 4],
+            solo: [false; 4],
+            meter_levels: [0.0; 4],
+            voice_buses: HashMap::new(),
             listener_position: Vec3::ZERO,
             listener_rotation: Quat::IDENTITY,
             emitter_positions: HashMap::new(),
@@ -254,19 +296,166 @@ impl AudioEngine {
         matches!(self.backend, AudioBackend::Mock(_))
     }
 
-    /// Sets the linear volume multiplier (`>= 0.0`) for `bus`.
+    /// Sets the linear volume multiplier (`>= 0.0`) for `bus` and re-applies effective mixer gains.
     pub fn set_bus_volume(&mut self, bus: AudioBus, linear_volume: f32) {
-        let clamped = linear_volume.max(0.0);
+        let clamped = if linear_volume.is_finite() {
+            linear_volume.max(0.0)
+        } else {
+            0.0
+        };
         self.bus_volumes[bus.index()] = clamped;
-        match &mut self.backend {
-            AudioBackend::Hardware(m) => m.set_bus_volume(bus, clamped),
-            AudioBackend::Mock(m) => m.set_bus_volume(bus, clamped),
-        }
+        self.apply_effective_gains();
     }
 
     /// Returns the last configured linear volume multiplier for `bus`.
     pub fn bus_volume(&self, bus: AudioBus) -> f32 {
         self.bus_volumes[bus.index()]
+    }
+
+    /// Mutes or unmutes `bus` and re-applies effective gains to all Kira tracks.
+    pub fn set_bus_mute(&mut self, bus: AudioBus, muted: bool) {
+        self.mute[bus.index()] = muted;
+        self.apply_effective_gains();
+    }
+
+    /// Returns `true` if `bus` is explicitly muted.
+    pub fn is_bus_muted(&self, bus: AudioBus) -> bool {
+        self.mute[bus.index()]
+    }
+
+    /// Solos or un-solos `bus` and re-applies effective gains to all Kira tracks.
+    pub fn set_bus_solo(&mut self, bus: AudioBus, soloed: bool) {
+        self.solo[bus.index()] = soloed;
+        self.apply_effective_gains();
+    }
+
+    /// Returns `true` if `bus` is explicitly soloed.
+    pub fn is_bus_soloed(&self, bus: AudioBus) -> bool {
+        self.solo[bus.index()]
+    }
+
+    /// Computes the effective linear gain for `bus` after applying mute and solo rules.
+    ///
+    /// Master mute silences every bus. If any non-Master bus is soloed, non-soloed sub-buses
+    /// evaluate to `0.0`.
+    pub fn effective_bus_gain(&self, bus: AudioBus) -> f32 {
+        if self.mute[AudioBus::Master.index()] || self.mute[bus.index()] {
+            return 0.0;
+        }
+        if bus != AudioBus::Master {
+            let any_sub_solo = [AudioBus::Sfx, AudioBus::Music, AudioBus::Ui]
+                .iter()
+                .any(|&b| self.solo[b.index()]);
+            if any_sub_solo && !self.solo[bus.index()] {
+                return 0.0;
+            }
+        }
+        self.bus_volumes[bus.index()]
+    }
+
+    /// Returns the configured volume of `bus` in decibels, clamped to `-60.0..=6.0`.
+    pub fn bus_db(&self, bus: AudioBus) -> f32 {
+        let linear = self.bus_volumes[bus.index()];
+        if linear <= 0.0 {
+            MIN_DB
+        } else {
+            (20.0 * linear.log10()).clamp(MIN_DB, MAX_DB)
+        }
+    }
+
+    /// Sets the volume of `bus` in decibels, clamped to `-60.0..=6.0` (`-60.0` maps to `0.0` linear).
+    pub fn set_bus_db(&mut self, bus: AudioBus, db: f32) {
+        let clamped_db = if db.is_nan() {
+            MIN_DB
+        } else {
+            db.clamp(MIN_DB, MAX_DB)
+        };
+        let linear = if clamped_db <= MIN_DB {
+            0.0
+        } else {
+            10.0f32.powf(clamped_db / 20.0)
+        };
+        self.set_bus_volume(bus, linear);
+    }
+
+    /// Returns the smoothed peak meter level (`0.0..=1.0`) for `bus`.
+    pub fn bus_meter_level(&self, bus: AudioBus) -> f32 {
+        self.meter_levels[bus.index()].clamp(0.0, 1.0)
+    }
+
+    /// Prunes stopped voices, decays meter levels exponentially, and keeps active voices subtly visible.
+    pub fn tick_meters(&mut self, dt: f32) {
+        let pruned = match &mut self.backend {
+            AudioBackend::Hardware(m) => m.prune_stopped(),
+            AudioBackend::Mock(m) => m.prune_stopped(),
+        };
+        self.remove_pruned_ids(&pruned);
+
+        let decay = (-dt.max(0.0) * METER_DECAY_RATE).exp();
+        for level in &mut self.meter_levels {
+            *level *= decay;
+            if *level < 1e-4 {
+                *level = 0.0;
+            }
+        }
+
+        let mut max_sub_level = 0.0f32;
+        for bus in [AudioBus::Sfx, AudioBus::Music, AudioBus::Ui] {
+            if self.active_voices_on_bus(bus) > 0 {
+                let floor = (ACTIVE_VOICE_FLOOR * self.effective_bus_gain(bus).min(1.0)).clamp(0.0, 1.0);
+                let idx = bus.index();
+                self.meter_levels[idx] = self.meter_levels[idx].max(floor);
+                max_sub_level = max_sub_level.max(self.meter_levels[idx]);
+            }
+        }
+
+        if self.active_voice_count() > 0 {
+            let master_gain = self.effective_bus_gain(AudioBus::Master).min(1.0);
+            let master_floor = (ACTIVE_VOICE_FLOOR.max(max_sub_level) * master_gain).clamp(0.0, 1.0);
+            let master_idx = AudioBus::Master.index();
+            self.meter_levels[master_idx] = self.meter_levels[master_idx].max(master_floor);
+        }
+    }
+
+    /// Returns the total number of currently active (non-stopped) sound voices.
+    pub fn active_voice_count(&self) -> usize {
+        match &self.backend {
+            AudioBackend::Hardware(m) => m.active_voice_count(),
+            AudioBackend::Mock(m) => m.active_voice_count(),
+        }
+    }
+
+    /// Returns the number of currently active (non-stopped) sound voices routed directly to `bus`.
+    pub fn active_voices_on_bus(&self, bus: AudioBus) -> usize {
+        self.voice_buses
+            .iter()
+            .filter(|(id, assigned)| {
+                **assigned == bus
+                    && match &self.backend {
+                        AudioBackend::Hardware(m) => m.is_voice_active(**id),
+                        AudioBackend::Mock(m) => m.is_voice_active(**id),
+                    }
+            })
+            .count()
+    }
+
+    /// Synthesizes an in-memory 48 kHz sine envelope tone, plays it on `bus`, and spikes meters.
+    pub fn play_test_tone(
+        &mut self,
+        bus: AudioBus,
+        freq_hz: f32,
+        duration_secs: f32,
+    ) -> Result<SoundInstanceId, AudioError> {
+        let data = build_test_tone(freq_hz, duration_secs);
+        let id = self.alloc_id();
+        let pruned = match &mut self.backend {
+            AudioBackend::Hardware(m) => m.play_static(id, data, bus)?,
+            AudioBackend::Mock(m) => m.play_static(id, data, bus)?,
+        };
+        self.remove_pruned_ids(&pruned);
+        self.voice_buses.insert(id, bus);
+        self.spike_meters(bus, 0.85);
+        Ok(id)
     }
 
     /// Updates the 3D spatial listener world position and orientation.
@@ -294,10 +483,13 @@ impl AudioEngine {
     ) -> Result<SoundInstanceId, AudioError> {
         let data = load_sound_data(path, volume, looping)?;
         let id = self.alloc_id();
-        match &mut self.backend {
+        let pruned = match &mut self.backend {
             AudioBackend::Hardware(m) => m.play_static(id, data, bus)?,
             AudioBackend::Mock(m) => m.play_static(id, data, bus)?,
-        }
+        };
+        self.remove_pruned_ids(&pruned);
+        self.voice_buses.insert(id, bus);
+        self.spike_meters(bus, volume.clamp(0.0, 1.0));
         Ok(id)
     }
 
@@ -311,11 +503,14 @@ impl AudioEngine {
     ) -> Result<SoundInstanceId, AudioError> {
         let data = load_sound_data(path, volume, looping)?;
         let id = self.alloc_id();
-        match &mut self.backend {
+        let pruned = match &mut self.backend {
             AudioBackend::Hardware(m) => m.play_spatial(id, data, position)?,
             AudioBackend::Mock(m) => m.play_spatial(id, data, position)?,
-        }
+        };
+        self.remove_pruned_ids(&pruned);
+        self.voice_buses.insert(id, AudioBus::Sfx);
         self.emitter_positions.insert(id, position);
+        self.spike_meters(AudioBus::Sfx, volume.clamp(0.0, 1.0));
         Ok(id)
     }
 
@@ -337,12 +532,83 @@ impl AudioEngine {
             AudioBackend::Mock(m) => m.stop_all(),
         }
         self.emitter_positions.clear();
+        self.voice_buses.clear();
+        self.meter_levels = [0.0; 4];
+    }
+
+    fn apply_effective_gains(&mut self) {
+        for bus in AudioBus::ALL {
+            let effective = self.effective_bus_gain(bus);
+            match &mut self.backend {
+                AudioBackend::Hardware(m) => m.set_bus_volume(bus, effective),
+                AudioBackend::Mock(m) => m.set_bus_volume(bus, effective),
+            }
+        }
+    }
+
+    fn remove_pruned_ids(&mut self, pruned: &[SoundInstanceId]) {
+        for id in pruned {
+            self.voice_buses.remove(id);
+            self.emitter_positions.remove(id);
+        }
+    }
+
+    fn spike_meters(&mut self, bus: AudioBus, amplitude: f32) {
+        let bus_peak = (amplitude * self.effective_bus_gain(bus)).clamp(0.0, 1.0);
+        let idx = bus.index();
+        self.meter_levels[idx] = self.meter_levels[idx].max(bus_peak);
+
+        let master_peak = if bus == AudioBus::Master {
+            bus_peak
+        } else {
+            (bus_peak * self.effective_bus_gain(AudioBus::Master)).clamp(0.0, 1.0)
+        };
+        let master_idx = AudioBus::Master.index();
+        self.meter_levels[master_idx] = self.meter_levels[master_idx].max(master_peak);
     }
 
     fn alloc_id(&mut self) -> SoundInstanceId {
         let id = SoundInstanceId(self.next_id);
         self.next_id += 1;
         id
+    }
+}
+
+fn build_test_tone(freq_hz: f32, duration_secs: f32) -> StaticSoundData {
+    let safe_freq = if freq_hz.is_finite() {
+        freq_hz.clamp(20.0, 20_000.0)
+    } else {
+        440.0
+    };
+    let safe_dur = if duration_secs.is_finite() {
+        duration_secs.clamp(0.01, 10.0)
+    } else {
+        0.25
+    };
+    let num_frames = ((safe_dur * TEST_TONE_SAMPLE_RATE as f32).round() as usize).max(1);
+    let fade_frames = (num_frames / 10).clamp(1, (TEST_TONE_SAMPLE_RATE as usize) / 100);
+    let mut frames = Vec::with_capacity(num_frames);
+    for i in 0..num_frames {
+        let t = i as f32 / TEST_TONE_SAMPLE_RATE as f32;
+        let attack = if i < fade_frames {
+            i as f32 / fade_frames as f32
+        } else {
+            1.0
+        };
+        let release = if i + fade_frames >= num_frames {
+            (num_frames - 1 - i) as f32 / fade_frames as f32
+        } else {
+            1.0
+        };
+        let env = attack.min(release);
+        let sample = (std::f32::consts::TAU * safe_freq * t).sin() * env * 0.4;
+        frames.push(Frame::from_mono(sample));
+    }
+    StaticSoundData {
+        sample_rate: TEST_TONE_SAMPLE_RATE,
+        frames: Arc::from(frames),
+        settings: StaticSoundSettings::new(),
+        slice: None,
     }
 }
 
@@ -408,9 +674,14 @@ mod tests {
         let mut audio = AudioEngine::new_headless();
         assert!(audio.is_headless());
 
-        for bus in [AudioBus::Master, AudioBus::Sfx, AudioBus::Music, AudioBus::Ui] {
+        for bus in AudioBus::ALL {
             assert_eq!(audio.bus_volume(bus), 1.0);
         }
+        assert_eq!(AudioBus::Master.label(), "Master");
+        assert_eq!(AudioBus::Sfx.label(), "SFX");
+        assert_eq!(AudioBus::Music.label(), "Music");
+        assert_eq!(AudioBus::Ui.label(), "UI");
+
         audio.set_bus_volume(AudioBus::Music, 0.35);
         audio.set_bus_volume(AudioBus::Sfx, -2.0);
         assert!((audio.bus_volume(AudioBus::Music) - 0.35).abs() < 1e-6);
@@ -420,6 +691,101 @@ mod tests {
         let rot = Quat::from_rotation_y(0.5);
         audio.update_listener(pos, rot);
         assert_eq!(audio.listener_pose(), (pos, rot));
+    }
+
+    #[test]
+    fn mute_solo_and_db_controls() {
+        let mut audio = AudioEngine::new_headless();
+        audio.set_bus_volume(AudioBus::Sfx, 0.8);
+        audio.set_bus_volume(AudioBus::Music, 0.6);
+        audio.set_bus_volume(AudioBus::Ui, 0.5);
+
+        // Soloing SFX silences Music and UI while keeping SFX and Master active.
+        audio.set_bus_solo(AudioBus::Sfx, true);
+        assert!(audio.is_bus_soloed(AudioBus::Sfx));
+        assert!((audio.effective_bus_gain(AudioBus::Sfx) - 0.8).abs() < 1e-6);
+        assert_eq!(audio.effective_bus_gain(AudioBus::Music), 0.0);
+        assert_eq!(audio.effective_bus_gain(AudioBus::Ui), 0.0);
+        assert!((audio.effective_bus_gain(AudioBus::Master) - 1.0).abs() < 1e-6);
+
+        // Soloing Music as well allows both SFX and Music.
+        audio.set_bus_solo(AudioBus::Music, true);
+        assert!((audio.effective_bus_gain(AudioBus::Music) - 0.6).abs() < 1e-6);
+        assert_eq!(audio.effective_bus_gain(AudioBus::Ui), 0.0);
+
+        // Bus mute overrides solo.
+        audio.set_bus_mute(AudioBus::Sfx, true);
+        assert!(audio.is_bus_muted(AudioBus::Sfx));
+        assert_eq!(audio.effective_bus_gain(AudioBus::Sfx), 0.0);
+        assert!((audio.effective_bus_gain(AudioBus::Music) - 0.6).abs() < 1e-6);
+
+        // Master mute silences every bus.
+        audio.set_bus_mute(AudioBus::Master, true);
+        for bus in AudioBus::ALL {
+            assert_eq!(audio.effective_bus_gain(bus), 0.0);
+        }
+        audio.set_bus_mute(AudioBus::Master, false);
+        audio.set_bus_mute(AudioBus::Sfx, false);
+        audio.set_bus_solo(AudioBus::Sfx, false);
+        audio.set_bus_solo(AudioBus::Music, false);
+        assert!((audio.effective_bus_gain(AudioBus::Ui) - 0.5).abs() < 1e-6);
+
+        // dB clamping and round-trip.
+        audio.set_bus_db(AudioBus::Music, -60.0);
+        assert_eq!(audio.bus_volume(AudioBus::Music), 0.0);
+        assert_eq!(audio.bus_db(AudioBus::Music), -60.0);
+
+        audio.set_bus_db(AudioBus::Music, -120.0);
+        assert_eq!(audio.bus_volume(AudioBus::Music), 0.0);
+        assert_eq!(audio.bus_db(AudioBus::Music), -60.0);
+
+        audio.set_bus_db(AudioBus::Music, 0.0);
+        assert!((audio.bus_volume(AudioBus::Music) - 1.0).abs() < 1e-5);
+        assert!(audio.bus_db(AudioBus::Music).abs() < 1e-4);
+
+        audio.set_bus_db(AudioBus::Music, 24.0);
+        assert!((audio.bus_db(AudioBus::Music) - 6.0).abs() < 1e-4);
+        assert!((audio.bus_volume(AudioBus::Music) - 10.0f32.powf(6.0 / 20.0)).abs() < 1e-4);
+
+        audio.set_bus_db(AudioBus::Sfx, -6.0);
+        assert!((audio.bus_db(AudioBus::Sfx) + 6.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_tone_meters_and_voice_counts() {
+        let mut audio = AudioEngine::new_headless();
+        assert_eq!(audio.active_voice_count(), 0);
+        assert_eq!(audio.bus_meter_level(AudioBus::Sfx), 0.0);
+
+        let id1 = audio
+            .play_test_tone(AudioBus::Sfx, 440.0, 0.25)
+            .expect("play sfx test tone");
+        let id2 = audio
+            .play_test_tone(AudioBus::Ui, 880.0, 0.25)
+            .expect("play ui test tone");
+        assert_ne!(id1, id2);
+
+        assert_eq!(audio.active_voice_count(), 2);
+        assert_eq!(audio.active_voices_on_bus(AudioBus::Sfx), 1);
+        assert_eq!(audio.active_voices_on_bus(AudioBus::Ui), 1);
+        assert_eq!(audio.active_voices_on_bus(AudioBus::Music), 0);
+
+        let initial_sfx = audio.bus_meter_level(AudioBus::Sfx);
+        let initial_master = audio.bus_meter_level(AudioBus::Master);
+        assert!(initial_sfx > 0.8);
+        assert!(initial_master > 0.8);
+
+        // Decays exponentially while staying above the active-voice floor.
+        audio.tick_meters(0.2);
+        let after_decay = audio.bus_meter_level(AudioBus::Sfx);
+        assert!(after_decay < initial_sfx);
+        assert!(after_decay >= 0.34);
+
+        audio.stop_all();
+        assert_eq!(audio.active_voice_count(), 0);
+        assert_eq!(audio.active_voices_on_bus(AudioBus::Sfx), 0);
+        assert_eq!(audio.bus_meter_level(AudioBus::Sfx), 0.0);
+        assert_eq!(audio.bus_meter_level(AudioBus::Master), 0.0);
     }
 
     #[test]
@@ -441,6 +807,8 @@ mod tests {
             .play_spatial_file(&wav, Vec3::new(2.0, 0.0, -5.0), 0.75, true)
             .expect("play spatial wav");
         assert_ne!(id1, id2);
+        assert_eq!(audio.active_voices_on_bus(AudioBus::Ui), 1);
+        assert_eq!(audio.active_voices_on_bus(AudioBus::Sfx), 1);
 
         audio.update_emitter(id2, Vec3::new(-4.0, 1.0, 3.0));
         assert_eq!(
@@ -450,6 +818,7 @@ mod tests {
 
         audio.stop_all();
         assert!(audio.emitter_positions.is_empty());
+        assert!(audio.voice_buses.is_empty());
 
         let missing = audio.play_file(Path::new("/nonexistent/sound.wav"), AudioBus::Sfx, 1.0, false);
         assert!(matches!(missing, Err(AudioError::LoadFailed { .. })));

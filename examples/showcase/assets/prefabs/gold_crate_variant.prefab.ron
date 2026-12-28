@@ -1,0 +1,50 @@
+(
+    name: "Gold Crate Variant",
+    source_path: Some("prefabs/gold_crate_variant.prefab.ron"),
+    base_prefab: Some("prefabs/physics_crate.prefab.ron"),
+    variant_overrides: {
+        "material.base_color": Color((0.96, 0.72, 0.18, 1.0)),
+        "material.metallic": Float(0.95),
+        "material.roughness": Float(0.2),
+    },
+    entities: [(
+        guid: ("ae74e200-0000-0000-0000-000000009001"),
+        name: "PhysicsCrate",
+        tag: Some(("crate")),
+        active: Some((true)),
+        layer_mask: Some((1)),
+        transform: Some((
+            position: (0.0, 0.0, 0.0),
+            rotation: (0.0, 0.0, 0.0, 1.0),
+            scale: (0.76, 0.76, 0.76),
+        )),
+        global_transform: Some(((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))),
+        mesh_renderer: Some((
+            mesh: Primitive(Cube),
+            material: (
+                base_color: (0.96, 0.72, 0.18, 1.0),
+                metallic: 0.95,
+                roughness: 0.2,
+                emissive: (0.0, 0.0, 0.0),
+                emissive_strength: 0.0,
+                albedo_texture: None,
+            ),
+            cast_shadows: true,
+            visible: true,
+        )),
+        rigid_body_3d: Some((
+            body_type: Dynamic,
+            mass: 2.0,
+            linear_damping: 0.05,
+            angular_damping: 0.12,
+            gravity_scale: 1.0,
+            lock_rotations: false,
+        )),
+        collider_3d: Some((
+            shape: Cuboid((0.5, 0.5, 0.5)),
+            restitution: 0.22,
+            friction: 0.42,
+            is_sensor: false,
+        )),
+    )],
+)

@@ -1,6 +1,7 @@
 //! Aether Engine scene crate: hierarchical ECS scene tree, components, prefabs, RON serialization, undo/redo, PIE snapshots.
 
 pub mod components;
+pub mod prefab_diff;
 pub mod scene;
 pub mod serialization;
 pub mod undo;
@@ -8,9 +9,14 @@ pub mod undo;
 pub use components::{
     Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType, CameraComponent,
     CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc, Collider3DShape,
-    GlobalTransform, Hierarchy, LayerMask, LightComponent, LightKind, MaterialData, MeshRenderer,
-    MeshSource, Name, PrefabInstance, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc,
-    RigidBody3DDesc, Sprite2D, Tag, Transform,
+    GlobalTransform, Hierarchy, LayerMask, Light2D, Light2DKind, LightComponent, LightKind,
+    MaterialData, MeshRenderer, MeshSource, Name, PrefabInstance, PrimitiveKind, RhaiScriptRef,
+    RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, TileDef,
+    Tilemap2D, Transform,
+};
+pub use prefab_diff::{
+    apply_all_overrides_to_prefab, apply_override_to_prefab, compute_prefab_diff,
+    create_prefab_variant, revert_all_prefab_overrides, revert_prefab_field, FieldDiff,
 };
 pub use scene::{Scene, SceneError};
 pub use serialization::{

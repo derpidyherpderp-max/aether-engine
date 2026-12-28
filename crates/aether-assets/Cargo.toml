@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aether-animation.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 gltf.workspace = true

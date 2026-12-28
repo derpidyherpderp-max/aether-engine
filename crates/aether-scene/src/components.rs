@@ -208,6 +208,10 @@ pub struct MaterialData {
     pub emissive: [f32; 3],
     pub emissive_strength: f32,
     pub albedo_texture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader_graph: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_texture: Option<String>,
 }
 
 impl Default for MaterialData {
@@ -219,6 +223,8 @@ impl Default for MaterialData {
             emissive: [0.0, 0.0, 0.0],
             emissive_strength: 1.0,
             albedo_texture: None,
+            shader_graph: None,
+            normal_texture: None,
         }
     }
 }
@@ -242,6 +248,12 @@ const MATERIAL_FIELDS: &[FieldMeta] = &[
         FieldWidget::AssetPath("png,jpg,jpeg,bmp,tga"),
         false,
     ),
+    FieldMeta::new(
+        "shader_graph",
+        FieldWidget::AssetPath("matgraph.ron"),
+        false,
+    ),
+    FieldMeta::new("normal_texture", FieldWidget::AssetPath("png"), false),
 ];
 
 impl Reflect for MaterialData {
@@ -267,6 +279,12 @@ impl Reflect for MaterialData {
             "emissive_strength" => Some(FieldValue::Float(self.emissive_strength)),
             "albedo_texture" => Some(FieldValue::String(
                 self.albedo_texture.clone().unwrap_or_default(),
+            )),
+            "shader_graph" => Some(FieldValue::String(
+                self.shader_graph.clone().unwrap_or_default(),
+            )),
+            "normal_texture" => Some(FieldValue::String(
+                self.normal_texture.clone().unwrap_or_default(),
             )),
             _ => None,
         }
@@ -312,6 +330,20 @@ impl Reflect for MaterialData {
             "albedo_texture" => match value {
                 FieldValue::String(s) => {
                     self.albedo_texture = if s.is_empty() { None } else { Some(s) };
+                    true
+                }
+                _ => false,
+            },
+            "shader_graph" => match value {
+                FieldValue::String(s) => {
+                    self.shader_graph = if s.is_empty() { None } else { Some(s) };
+                    true
+                }
+                _ => false,
+            },
+            "normal_texture" => match value {
+                FieldValue::String(s) => {
+                    self.normal_texture = if s.is_empty() { None } else { Some(s) };
                     true
                 }
                 _ => false,
@@ -919,4 +951,518 @@ pub struct AudioListenerTag;
 pub struct PrefabInstance {
     pub source: String,
     pub overrides: HashMap<String, FieldValue>,
+}
+
+/// Tile palette entry referenced by 1-based tile IDs in [`Tilemap2D`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TileDef {
+    pub name: String,
+    pub color: [f32; 4],
+    pub solid: bool,
+    pub auto_tile_group: Option<u8>,
+}
+
+/// 2D tile grid with 4-bit cardinal auto-tiling (Y-up: N=1, E=2, S=4, W=8) and greedy collider baking.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tilemap2D {
+    pub width: u32,
+    pub height: u32,
+    pub tile_size: f32,
+    pub z_order: i32,
+    pub palette: Vec<TileDef>,
+    pub tiles: Vec<u16>,
+    #[serde(default)]
+    pub auto_tile_masks: Vec<u8>,
+}
+
+impl Default for Tilemap2D {
+    fn default() -> Self {
+        Self::new(16, 16, 1.0)
+    }
+}
+
+impl Tilemap2D {
+    /// Creates an empty tilemap filled with tile ID `0` (Empty) and [`Self::default_palette`].
+    pub fn new(width: u32, height: u32, tile_size: f32) -> Self {
+        let len = (width as usize).saturating_mul(height as usize);
+        Self {
+            width,
+            height,
+            tile_size,
+            z_order: 0,
+            palette: Self::default_palette(),
+            tiles: vec![0; len],
+            auto_tile_masks: vec![0; len],
+        }
+    }
+
+    /// Default 5-entry solid palette where index 0 corresponds to tile ID 1 (`0` is implied Empty).
+    pub fn default_palette() -> Vec<TileDef> {
+        vec![
+            TileDef {
+                name: "Slate Stone".to_string(),
+                color: [0.24, 0.28, 0.36, 1.0],
+                solid: true,
+                auto_tile_group: Some(1),
+            },
+            TileDef {
+                name: "Neon Cyan Trim".to_string(),
+                color: [0.12, 0.80, 0.96, 1.0],
+                solid: true,
+                auto_tile_group: Some(2),
+            },
+            TileDef {
+                name: "Amber Brick".to_string(),
+                color: [0.82, 0.44, 0.16, 1.0],
+                solid: true,
+                auto_tile_group: Some(3),
+            },
+            TileDef {
+                name: "Moss Platform".to_string(),
+                color: [0.26, 0.62, 0.34, 1.0],
+                solid: true,
+                auto_tile_group: Some(4),
+            },
+            TileDef {
+                name: "Hazard Gold".to_string(),
+                color: [0.94, 0.74, 0.14, 1.0],
+                solid: true,
+                auto_tile_group: Some(5),
+            },
+        ]
+    }
+
+    fn cell_index(&self, x: u32, y: u32) -> Option<usize> {
+        if x < self.width && y < self.height {
+            let idx = (y as usize)
+                .checked_mul(self.width as usize)?
+                .checked_add(x as usize)?;
+            (idx < self.tiles.len()).then_some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn tile_def(&self, tile_id: u16) -> Option<&TileDef> {
+        if tile_id == 0 {
+            None
+        } else {
+            self.palette.get((tile_id - 1) as usize)
+        }
+    }
+
+    fn tile_auto_group(&self, x: u32, y: u32) -> Option<u8> {
+        let id = self.get_tile(x, y);
+        self.tile_def(id).and_then(|d| d.auto_tile_group)
+    }
+
+    fn compute_mask(&self, x: u32, y: u32) -> u8 {
+        let Some(group) = self.tile_auto_group(x, y) else {
+            return 0;
+        };
+        let mut mask = 0u8;
+        // Y-up coordinates: N = y + 1, E = x + 1, S = y - 1, W = x - 1.
+        if y + 1 < self.height && self.tile_auto_group(x, y + 1) == Some(group) {
+            mask |= 1;
+        }
+        if x + 1 < self.width && self.tile_auto_group(x + 1, y) == Some(group) {
+            mask |= 2;
+        }
+        if y > 0 && self.tile_auto_group(x, y - 1) == Some(group) {
+            mask |= 4;
+        }
+        if x > 0 && self.tile_auto_group(x - 1, y) == Some(group) {
+            mask |= 8;
+        }
+        mask
+    }
+
+    /// Returns the tile ID at `(x, y)`, or `0` (Empty) if out of bounds.
+    pub fn get_tile(&self, x: u32, y: u32) -> u16 {
+        self.cell_index(x, y).map_or(0, |idx| self.tiles[idx])
+    }
+
+    /// Sets the tile ID at `(x, y)` and recomputes 4-bit auto-tile masks for self and cardinal neighbors.
+    pub fn set_tile(&mut self, x: u32, y: u32, tile_id: u16) {
+        let Some(idx) = self.cell_index(x, y) else {
+            return;
+        };
+        self.tiles[idx] = tile_id;
+
+        if self.auto_tile_masks.len() != self.tiles.len() {
+            self.recompute_auto_tiles();
+            return;
+        }
+
+        self.auto_tile_masks[idx] = self.compute_mask(x, y);
+        if y + 1 < self.height {
+            if let Some(n_idx) = self.cell_index(x, y + 1) {
+                self.auto_tile_masks[n_idx] = self.compute_mask(x, y + 1);
+            }
+        }
+        if x + 1 < self.width {
+            if let Some(e_idx) = self.cell_index(x + 1, y) {
+                self.auto_tile_masks[e_idx] = self.compute_mask(x + 1, y);
+            }
+        }
+        if y > 0 {
+            if let Some(s_idx) = self.cell_index(x, y - 1) {
+                self.auto_tile_masks[s_idx] = self.compute_mask(x, y - 1);
+            }
+        }
+        if x > 0 {
+            if let Some(w_idx) = self.cell_index(x - 1, y) {
+                self.auto_tile_masks[w_idx] = self.compute_mask(x - 1, y);
+            }
+        }
+    }
+
+    /// Recomputes 4-bit cardinal auto-tile masks for every cell in the tilemap.
+    pub fn recompute_auto_tiles(&mut self) {
+        self.auto_tile_masks.resize(self.tiles.len(), 0);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                if let Some(idx) = self.cell_index(x, y) {
+                    self.auto_tile_masks[idx] = self.compute_mask(x, y);
+                }
+            }
+        }
+    }
+
+    /// Flood-fills the 4-connected region starting at `(x, y)` with `tile_id`, returning cells changed.
+    pub fn flood_fill(&mut self, x: u32, y: u32, tile_id: u16) -> usize {
+        if self.cell_index(x, y).is_none() {
+            return 0;
+        }
+        let target = self.get_tile(x, y);
+        if target == tile_id {
+            return 0;
+        }
+
+        let mut stack = vec![(x, y)];
+        let mut changed = 0usize;
+        while let Some((cx, cy)) = stack.pop() {
+            let Some(idx) = self.cell_index(cx, cy) else {
+                continue;
+            };
+            if self.tiles[idx] != target {
+                continue;
+            }
+            self.tiles[idx] = tile_id;
+            changed += 1;
+
+            if cy + 1 < self.height {
+                stack.push((cx, cy + 1));
+            }
+            if cx + 1 < self.width {
+                stack.push((cx + 1, cy));
+            }
+            if cy > 0 {
+                stack.push((cx, cy - 1));
+            }
+            if cx > 0 {
+                stack.push((cx - 1, cy));
+            }
+        }
+
+        if changed > 0 {
+            self.recompute_auto_tiles();
+        }
+        changed
+    }
+
+    fn is_solid_cell(&self, x: u32, y: u32) -> bool {
+        let id = self.get_tile(x, y);
+        self.tile_def(id).is_some_and(|d| d.solid)
+    }
+
+    /// Greedily merges contiguous solid tiles into axis-aligned `(center_local, half_extents)` rectangles.
+    pub fn bake_collider_rects(&self) -> Vec<(Vec2, Vec2)> {
+        if self.width == 0 || self.height == 0 || self.tile_size <= 0.0 {
+            return Vec::new();
+        }
+        let origin_x = -(self.width as f32) * self.tile_size * 0.5;
+        let origin_y = -(self.height as f32) * self.tile_size * 0.5;
+        let mut visited = vec![false; self.tiles.len()];
+        let mut rects = Vec::new();
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let Some(start_idx) = self.cell_index(x, y) else {
+                    continue;
+                };
+                if visited[start_idx] || !self.is_solid_cell(x, y) {
+                    continue;
+                }
+
+                let mut rect_w = 1u32;
+                while x + rect_w < self.width {
+                    let Some(next_idx) = self.cell_index(x + rect_w, y) else {
+                        break;
+                    };
+                    if visited[next_idx] || !self.is_solid_cell(x + rect_w, y) {
+                        break;
+                    }
+                    rect_w += 1;
+                }
+
+                let mut rect_h = 1u32;
+                'expand_h: while y + rect_h < self.height {
+                    for dx in 0..rect_w {
+                        let Some(check_idx) = self.cell_index(x + dx, y + rect_h) else {
+                            break 'expand_h;
+                        };
+                        if visited[check_idx] || !self.is_solid_cell(x + dx, y + rect_h) {
+                            break 'expand_h;
+                        }
+                    }
+                    rect_h += 1;
+                }
+
+                for dy in 0..rect_h {
+                    for dx in 0..rect_w {
+                        if let Some(mark_idx) = self.cell_index(x + dx, y + dy) {
+                            visited[mark_idx] = true;
+                        }
+                    }
+                }
+
+                let center = Vec2::new(
+                    origin_x + (x as f32 + rect_w as f32 * 0.5) * self.tile_size,
+                    origin_y + (y as f32 + rect_h as f32 * 0.5) * self.tile_size,
+                );
+                let half_extents = Vec2::new(
+                    rect_w as f32 * self.tile_size * 0.5,
+                    rect_h as f32 * self.tile_size * 0.5,
+                );
+                rects.push((center, half_extents));
+            }
+        }
+
+        rects
+    }
+
+    /// Converts a local-space position (centered around `(0, 0)`) to tile coordinates `(x, y)`.
+    pub fn world_to_tile(&self, local_pos: Vec2) -> Option<(u32, u32)> {
+        if self.width == 0 || self.height == 0 || self.tile_size <= 0.0 {
+            return None;
+        }
+        let origin_x = -(self.width as f32) * self.tile_size * 0.5;
+        let origin_y = -(self.height as f32) * self.tile_size * 0.5;
+        let gx = ((local_pos.x - origin_x) / self.tile_size).floor();
+        let gy = ((local_pos.y - origin_y) / self.tile_size).floor();
+        if !gx.is_finite() || !gy.is_finite() || gx < 0.0 || gy < 0.0 {
+            return None;
+        }
+        let tx = gx as u32;
+        let ty = gy as u32;
+        (tx < self.width && ty < self.height).then_some((tx, ty))
+    }
+
+    /// Returns the local-space center position of tile `(x, y)` with the tilemap centered at `(0, 0)`.
+    pub fn tile_to_local_center(&self, x: u32, y: u32) -> Vec2 {
+        let origin_x = -(self.width as f32) * self.tile_size * 0.5;
+        let origin_y = -(self.height as f32) * self.tile_size * 0.5;
+        Vec2::new(
+            origin_x + (x as f32 + 0.5) * self.tile_size,
+            origin_y + (y as f32 + 0.5) * self.tile_size,
+        )
+    }
+}
+
+/// 2D illumination mode for [`Light2D`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Light2DKind {
+    #[default]
+    Point,
+    Spot {
+        direction_deg: f32,
+        cone_deg: f32,
+    },
+    Ambient,
+}
+
+/// 2D light source component for point, spot, and ambient 2D lighting.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Light2D {
+    pub kind: Light2DKind,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
+    pub falloff: f32,
+    pub cast_shadows: bool,
+}
+
+impl Default for Light2D {
+    fn default() -> Self {
+        Self {
+            kind: Light2DKind::Point,
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            radius: 6.0,
+            falloff: 1.5,
+            cast_shadows: true,
+        }
+    }
+}
+
+const LIGHT2D_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("color", FieldWidget::ColorRgba, false),
+    FieldMeta::new("intensity", FieldWidget::DragSpeed(0.05), false),
+    FieldMeta::new("radius", FieldWidget::DragSpeed(0.1), false),
+    FieldMeta::new("falloff", FieldWidget::DragSpeed(0.05), false),
+    FieldMeta::new("cast_shadows", FieldWidget::Default, false),
+    FieldMeta::new(
+        "direction_deg",
+        FieldWidget::Slider {
+            min: -180.0,
+            max: 180.0,
+        },
+        false,
+    ),
+    FieldMeta::new(
+        "cone_deg",
+        FieldWidget::Slider {
+            min: 1.0,
+            max: 180.0,
+        },
+        false,
+    ),
+];
+
+impl Reflect for Light2D {
+    fn type_name(&self) -> &'static str {
+        "Light2D"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        LIGHT2D_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "color" => Some(FieldValue::Color([
+                self.color[0],
+                self.color[1],
+                self.color[2],
+                1.0,
+            ])),
+            "intensity" => Some(FieldValue::Float(self.intensity)),
+            "radius" => Some(FieldValue::Float(self.radius)),
+            "falloff" => Some(FieldValue::Float(self.falloff)),
+            "cast_shadows" => Some(FieldValue::Bool(self.cast_shadows)),
+            "direction_deg" => match self.kind {
+                Light2DKind::Spot { direction_deg, .. } => Some(FieldValue::Float(direction_deg)),
+                _ => None,
+            },
+            "cone_deg" => match self.kind {
+                Light2DKind::Spot { cone_deg, .. } => Some(FieldValue::Float(cone_deg)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "color" => match value.as_color() {
+                Some(c) => {
+                    self.color = [c[0], c[1], c[2]];
+                    true
+                }
+                None => false,
+            },
+            "intensity" => match value {
+                FieldValue::Float(v) => {
+                    self.intensity = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "radius" => match value {
+                FieldValue::Float(v) => {
+                    self.radius = v.max(0.01);
+                    true
+                }
+                _ => false,
+            },
+            "falloff" => match value {
+                FieldValue::Float(v) => {
+                    self.falloff = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "cast_shadows" => match value {
+                FieldValue::Bool(v) => {
+                    self.cast_shadows = v;
+                    true
+                }
+                _ => false,
+            },
+            "direction_deg" => match (&mut self.kind, value) {
+                (Light2DKind::Spot { direction_deg, .. }, FieldValue::Float(v)) => {
+                    *direction_deg = v.clamp(-180.0, 180.0);
+                    true
+                }
+                _ => false,
+            },
+            "cone_deg" => match (&mut self.kind, value) {
+                (Light2DKind::Spot { cone_deg, .. }, FieldValue::Float(v)) => {
+                    *cone_deg = v.clamp(1.0, 180.0);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Skeletal mesh instance referencing a skeleton asset, optional animation controller, and cached skinning matrices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkinnedMesh {
+    pub skeleton_asset: String,
+    pub animator_asset: Option<String>,
+    pub active_clip: Option<String>,
+    pub speed: f32,
+    pub playing: bool,
+    #[serde(default)]
+    pub blend_param: f32,
+    #[serde(skip)]
+    pub bone_matrices: Vec<Mat4>,
+}
+
+impl Default for SkinnedMesh {
+    fn default() -> Self {
+        Self {
+            skeleton_asset: String::new(),
+            animator_asset: None,
+            active_clip: None,
+            speed: 1.0,
+            playing: true,
+            blend_param: 0.0,
+            bone_matrices: Vec::new(),
+        }
+    }
+}
+
+/// Reference to a timeline/sequencer asset played by an entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SequencePlayerRef {
+    pub path: String,
+    pub playing: bool,
+    pub looping: bool,
+    pub time: f32,
+}
+
+impl Default for SequencePlayerRef {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            playing: true,
+            looping: true,
+            time: 0.0,
+        }
+    }
 }

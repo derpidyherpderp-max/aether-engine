@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 use crate::error::AssetError;
 use crate::mesh::{load_gltf, load_obj, MeshData};
+use crate::skinning::{
+    create_rigged_biped, load_gltf_rigged, RiggedModelData, BUILTIN_RIGGED_BIPED,
+};
 use crate::texture::{load_texture, TextureData};
 
 /// Persistent GUID assigned to each asset via its `.meta` sidecar file.
@@ -47,6 +50,10 @@ pub enum AssetKind {
     Blueprint,
     Script,
     Material,
+    MaterialGraph,
+    Animation,
+    Sequence,
+    Tilemap,
     Audio,
     Unknown,
 }
@@ -60,6 +67,7 @@ impl AssetKind {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
 
+        // Check compound `.ron` suffixes before any single-extension fallback.
         if lower_name.ends_with(".aether.ron") {
             return Self::Scene;
         }
@@ -69,8 +77,20 @@ impl AssetKind {
         if lower_name.ends_with(".bp.ron") {
             return Self::Blueprint;
         }
+        if lower_name.ends_with(".matgraph.ron") {
+            return Self::MaterialGraph;
+        }
         if lower_name.ends_with(".mat.ron") {
             return Self::Material;
+        }
+        if lower_name.ends_with(".anim.ron") {
+            return Self::Animation;
+        }
+        if lower_name.ends_with(".seq.ron") {
+            return Self::Sequence;
+        }
+        if lower_name.ends_with(".tilemap.ron") {
+            return Self::Tilemap;
         }
 
         let ext = path
@@ -110,6 +130,8 @@ pub struct AssetServer {
     entries: Vec<AssetEntry>,
     mesh_cache: HashMap<PathBuf, Arc<MeshData>>,
     texture_cache: HashMap<(PathBuf, bool), Arc<TextureData>>,
+    rigged_cache: HashMap<PathBuf, Arc<RiggedModelData>>,
+    builtin_rigged_biped: Option<Arc<RiggedModelData>>,
 }
 
 impl AssetServer {
@@ -120,6 +142,8 @@ impl AssetServer {
             entries: Vec::new(),
             mesh_cache: HashMap::new(),
             texture_cache: HashMap::new(),
+            rigged_cache: HashMap::new(),
+            builtin_rigged_biped: None,
         }
     }
 
@@ -228,6 +252,50 @@ impl AssetServer {
         Ok(arc)
     }
 
+    /// Returns the cached built-in stylized rigged biped model.
+    pub fn load_rigged_biped(&mut self) -> Arc<RiggedModelData> {
+        if let Some(cached) = &self.builtin_rigged_biped {
+            return Arc::clone(cached);
+        }
+        let arc = Arc::new(create_rigged_biped());
+        self.builtin_rigged_biped = Some(Arc::clone(&arc));
+        arc
+    }
+
+    /// Loads (or retrieves from cache) a rigged model from `"builtin://rigged_biped"`, `.gltf`, or `.glb`.
+    pub fn load_rigged_model(
+        &mut self,
+        rel_or_abs: &str,
+    ) -> Result<Arc<RiggedModelData>, AssetError> {
+        if rel_or_abs == BUILTIN_RIGGED_BIPED {
+            return Ok(self.load_rigged_biped());
+        }
+
+        let path = self.resolve_path(rel_or_abs);
+        if let Some(cached) = self.rigged_cache.get(&path) {
+            return Ok(Arc::clone(cached));
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let model = match ext.as_str() {
+            "gltf" | "glb" => load_gltf_rigged(&path)?,
+            _ => {
+                return Err(AssetError::InvalidData(format!(
+                    "unsupported rigged model extension for '{}'",
+                    path.display()
+                )));
+            }
+        };
+
+        let arc = Arc::new(model);
+        self.rigged_cache.insert(path, Arc::clone(&arc));
+        Ok(arc)
+    }
+
     /// Loads (or retrieves from cache) a texture as RGBA8 pixel data.
     pub fn load_texture(
         &mut self,
@@ -245,7 +313,7 @@ impl AssetServer {
         Ok(tex)
     }
 
-    /// Removes cached mesh and texture entries associated with `path`.
+    /// Removes cached mesh, rigged model, and texture entries associated with `path`.
     pub fn invalidate(&mut self, path: &Path) {
         let canonical = fs::canonicalize(path).ok();
         let matches = |candidate: &Path| {
@@ -256,6 +324,7 @@ impl AssetServer {
         };
 
         self.mesh_cache.retain(|k, _| !matches(k));
+        self.rigged_cache.retain(|k, _| !matches(k));
         self.texture_cache.retain(|(k, _), _| !matches(k));
     }
 }

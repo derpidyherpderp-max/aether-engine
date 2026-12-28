@@ -1,0 +1,31 @@
+(
+    name: "DemoBipedAnimator",
+    default_state: "Locomotion",
+    states: [
+        (
+            name: "Locomotion",
+            source: Blend1D((
+                param: "speed",
+                entries: [(threshold: 0.0, clip: "Idle"), (threshold: 1.0, clip: "Walk")],
+            )),
+            speed: 1.0,
+            transitions: [
+                (to: "Wave", duration: 0.25, conditions: [BoolEq("wave", true)]),
+            ],
+        ),
+        (
+            name: "Wave",
+            source: Clip("Wave"),
+            speed: 1.0,
+            transitions: [
+                (to: "Locomotion", duration: 0.25, conditions: [BoolEq("wave", false)]),
+            ],
+        ),
+    ],
+    float_params: {
+        "speed": 0.0,
+    },
+    bool_params: {
+        "wave": false,
+    },
+)

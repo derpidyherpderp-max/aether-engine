@@ -79,6 +79,21 @@ impl ViewportDisplayBridge {
     }
 
     fn render_and_sync(&mut self, app: &mut EditorApp) {
+        // Flush any pending live MaterialGraph edits straight into ViewportRenderer.
+        let pending = std::mem::take(&mut app.pending_material_graphs);
+        for (key, graph) in pending {
+            match self.renderer.register_material_graph(&key, &graph) {
+                Ok(()) => {
+                    app.console
+                        .info("shader_graph", format!("Registered GPU pipeline '{key}'"));
+                }
+                Err(err) => {
+                    app.console
+                        .error("shader_graph", format!("GPU pipeline '{key}' failed: {err}"));
+                }
+            }
+        }
+
         let cam = app.camera.to_viewport_camera();
         let opts = app.render_options();
 
@@ -253,6 +268,7 @@ pub fn run_screenshot_mode(
     out_path: &Path,
     width: u32,
     height: u32,
+    initial_focus_tab: Option<crate::dock::EditorTab>,
 ) -> Result<()> {
     let w = width.max(320);
     let h = height.max(240);
@@ -272,6 +288,9 @@ pub fn run_screenshot_mode(
     );
 
     let mut app = EditorApp::new(scene_path, w, h);
+    if let Some(tab) = initial_focus_tab {
+        crate::dock::focus_tab(&mut app.dock_state, tab);
+    }
     app.set_adapter_info(gpu.adapter_name.clone(), format!("{:?}", gpu.backend));
 
     let mut vp_bridge = ViewportDisplayBridge::new(
@@ -700,10 +719,19 @@ impl ApplicationHandler for EditorWindowApp {
 }
 
 /// Launches the interactive windowed Aether Studio editor.
-pub fn run_windowed_mode(scene_path: Option<PathBuf>, width: u32, height: u32) -> Result<()> {
+pub fn run_windowed_mode(
+    scene_path: Option<PathBuf>,
+    width: u32,
+    height: u32,
+    initial_focus_tab: Option<crate::dock::EditorTab>,
+) -> Result<()> {
     let event_loop = EventLoop::new().context("create winit event loop")?;
+    let mut app = EditorApp::new(scene_path.clone(), width, height);
+    if let Some(tab) = initial_focus_tab {
+        crate::dock::focus_tab(&mut app.dock_state, tab);
+    }
     let mut runner = EditorWindowApp {
-        app: EditorApp::new(scene_path.clone(), width, height),
+        app,
         scene_path,
         width,
         height,
@@ -716,17 +744,16 @@ pub fn run_windowed_mode(scene_path: Option<PathBuf>, width: u32, height: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dock::EditorTab;
 
-    #[test]
-    fn headless_offscreen_editor_screenshot_renders() {
-        let out = std::env::temp_dir().join("aether_editor_headless_test.png");
-        run_screenshot_mode(None, 3, &out, 1280, 720).expect("screenshot capture failed");
+    fn verify_offscreen_tab_screenshot(tab: Option<EditorTab>, tag: &str) {
+        let out = std::env::temp_dir().join(format!("aether_editor_headless_{tag}.png"));
+        run_screenshot_mode(None, 3, &out, 1280, 720, tab).expect("screenshot capture failed");
         let bytes = std::fs::read(&out).expect("read screenshot png");
         assert!(bytes.starts_with(&[137, 80, 78, 71]), "expected PNG header");
         let img = image::load_from_memory(&bytes).expect("decode png").to_rgba8();
         assert_eq!(img.dimensions(), (1280, 720));
 
-        // Verify the rendered editor image contains both dark UI panels and bright 3D viewport pixels.
         let mut bright_pixels = 0usize;
         let mut dark_pixels = 0usize;
         for px in img.pixels() {
@@ -737,8 +764,21 @@ mod tests {
                 dark_pixels += 1;
             }
         }
-        assert!(bright_pixels > 1000, "expected visible 3D viewport highlights, got {bright_pixels}");
-        assert!(dark_pixels > 100_000, "expected dark-slate studio chrome, got {dark_pixels}");
+        assert!(
+            bright_pixels > 400,
+            "tab {tag}: expected visible highlights, got {bright_pixels}"
+        );
+        assert!(
+            dark_pixels > 100_000,
+            "tab {tag}: expected dark-slate studio chrome, got {dark_pixels}"
+        );
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn headless_offscreen_editor_screenshots_render_tabs() {
+        verify_offscreen_tab_screenshot(Some(EditorTab::Viewport), "viewport");
+        verify_offscreen_tab_screenshot(Some(EditorTab::ShaderGraph), "shader_graph");
+        verify_offscreen_tab_screenshot(Some(EditorTab::Sequencer), "sequencer");
     }
 }

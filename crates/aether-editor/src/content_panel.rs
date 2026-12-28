@@ -18,6 +18,10 @@ fn kind_badge(kind: AssetKind) -> (&'static str, Color32) {
         AssetKind::Mesh => ("MESH", theme::ACCENT_AMBER),
         AssetKind::Texture => ("TEX", theme::ACCENT_MAGENTA),
         AssetKind::Material => ("MAT", theme::ACCENT_TEAL),
+        AssetKind::MaterialGraph => ("SHADER", Color32::from_rgb(0xC0, 0x84, 0xFC)),
+        AssetKind::Animation => ("ANIM", Color32::from_rgb(0xFB, 0xBF, 0x24)),
+        AssetKind::Sequence => ("SEQ", Color32::from_rgb(0xFB, 0x92, 0x3C)),
+        AssetKind::Tilemap => ("TMAP", Color32::from_rgb(0x34, 0xD3, 0x99)),
         AssetKind::Audio => ("AUDIO", Color32::from_rgb(0xFB, 0x71, 0x85)),
         AssetKind::Unknown => ("FILE", theme::TEXT_DIM),
     }
@@ -28,13 +32,16 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut open_scene: Option<PathBuf> = None;
     let mut open_bp: Option<String> = None;
     let mut open_script: Option<String> = None;
+    let mut open_matgraph: Option<String> = None;
+    let mut open_seq: Option<String> = None;
+    let mut open_tilemap = false;
     let mut spawn_prefab: Option<String> = None;
     let mut spawn_mesh: Option<String> = None;
     let mut rescan = false;
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_sized(
-            egui::vec2(180.0, 22.0),
+            egui::vec2(170.0, 22.0),
             TextEdit::singleline(&mut app.content_state.search).hint_text("Search assets..."),
         );
         if ui.button("↻ Rescan").clicked() {
@@ -45,6 +52,10 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             (None, "All"),
             (Some(AssetKind::Scene), "Scenes"),
             (Some(AssetKind::Prefab), "Prefabs"),
+            (Some(AssetKind::MaterialGraph), "Shaders"),
+            (Some(AssetKind::Sequence), "Sequences"),
+            (Some(AssetKind::Animation), "Anims"),
+            (Some(AssetKind::Tilemap), "Tilemaps"),
             (Some(AssetKind::Blueprint), "Blueprints"),
             (Some(AssetKind::Script), "Scripts"),
             (Some(AssetKind::Mesh), "Meshes"),
@@ -66,7 +77,10 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     if rescan {
         match app.assets.scan() {
-            Ok(n) => app.console.info("assets", format!("Rescanned {n} asset(s)")),
+            Ok(n) => {
+                app.failed_rigged_assets.clear();
+                app.console.info("assets", format!("Rescanned {n} asset(s)"));
+            }
             Err(e) => app.console.warn("assets", format!("Scan error: {e}")),
         }
     }
@@ -140,12 +154,15 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 if entries.is_empty() {
                     ui.add_space(24.0);
                     ui.label(
-                        RichText::new("No indexed assets match filter. Built-in demo scenes, Blueprints & Rhai scripts remain available.")
+                        RichText::new("No indexed assets match filter. Built-in demo scenes, Shader Graphs, Blueprints & Rhai scripts remain available.")
                             .color(theme::TEXT_DIM)
                             .size(11.5),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
+                        if ui.button("Open Shader Graph").clicked() {
+                            open_matgraph = Some("materials/plasma_energy.matgraph.ron".to_string());
+                        }
                         if ui.button("Open Blueprint Demo").clicked() {
                             open_bp = Some("blueprints/spin_and_bob.bp.ron".to_string());
                         }
@@ -201,6 +218,15 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         AssetKind::Scene if ui.small_button("Open").clicked() => {
                                             open_scene = Some(entry.abs_path.clone());
                                         }
+                                        AssetKind::MaterialGraph if ui.small_button("Edit").clicked() => {
+                                            open_matgraph = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::Sequence if ui.small_button("Edit").clicked() => {
+                                            open_seq = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::Tilemap if ui.small_button("Edit").clicked() => {
+                                            open_tilemap = true;
+                                        }
                                         AssetKind::Blueprint if ui.small_button("Edit").clicked() => {
                                             open_bp = Some(entry.rel_path.clone());
                                         }
@@ -226,6 +252,9 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                         if card_resp.double_clicked() {
                             match entry.kind {
                                 AssetKind::Scene => open_scene = Some(entry.abs_path.clone()),
+                                AssetKind::MaterialGraph => open_matgraph = Some(entry.rel_path.clone()),
+                                AssetKind::Sequence => open_seq = Some(entry.rel_path.clone()),
+                                AssetKind::Tilemap => open_tilemap = true,
                                 AssetKind::Blueprint => open_bp = Some(entry.rel_path.clone()),
                                 AssetKind::Script => open_script = Some(entry.rel_path.clone()),
                                 AssetKind::Prefab => spawn_prefab = Some(entry.rel_path.clone()),
@@ -240,6 +269,15 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     if let Some(p) = open_scene {
         app.load_scene_file(&p);
+    }
+    if let Some(p) = open_matgraph {
+        app.open_material_graph(&p);
+    }
+    if let Some(p) = open_seq {
+        app.open_sequence(&p);
+    }
+    if open_tilemap {
+        crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Tilemap);
     }
     if let Some(p) = open_bp {
         app.open_blueprint(&p);

@@ -1,0 +1,979 @@
+(
+    name: "Plasma Energy",
+    nodes: [
+        (
+            id: (1),
+            kind: Uv,
+            position: (
+                -760.0,
+                -140.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (2),
+                    name: "Uv",
+                    pin_type: Vec2,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (3),
+            kind: Time,
+            position: (
+                -760.0,
+                20.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (4),
+                    name: "Time",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (5),
+            kind: UvScroll(
+                speed: (
+                    0.18,
+                    -0.11,
+                ),
+            ),
+            position: (
+                -540.0,
+                -100.0,
+            ),
+            inputs: [
+                (
+                    id: (6),
+                    name: "Uv",
+                    pin_type: Vec2,
+                    direction: Input,
+                ),
+                (
+                    id: (7),
+                    name: "Time",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (8),
+                    name: "Uv",
+                    pin_type: Vec2,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (9),
+            kind: Noise2D(
+                scale: 4.5,
+            ),
+            position: (
+                -320.0,
+                -100.0,
+            ),
+            inputs: [
+                (
+                    id: (10),
+                    name: "Uv",
+                    pin_type: Vec2,
+                    direction: Input,
+                ),
+                (
+                    id: (11),
+                    name: "Scale",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (12),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (13),
+            kind: ConstFloat(0.45),
+            position: (
+                -540.0,
+                80.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (14),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (15),
+            kind: Mul,
+            position: (
+                -320.0,
+                80.0,
+            ),
+            inputs: [
+                (
+                    id: (16),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (17),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (18),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (19),
+            kind: Add,
+            position: (
+                -120.0,
+                -40.0,
+            ),
+            inputs: [
+                (
+                    id: (20),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (21),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (22),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (23),
+            kind: ConstFloat(6.2831855),
+            position: (
+                -320.0,
+                210.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (24),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (25),
+            kind: Mul,
+            position: (
+                70.0,
+                -20.0,
+            ),
+            inputs: [
+                (
+                    id: (26),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (27),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (28),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (29),
+            kind: Sin,
+            position: (
+                250.0,
+                -20.0,
+            ),
+            inputs: [
+                (
+                    id: (30),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (31),
+                    name: "Out",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (32),
+            kind: ConstFloat(0.5),
+            position: (
+                250.0,
+                110.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (33),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (34),
+            kind: Mul,
+            position: (
+                430.0,
+                20.0,
+            ),
+            inputs: [
+                (
+                    id: (35),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (36),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (37),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (38),
+            kind: Add,
+            position: (
+                600.0,
+                20.0,
+            ),
+            inputs: [
+                (
+                    id: (39),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (40),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (41),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (42),
+            kind: ConstFloat(0.18),
+            position: (
+                600.0,
+                150.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (43),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (44),
+            kind: ConstFloat(0.84),
+            position: (
+                600.0,
+                250.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (45),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (46),
+            kind: Smoothstep,
+            position: (
+                780.0,
+                80.0,
+            ),
+            inputs: [
+                (
+                    id: (47),
+                    name: "Edge0",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+                (
+                    id: (48),
+                    name: "Edge1",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+                (
+                    id: (49),
+                    name: "X",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (50),
+                    name: "Out",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (51),
+            kind: ConstColor((
+                0.04,
+                0.92,
+                1.0,
+                1.0,
+            )),
+            position: (
+                780.0,
+                -180.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (52),
+                    name: "Color",
+                    pin_type: Vec4,
+                    direction: Output,
+                ),
+                (
+                    id: (53),
+                    name: "Rgb",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+                (
+                    id: (54),
+                    name: "Alpha",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (55),
+            kind: ConstColor((
+                1.0,
+                0.12,
+                0.86,
+                1.0,
+            )),
+            position: (
+                780.0,
+                -50.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (56),
+                    name: "Color",
+                    pin_type: Vec4,
+                    direction: Output,
+                ),
+                (
+                    id: (57),
+                    name: "Rgb",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+                (
+                    id: (58),
+                    name: "Alpha",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (59),
+            kind: Lerp,
+            position: (
+                980.0,
+                -80.0,
+            ),
+            inputs: [
+                (
+                    id: (60),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (61),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (62),
+                    name: "T",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (63),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (64),
+            kind: Fresnel(
+                power: 2.6,
+            ),
+            position: (
+                780.0,
+                260.0,
+            ),
+            inputs: [
+                (
+                    id: (65),
+                    name: "Normal",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (66),
+                    name: "ViewDir",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (67),
+                    name: "Power",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (68),
+                    name: "Factor",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (69),
+            kind: ConstFloat(3.4),
+            position: (
+                780.0,
+                410.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (70),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (71),
+            kind: Mul,
+            position: (
+                980.0,
+                280.0,
+            ),
+            inputs: [
+                (
+                    id: (72),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (73),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (74),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (75),
+            kind: ConstFloat(1.35),
+            position: (
+                980.0,
+                140.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (76),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (77),
+            kind: Add,
+            position: (
+                1160.0,
+                200.0,
+            ),
+            inputs: [
+                (
+                    id: (78),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (79),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (80),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (81),
+            kind: Mul,
+            position: (
+                1340.0,
+                80.0,
+            ),
+            inputs: [
+                (
+                    id: (82),
+                    name: "A",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (83),
+                    name: "B",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+            ],
+            outputs: [
+                (
+                    id: (84),
+                    name: "Out",
+                    pin_type: Vec3,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (85),
+            kind: ConstFloat(0.25),
+            position: (
+                1160.0,
+                -180.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (86),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (87),
+            kind: ConstFloat(0.18),
+            position: (
+                1160.0,
+                -70.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (88),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (89),
+            kind: ConstFloat(1.0),
+            position: (
+                1160.0,
+                320.0,
+            ),
+            inputs: [],
+            outputs: [
+                (
+                    id: (90),
+                    name: "Value",
+                    pin_type: Float,
+                    direction: Output,
+                ),
+            ],
+        ),
+        (
+            id: (91),
+            kind: PbrOutput,
+            position: (
+                1540.0,
+                -40.0,
+            ),
+            inputs: [
+                (
+                    id: (92),
+                    name: "BaseColor",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (93),
+                    name: "Metallic",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+                (
+                    id: (94),
+                    name: "Roughness",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+                (
+                    id: (95),
+                    name: "Emissive",
+                    pin_type: Vec3,
+                    direction: Input,
+                ),
+                (
+                    id: (96),
+                    name: "Alpha",
+                    pin_type: Float,
+                    direction: Input,
+                ),
+            ],
+            outputs: [],
+        ),
+    ],
+    edges: [
+        (
+            id: (97),
+            from_node: (1),
+            from_pin: (2),
+            to_node: (5),
+            to_pin: (6),
+        ),
+        (
+            id: (98),
+            from_node: (3),
+            from_pin: (4),
+            to_node: (5),
+            to_pin: (7),
+        ),
+        (
+            id: (99),
+            from_node: (5),
+            from_pin: (8),
+            to_node: (9),
+            to_pin: (10),
+        ),
+        (
+            id: (100),
+            from_node: (3),
+            from_pin: (4),
+            to_node: (15),
+            to_pin: (16),
+        ),
+        (
+            id: (101),
+            from_node: (13),
+            from_pin: (14),
+            to_node: (15),
+            to_pin: (17),
+        ),
+        (
+            id: (102),
+            from_node: (9),
+            from_pin: (12),
+            to_node: (19),
+            to_pin: (20),
+        ),
+        (
+            id: (103),
+            from_node: (15),
+            from_pin: (18),
+            to_node: (19),
+            to_pin: (21),
+        ),
+        (
+            id: (104),
+            from_node: (19),
+            from_pin: (22),
+            to_node: (25),
+            to_pin: (26),
+        ),
+        (
+            id: (105),
+            from_node: (23),
+            from_pin: (24),
+            to_node: (25),
+            to_pin: (27),
+        ),
+        (
+            id: (106),
+            from_node: (25),
+            from_pin: (28),
+            to_node: (29),
+            to_pin: (30),
+        ),
+        (
+            id: (107),
+            from_node: (29),
+            from_pin: (31),
+            to_node: (34),
+            to_pin: (35),
+        ),
+        (
+            id: (108),
+            from_node: (32),
+            from_pin: (33),
+            to_node: (34),
+            to_pin: (36),
+        ),
+        (
+            id: (109),
+            from_node: (34),
+            from_pin: (37),
+            to_node: (38),
+            to_pin: (39),
+        ),
+        (
+            id: (110),
+            from_node: (32),
+            from_pin: (33),
+            to_node: (38),
+            to_pin: (40),
+        ),
+        (
+            id: (111),
+            from_node: (42),
+            from_pin: (43),
+            to_node: (46),
+            to_pin: (47),
+        ),
+        (
+            id: (112),
+            from_node: (44),
+            from_pin: (45),
+            to_node: (46),
+            to_pin: (48),
+        ),
+        (
+            id: (113),
+            from_node: (38),
+            from_pin: (41),
+            to_node: (46),
+            to_pin: (49),
+        ),
+        (
+            id: (114),
+            from_node: (51),
+            from_pin: (53),
+            to_node: (59),
+            to_pin: (60),
+        ),
+        (
+            id: (115),
+            from_node: (55),
+            from_pin: (57),
+            to_node: (59),
+            to_pin: (61),
+        ),
+        (
+            id: (116),
+            from_node: (46),
+            from_pin: (50),
+            to_node: (59),
+            to_pin: (62),
+        ),
+        (
+            id: (117),
+            from_node: (64),
+            from_pin: (68),
+            to_node: (71),
+            to_pin: (72),
+        ),
+        (
+            id: (118),
+            from_node: (69),
+            from_pin: (70),
+            to_node: (71),
+            to_pin: (73),
+        ),
+        (
+            id: (119),
+            from_node: (75),
+            from_pin: (76),
+            to_node: (77),
+            to_pin: (78),
+        ),
+        (
+            id: (120),
+            from_node: (71),
+            from_pin: (74),
+            to_node: (77),
+            to_pin: (79),
+        ),
+        (
+            id: (121),
+            from_node: (59),
+            from_pin: (63),
+            to_node: (81),
+            to_pin: (82),
+        ),
+        (
+            id: (122),
+            from_node: (77),
+            from_pin: (80),
+            to_node: (81),
+            to_pin: (83),
+        ),
+        (
+            id: (123),
+            from_node: (59),
+            from_pin: (63),
+            to_node: (91),
+            to_pin: (92),
+        ),
+        (
+            id: (124),
+            from_node: (85),
+            from_pin: (86),
+            to_node: (91),
+            to_pin: (93),
+        ),
+        (
+            id: (125),
+            from_node: (87),
+            from_pin: (88),
+            to_node: (91),
+            to_pin: (94),
+        ),
+        (
+            id: (126),
+            from_node: (81),
+            from_pin: (84),
+            to_node: (91),
+            to_pin: (95),
+        ),
+        (
+            id: (127),
+            from_node: (89),
+            from_pin: (90),
+            to_node: (91),
+            to_pin: (96),
+        ),
+    ],
+    next_id: 128,
+)

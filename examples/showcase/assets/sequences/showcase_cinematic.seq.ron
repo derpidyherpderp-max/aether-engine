@@ -1,0 +1,81 @@
+(
+    name: "Demo Showcase",
+    duration: 6.0,
+    fps: 30.0,
+    looping: true,
+    tracks: [
+        (
+            id: 1,
+            target_guid: ("ae74e200-0000-0000-0000-000000001081"),
+            target_name: "Key Light",
+            property: LightIntensity,
+            muted: false,
+            keyframes: [
+                (time: 0.0, value: Float(2.2), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+                (time: 2.0, value: Float(4.2), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+                (time: 4.0, value: Float(1.8), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+                (time: 6.0, value: Float(2.2), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+            ],
+        ),
+        (
+            id: 2,
+            target_guid: ("ae74e200-0000-0000-0000-000000001081"),
+            target_name: "Key Light",
+            property: LightColor,
+            muted: false,
+            keyframes: [
+                (time: 0.0, value: Color((1.0, 0.92, 0.8, 1.0)), interp: Linear),
+                (time: 3.0, value: Color((0.65, 0.88, 1.0, 1.0)), interp: Linear),
+                (time: 6.0, value: Color((1.0, 0.92, 0.8, 1.0)), interp: Linear),
+            ],
+        ),
+        (
+            id: 3,
+            target_guid: ("ae74e200-0000-0000-0000-000000001030"),
+            target_name: "Hero Monolith",
+            property: Position,
+            muted: false,
+            keyframes: [
+                (time: 0.0, value: Vec3((0.0, 1.0, 0.0)), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+                (time: 3.0, value: Vec3((0.0, 1.65, 0.0)), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+                (time: 6.0, value: Vec3((0.0, 1.0, 0.0)), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+            ],
+        ),
+        (
+            id: 4,
+            target_guid: ("ae74e200-0000-0000-0000-000000001030"),
+            target_name: "Hero Monolith",
+            property: RotationEuler,
+            muted: false,
+            keyframes: [
+                (time: 0.0, value: Vec3((0.0, 0.0, 0.0)), interp: Linear),
+                (time: 6.0, value: Vec3((0.0, 360.0, 0.0)), interp: Linear),
+            ],
+        ),
+        (
+            id: 5,
+            target_guid: ("ae74e200-0000-0000-0000-000000001030"),
+            target_name: "Hero Monolith",
+            property: EmissiveStrength,
+            muted: false,
+            keyframes: [
+                (time: 0.0, value: Float(0.4), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+                (time: 3.0, value: Float(2.8), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+                (time: 6.0, value: Float(0.4), interp: CubicBezier(out_tan: 0.0, in_tan: 0.0)),
+            ],
+        ),
+        (
+            id: 6,
+            target_guid: ("ae74e200-0000-0000-0000-000000001030"),
+            target_name: "Hero Monolith",
+            property: EventSignal,
+            muted: false,
+            keyframes: [
+                (time: 1.5, value: Event("monolith_pulse"), interp: Step),
+                (time: 3.0, value: Event("monolith_peak"), interp: Step),
+                (time: 5.5, value: Event("monolith_reset"), interp: Step),
+            ],
+        ),
+    ],
+    next_track_id: 7,
+)

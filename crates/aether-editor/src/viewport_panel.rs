@@ -205,6 +205,40 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     );
     vp_painter.galley(hud_rect.min + egui::vec2(16.0, hud_pad.y), hud_galley, theme::TEXT_PRIMARY);
 
+    // Subtle M2 FX pills just beneath the telemetry chip (3D mode only).
+    if !app.mode_2d && rect.height() > 160.0 {
+        let mut fx_x = hud_rect.left();
+        let fx_y = hud_rect.bottom() + 5.0;
+        let fx_items: [(&str, bool, Color32); 5] = [
+            ("CSM", app.enable_csm, theme::ACCENT_CYAN),
+            ("IBL", app.enable_ibl, theme::ACCENT_TEAL),
+            ("SSAO", app.enable_ssao, theme::ACCENT_VIOLET),
+            ("Bloom", app.enable_bloom, theme::ACCENT_MAGENTA),
+            ("CSM DBG", app.debug_cascades, theme::ACCENT_AMBER),
+        ];
+        for (label, enabled, col) in fx_items {
+            if !enabled {
+                continue;
+            }
+            let g = vp_painter.layout_no_wrap(label.to_string(), FontId::monospace(9.5), col);
+            let pad = egui::vec2(5.5, 2.0);
+            let r = Rect::from_min_size(Pos2::new(fx_x, fx_y), g.size() + pad * 2.0);
+            vp_painter.rect_filled(
+                r,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(0x0D, 0x11, 0x17, 0xBA),
+            );
+            vp_painter.rect_stroke(
+                r,
+                CornerRadius::same(3),
+                Stroke::new(0.8, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 0x88)),
+                StrokeKind::Inside,
+            );
+            vp_painter.galley(r.min + pad, g, col);
+            fx_x = r.right() + 4.0;
+        }
+    }
+
     // Top-right mode / active gizmo chip.
     let badge_label = match app.play_state {
         PlayState::Playing => "● PIE ACTIVE".to_string(),

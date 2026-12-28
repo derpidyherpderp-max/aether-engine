@@ -7,11 +7,13 @@ use crate::error::RenderError;
 /// Logical passes composing the Aether Engine frame graph.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RenderPassId {
-    Shadow,
+    ShadowCsm,
     Sky,
     Pbr3d,
+    Ssao,
     EditorGrid,
     Sprite2d,
+    Bloom,
     PostProcess,
     Picking,
 }
@@ -47,15 +49,16 @@ impl RenderGraph {
         &self.nodes
     }
 
-    /// Constructs the default Aether Engine frame graph:
-    /// `Shadow -> Sky -> Pbr3d -> EditorGrid -> Sprite2d -> PostProcess`, plus `Picking`.
+    /// Constructs the default Aether Engine Milestone 2 frame graph:
+    /// `ShadowCsm -> Sky -> Pbr3d -> Ssao -> EditorGrid -> Sprite2d -> Bloom -> PostProcess`,
+    /// plus `Picking`.
     pub fn default_frame_graph() -> Self {
         let mut graph = Self::new();
         graph.add_pass(RenderPassNode {
-            id: RenderPassId::Shadow,
-            name: "Shadow",
+            id: RenderPassId::ShadowCsm,
+            name: "ShadowCsm",
             reads: vec![],
-            writes: vec!["shadow_map"],
+            writes: vec!["shadow_csm"],
         });
         graph.add_pass(RenderPassNode {
             id: RenderPassId::Sky,
@@ -66,8 +69,14 @@ impl RenderGraph {
         graph.add_pass(RenderPassNode {
             id: RenderPassId::Pbr3d,
             name: "Pbr3d",
-            reads: vec!["shadow_map"],
+            reads: vec!["shadow_csm"],
             writes: vec!["hdr_color", "depth"],
+        });
+        graph.add_pass(RenderPassNode {
+            id: RenderPassId::Ssao,
+            name: "Ssao",
+            reads: vec!["depth"],
+            writes: vec!["ssao_ao"],
         });
         graph.add_pass(RenderPassNode {
             id: RenderPassId::EditorGrid,
@@ -82,9 +91,15 @@ impl RenderGraph {
             writes: vec!["hdr_color"],
         });
         graph.add_pass(RenderPassNode {
+            id: RenderPassId::Bloom,
+            name: "Bloom",
+            reads: vec!["hdr_color"],
+            writes: vec!["bloom_tex"],
+        });
+        graph.add_pass(RenderPassNode {
             id: RenderPassId::PostProcess,
             name: "PostProcess",
-            reads: vec!["hdr_color"],
+            reads: vec!["hdr_color", "ssao_ao", "bloom_tex"],
             writes: vec!["output_color"],
         });
         graph.add_pass(RenderPassNode {

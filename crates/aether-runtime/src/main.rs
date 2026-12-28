@@ -128,7 +128,7 @@ fn main() -> Result<()> {
     if let Some(dir) = cli.export_showcase {
         let paths = write_showcase_assets(&dir)?;
         tracing::info!(
-            "Exported showcase assets under {}: 3D={}, 2D={}, bp={}, orbit={}, beacon={}, prefab={}",
+            "Exported M2 showcase assets under {}: 3D={}, 2D={}, bp={}, orbit={}, beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}",
             dir.display(),
             paths.scene_3d.display(),
             paths.scene_2d.display(),
@@ -136,6 +136,12 @@ fn main() -> Result<()> {
             paths.script_orbit_light.display(),
             paths.script_beacon_2d.display(),
             paths.prefab_crate.display(),
+            paths.prefab_gold_crate_variant.display(),
+            paths.matgraph_plasma_energy.display(),
+            paths.matgraph_iridescent_metal.display(),
+            paths.matgraph_procedural_checker.display(),
+            paths.anim_biped.display(),
+            paths.seq_showcase.display(),
         );
         if cli.headless_frames.is_none() && cli.config.scene_path.is_none() {
             return Ok(());
@@ -151,14 +157,18 @@ fn main() -> Result<()> {
             cli.screenshot.as_deref(),
         )?;
         tracing::info!(
-            "Headless run complete: scene='{}' mode_2d={} frames={} draws={} tris={} sprites={} lights={}",
+            "Headless run complete: scene='{}' mode_2d={} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={}",
             runner.scene.name,
             runner.is_2d_mode(),
             frames,
             stats.draw_calls,
             stats.triangles,
             stats.sprites,
+            stats.tilemap_tiles,
             stats.lights,
+            stats.lights_2d,
+            stats.skinned_meshes,
+            stats.custom_material_pipelines,
         );
         return Ok(());
     }

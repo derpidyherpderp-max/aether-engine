@@ -4,11 +4,16 @@
 struct CameraUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    cascade_view_proj: array<mat4x4<f32>, 3>,
+    cascade_splits: vec4<f32>,
     camera_pos: vec4<f32>,
     params: vec4<f32>,      // x=far, y=aspect, z=mode_2d, w=has_clear_override
     clear_color: vec4<f32>,
     sun_dir: vec4<f32>,     // xyz=direction toward sun, w=has_shadow
+    features: vec4<f32>,    // x=enable_ibl, y=enable_ssao, z=enable_bloom, w=elapsed_time
+    post_params: vec4<f32>, // x=bloom_intensity, y=ssao_strength, z=debug_cascades, w=enable_csm
+    _pad: vec4<f32>,
 };
 
 @group(0) @binding(0)

@@ -128,6 +128,18 @@ pub fn show_menu_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
                 app.spawn_sprite_entity();
                 ui.close();
             }
+            if ui.button("2D Tilemap").clicked() {
+                app.spawn_tilemap_entity();
+                ui.close();
+            }
+            if ui.button("2D Light").clicked() {
+                app.spawn_light2d_entity();
+                ui.close();
+            }
+            if ui.button("Rigged Biped").clicked() {
+                app.spawn_skinned_biped();
+                ui.close();
+            }
         });
 
         // Right-aligned scene name & status toast
@@ -324,7 +336,7 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.pie_stop();
         }
 
-        // Right group: Shading mode + Grid toggle
+        // Right group: FX popover + Shading mode + Grid toggle
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let grid_btn = Button::new(
                 RichText::new("Grid")
@@ -359,6 +371,44 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
                         ui.selectable_value(&mut app.shading_mode, mode, label);
                     }
                 });
+
+            let any_fx = app.enable_csm || app.enable_ibl || app.enable_ssao || app.enable_bloom;
+            ui.menu_button(
+                RichText::new("FX")
+                    .size(11.0)
+                    .strong()
+                    .color(if any_fx { theme::ACCENT_CYAN } else { theme::TEXT_MUTED }),
+                |ui| {
+                    ui.set_min_width(210.0);
+                    ui.label(
+                        RichText::new("Rendering Features")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.separator();
+                    ui.checkbox(&mut app.enable_csm, "CSM Shadows (3-Cascade)");
+                    ui.checkbox(&mut app.enable_ibl, "IBL Environment");
+                    ui.checkbox(&mut app.enable_ssao, "SSAO Ambient Occlusion");
+                    ui.checkbox(&mut app.enable_bloom, "HDR Bloom");
+                    ui.checkbox(&mut app.debug_cascades, "Debug Cascades");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Bloom").size(10.5).color(theme::TEXT_MUTED));
+                        ui.add(
+                            egui::Slider::new(&mut app.bloom_intensity, 0.0..=1.5)
+                                .fixed_decimals(2),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("SSAO").size(10.5).color(theme::TEXT_MUTED));
+                        ui.add(
+                            egui::Slider::new(&mut app.ssao_strength, 0.0..=1.5)
+                                .fixed_decimals(2),
+                        );
+                    });
+                },
+            );
         });
     });
 }

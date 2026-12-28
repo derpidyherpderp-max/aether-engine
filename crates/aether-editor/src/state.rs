@@ -3,18 +3,21 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use aether_animation::{AnimStateMachine, AnimationClip, SequenceAsset};
 use aether_assets::{AssetKind, AssetServer};
 use aether_audio::AudioEngine;
 use aether_core::{
     ConsoleLogBuffer, EngineTime, EntityGuid, FrameProfiler, InputState, KeyCode, SignalBus,
 };
+use aether_material::MaterialGraph;
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
 use aether_render::{RenderOptions, RenderStats, ShadingMode, ViewportCamera};
 use aether_scene::{
     instantiate_prefab, load_prefab_ron, load_scene_ron, save_prefab_ron, save_scene_ron, Active,
     BlueprintRef, CameraComponent, CameraProjection, CommandHistory, EditorCommand,
-    GlobalTransform, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource, Name,
-    PrefabData, PrimitiveKind, RhaiScriptRef, Scene, SceneSnapshot, Sprite2D, Tag, Transform,
+    GlobalTransform, Light2D, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource,
+    Name, PrefabData, PrimitiveKind, RhaiScriptRef, Scene, SceneSnapshot, SequencePlayerRef,
+    SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
 };
 use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
@@ -27,6 +30,9 @@ use crate::default_scene::{build_default_2d_scene, build_default_3d_scene};
 use crate::dock::{focus_tab, EditorTab, LayoutPreset};
 use crate::gizmo::{GizmoAxis, GizmoDragState, GizmoSpace, GizmoTool};
 use crate::host_bridge::EditorScriptHost;
+use crate::sequencer_panel::{apply_sequence_to_scene, emit_sequence_events, SequencerEditorState};
+use crate::shader_graph_panel::ShaderGraphEditorState;
+use crate::tilemap_panel::TilemapEditorState;
 
 /// Play-in-Editor simulation state.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -320,14 +326,35 @@ pub struct EditorApp {
     pub mode_2d: bool,
     pub shading_mode: ShadingMode,
     pub show_grid: bool,
+    pub enable_csm: bool,
+    pub enable_ibl: bool,
+    pub enable_ssao: bool,
+    pub enable_bloom: bool,
+    pub bloom_intensity: f32,
+    pub ssao_strength: f32,
+    pub debug_cascades: bool,
+    pub elapsed_time: f32,
 
     pub dock_state: egui_dock::DockState<EditorTab>,
     pub current_preset: LayoutPreset,
+    pub shader_graph_editor: ShaderGraphEditorState,
     pub blueprint_editor: BlueprintEditorState,
     pub script_editor: ScriptEditorState,
+    pub sequencer_editor: SequencerEditorState,
+    pub tilemap_editor: TilemapEditorState,
     pub outliner_state: OutlinerState,
     pub content_state: ContentBrowserState,
     pub console_state: ConsoleState,
+
+    // M2 live caches & GPU bridge queues
+    pub pending_material_graphs: Vec<(String, MaterialGraph)>,
+    pub prefab_cache: HashMap<String, Option<PrefabData>>,
+    pub prefab_variant_name: String,
+    pub sequence_cache: HashMap<String, Option<SequenceAsset>>,
+    pub skinned_anim_times: HashMap<EntityGuid, f32>,
+    pub anim_state_machines: HashMap<EntityGuid, AnimStateMachine>,
+    pub failed_rigged_assets: HashSet<String>,
+    pub failed_anim_assets: HashSet<String>,
 
     // GPU bridge coordination fields
     pub viewport_texture_id: Option<egui::TextureId>,
@@ -427,8 +454,19 @@ impl EditorApp {
             }
         }
 
+        let shader_graph_editor = ShaderGraphEditorState::default();
+        let mut pending_material_graphs = Vec::new();
+        if shader_graph_editor.compiled_ok == Some(true) {
+            pending_material_graphs.push((
+                shader_graph_editor.path.clone(),
+                shader_graph_editor.graph.clone(),
+            ));
+        }
+
+        let sequencer_editor = init_sequencer_for_scene(&scene, &assets);
+
         let entity_count = scene.entity_count();
-        console.info("engine", "Aether Engine Studio v0.1.0 ready");
+        console.info("engine", "Aether Engine Studio v0.2.0 ready");
         console.info(
             "scene",
             format!("Active scene '{}' ({} entities)", scene.name, entity_count),
@@ -473,14 +511,34 @@ impl EditorApp {
             mode_2d,
             shading_mode: ShadingMode::Lit,
             show_grid: !mode_2d,
+            enable_csm: true,
+            enable_ibl: true,
+            enable_ssao: true,
+            enable_bloom: true,
+            bloom_intensity: 0.38,
+            ssao_strength: 0.55,
+            debug_cascades: false,
+            elapsed_time: 0.0,
 
             dock_state: LayoutPreset::DefaultStudio.build(),
             current_preset: LayoutPreset::DefaultStudio,
+            shader_graph_editor,
             blueprint_editor,
             script_editor,
+            sequencer_editor,
+            tilemap_editor: TilemapEditorState::default(),
             outliner_state: OutlinerState::default(),
             content_state: ContentBrowserState::default(),
             console_state: ConsoleState::default(),
+
+            pending_material_graphs,
+            prefab_cache: HashMap::new(),
+            prefab_variant_name: String::new(),
+            sequence_cache: HashMap::new(),
+            skinned_anim_times: HashMap::new(),
+            anim_state_machines: HashMap::new(),
+            failed_rigged_assets: HashSet::new(),
+            failed_anim_assets: HashSet::new(),
 
             viewport_texture_id: None,
             viewport_desired_size: ((initial_width * 56 / 100).max(320), (initial_height * 60 / 100).max(240)),
@@ -519,6 +577,14 @@ impl EditorApp {
             selected_entity: self.selected_entity,
             mode_2d: self.mode_2d,
             clear_color,
+            enable_csm: self.enable_csm,
+            enable_ibl: self.enable_ibl,
+            enable_ssao: self.enable_ssao,
+            enable_bloom: self.enable_bloom,
+            bloom_intensity: self.bloom_intensity,
+            ssao_strength: self.ssao_strength,
+            elapsed_time: self.elapsed_time,
+            debug_cascades: self.debug_cascades,
         }
     }
 
@@ -594,15 +660,25 @@ impl EditorApp {
         self.console.info("pie", "Play-in-Editor stopped (scene restored)");
     }
 
-    /// Advances active PIE simulation, profiler, and toast timers.
+    /// Advances live M2 systems (shaders, audio meters, skinning, sequencer), PIE simulation, profiler, and toasts.
     pub fn tick_frame(&mut self, raw_dt: f32) {
         self.time.tick(raw_dt);
+        let dt = self.time.delta_secs;
+        self.elapsed_time += dt;
+        self.audio.tick_meters(dt);
+
         if let Some((_, ref mut rem)) = self.status_toast {
-            *rem -= self.time.delta_secs;
+            *rem -= dt;
             if *rem <= 0.0 {
                 self.status_toast = None;
             }
         }
+
+        // Advance active skeletal meshes and sequencer tracks in both Edit and PIE modes
+        // so live previews (waving biped, plasma shader, timeline playback) animate smoothly.
+        self.tick_skinned_meshes(dt);
+        self.tick_sequencer(dt);
+
         if self.play_state == PlayState::Playing {
             let mut steps = 0usize;
             while self.time.consume_fixed_step() && steps < 4 {
@@ -614,6 +690,181 @@ impl EditorApp {
         }
         self.profiler.record_frame_ms((raw_dt * 1000.0).clamp(0.1, 250.0));
         self.profiler.entity_count = self.scene.entity_count();
+    }
+
+    fn tick_skinned_meshes(&mut self, dt: f32) {
+        struct SkinnedTickItem {
+            entity: Entity,
+            guid: EntityGuid,
+            skel_asset: String,
+            animator_asset: Option<String>,
+            active_clip: Option<String>,
+            speed: f32,
+            playing: bool,
+            blend_param: f32,
+            needs_init: bool,
+        }
+        let items: Vec<SkinnedTickItem> = self
+            .scene
+            .world
+            .query::<(Entity, &SkinnedMesh)>()
+            .iter()
+            .filter_map(|(entity, sm)| {
+                if sm.skeleton_asset.is_empty() {
+                    return None;
+                }
+                let guid = self.scene.guid_of(entity)?;
+                Some(SkinnedTickItem {
+                    entity,
+                    guid,
+                    skel_asset: sm.skeleton_asset.clone(),
+                    animator_asset: sm.animator_asset.clone(),
+                    active_clip: sm.active_clip.clone(),
+                    speed: sm.speed,
+                    playing: sm.playing,
+                    blend_param: sm.blend_param,
+                    needs_init: sm.bone_matrices.is_empty(),
+                })
+            })
+            .collect();
+
+        for item in items {
+            let SkinnedTickItem {
+                entity,
+                guid,
+                skel_asset,
+                animator_asset,
+                active_clip,
+                speed,
+                playing,
+                blend_param,
+                needs_init,
+            } = item;
+            if !playing && !needs_init {
+                continue;
+            }
+            if self.failed_rigged_assets.contains(&skel_asset) {
+                continue;
+            }
+            let rigged = match self.assets.load_rigged_model(&skel_asset) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.console
+                        .warn("animation", format!("Failed loading rigged asset '{skel_asset}': {err}"));
+                    self.failed_rigged_assets.insert(skel_asset);
+                    continue;
+                }
+            };
+
+            let time_entry = self.skinned_anim_times.entry(guid).or_insert(0.0);
+            if playing {
+                *time_entry += dt * speed;
+            }
+            let anim_t = *time_entry;
+
+            let poses = if let Some(ref anim_path) = animator_asset.filter(|p| !p.is_empty()) {
+                if !self.anim_state_machines.contains_key(&guid)
+                    && !self.failed_anim_assets.contains(anim_path)
+                {
+                    let abs = self.assets.resolve_path(anim_path);
+                    match AnimStateMachine::load_ron(&abs) {
+                        Ok(sm) => {
+                            self.anim_state_machines.insert(guid, sm);
+                        }
+                        Err(err) => {
+                            self.console.warn(
+                                "animation",
+                                format!("Failed loading state machine '{anim_path}': {err}"),
+                            );
+                            self.failed_anim_assets.insert(anim_path.clone());
+                        }
+                    }
+                }
+                if let Some(sm) = self.anim_state_machines.get_mut(&guid) {
+                    sm.set_float("blend", blend_param);
+                    sm.set_float("speed", blend_param);
+                    sm.set_bool("wave", active_clip.as_deref() == Some("Wave"));
+                    let clip_map: HashMap<String, AnimationClip> = rigged
+                        .clips
+                        .iter()
+                        .map(|c| (c.name.clone(), c.clone()))
+                        .collect();
+                    sm.step(if playing { dt * speed } else { 0.0 }, &clip_map, &rigged.skeleton)
+                } else {
+                    sample_clip_or_rest(&rigged.clips, active_clip.as_deref(), anim_t, &rigged.skeleton)
+                }
+            } else {
+                sample_clip_or_rest(&rigged.clips, active_clip.as_deref(), anim_t, &rigged.skeleton)
+            };
+
+            let matrices = rigged.skeleton.compute_skin_matrices(&poses);
+            if let Ok(mut sm) = self.scene.world.get::<&mut SkinnedMesh>(entity) {
+                sm.bone_matrices = matrices;
+            }
+        }
+    }
+
+    fn tick_sequencer(&mut self, dt: f32) {
+        if self.sequencer_editor.player.playing && dt > 0.0 {
+            let (prev_t, curr_t) = self
+                .sequencer_editor
+                .player
+                .step(dt, &self.sequencer_editor.asset);
+            apply_sequence_to_scene(&mut self.scene, &self.sequencer_editor.asset, curr_t);
+            for ev in emit_sequence_events(&self.sequencer_editor.asset, prev_t, curr_t, &mut self.signals) {
+                self.console.info("sequencer", format!("Signal '{ev}'"));
+            }
+        }
+
+        // Also drive any scene SequencePlayerRef components marked playing.
+        let active_refs: Vec<(Entity, String, bool, f32)> = self
+            .scene
+            .world
+            .query::<(Entity, &SequencePlayerRef)>()
+            .iter()
+            .filter_map(|(e, sp)| {
+                if !sp.playing || sp.path.is_empty() {
+                    return None;
+                }
+                Some((e, sp.path.clone(), sp.looping, sp.time))
+            })
+            .collect();
+
+        for (entity, path, looping, curr) in active_refs {
+            if !self.sequence_cache.contains_key(&path) {
+                let abs = self.assets.resolve_path(&path);
+                let loaded = SequenceAsset::load_ron(&abs).ok();
+                if loaded.is_none() {
+                    self.console
+                        .warn("sequencer", format!("Could not load sequence '{path}'"));
+                }
+                self.sequence_cache.insert(path.clone(), loaded);
+            }
+            let Some(Some(mut seq)) = self.sequence_cache.get(&path).cloned() else {
+                continue;
+            };
+            seq.looping = looping;
+            if seq.duration <= 0.0 {
+                continue;
+            }
+            let prev = curr;
+            let raw_next = curr + dt;
+            let (next_t, still_playing) = if looping {
+                (raw_next.rem_euclid(seq.duration), true)
+            } else if raw_next >= seq.duration {
+                (seq.duration, false)
+            } else {
+                (raw_next, true)
+            };
+            if let Ok(mut sp) = self.scene.world.get::<&mut SequencePlayerRef>(entity) {
+                sp.time = next_t;
+                sp.playing = still_playing;
+            }
+            apply_sequence_to_scene(&mut self.scene, &seq, next_t);
+            for ev in emit_sequence_events(&seq, prev, next_t, &mut self.signals) {
+                self.console.info("sequencer", format!("Signal '{ev}' ({path})"));
+            }
+        }
     }
 
     fn step_simulation(&mut self, dt: f32) {
@@ -966,6 +1217,171 @@ impl EditorApp {
         focus_tab(&mut self.dock_state, EditorTab::Script);
     }
 
+    pub fn queue_current_material_graph(&mut self) {
+        self.pending_material_graphs.push((
+            self.shader_graph_editor.path.clone(),
+            self.shader_graph_editor.graph.clone(),
+        ));
+    }
+
+    pub fn compile_and_apply_material_graph(&mut self) -> bool {
+        let ok = self.shader_graph_editor.recompile_local();
+        if ok {
+            self.queue_current_material_graph();
+            let key = self.shader_graph_editor.path.clone();
+            self.console
+                .info("shader_graph", format!("Compiled & queued '{key}'"));
+            self.set_toast(format!("Shader compiled: {key}"));
+        } else {
+            let n = self.shader_graph_editor.diagnostics.len();
+            self.console
+                .error("shader_graph", format!("Material graph compile failed ({n} error(s))"));
+        }
+        ok
+    }
+
+    pub fn open_material_graph(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() {
+            match MaterialGraph::load_ron(&abs) {
+                Ok(graph) => {
+                    self.shader_graph_editor.graph = graph;
+                    self.shader_graph_editor.path = rel_path.to_string();
+                    self.shader_graph_editor.dirty = false;
+                    self.shader_graph_editor.needs_fit = true;
+                    self.compile_and_apply_material_graph();
+                    self.console
+                        .info("shader_graph", format!("Opened '{rel_path}'"));
+                }
+                Err(err) => {
+                    self.console
+                        .error("shader_graph", format!("Load failed for '{rel_path}': {err}"));
+                }
+            }
+        } else if rel_path.contains("iridescent") {
+            self.shader_graph_editor
+                .load_preset(crate::shader_graph_panel::ShaderPreset::IridescentMetal);
+            self.shader_graph_editor.path = rel_path.to_string();
+            self.queue_current_material_graph();
+        } else if rel_path.contains("checker") {
+            self.shader_graph_editor
+                .load_preset(crate::shader_graph_panel::ShaderPreset::ProceduralChecker);
+            self.shader_graph_editor.path = rel_path.to_string();
+            self.queue_current_material_graph();
+        } else if rel_path.contains("plasma") {
+            self.shader_graph_editor
+                .load_preset(crate::shader_graph_panel::ShaderPreset::PlasmaEnergy);
+            self.shader_graph_editor.path = rel_path.to_string();
+            self.queue_current_material_graph();
+        }
+        focus_tab(&mut self.dock_state, EditorTab::ShaderGraph);
+    }
+
+    pub fn save_material_graph(&mut self) {
+        let rel = if self.shader_graph_editor.path.trim().is_empty() {
+            let slug = self
+                .shader_graph_editor
+                .graph
+                .name
+                .to_lowercase()
+                .replace(' ', "_");
+            format!("materials/{slug}.matgraph.ron")
+        } else {
+            self.shader_graph_editor.path.clone()
+        };
+        let abs = self.assets.resolve_path(&rel);
+        if let Some(parent) = abs.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match self.shader_graph_editor.graph.save_ron(&abs) {
+            Ok(()) => {
+                self.shader_graph_editor.path = rel.clone();
+                self.shader_graph_editor.dirty = false;
+                let _ = self.assets.scan();
+                self.queue_current_material_graph();
+                self.console
+                    .info("shader_graph", format!("Saved '{rel}'"));
+                self.set_toast(format!("Saved {rel}"));
+            }
+            Err(err) => {
+                self.console
+                    .error("shader_graph", format!("Save failed: {err}"));
+            }
+        }
+    }
+
+    pub fn open_sequence(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() {
+            match SequenceAsset::load_ron(&abs) {
+                Ok(seq) => {
+                    let first_track = seq.tracks.first().map(|t| t.id);
+                    self.sequencer_editor.asset = seq;
+                    self.sequencer_editor.path = rel_path.to_string();
+                    self.sequencer_editor.player.stop();
+                    self.sequencer_editor.selected_track = first_track;
+                    self.sequencer_editor.selected_key = first_track.map(|id| (id, 0));
+                    self.sequencer_editor.dirty = false;
+                    self.console
+                        .info("sequencer", format!("Opened '{rel_path}'"));
+                }
+                Err(err) => {
+                    self.console
+                        .error("sequencer", format!("Load failed for '{rel_path}': {err}"));
+                }
+            }
+        }
+        focus_tab(&mut self.dock_state, EditorTab::Sequencer);
+    }
+
+    pub fn save_sequence(&mut self) {
+        let rel = if self.sequencer_editor.path.trim().is_empty() {
+            let slug = self
+                .sequencer_editor
+                .asset
+                .name
+                .to_lowercase()
+                .replace(' ', "_");
+            format!("sequences/{slug}.seq.ron")
+        } else {
+            self.sequencer_editor.path.clone()
+        };
+        let abs = self.assets.resolve_path(&rel);
+        match self.sequencer_editor.asset.save_ron(&abs) {
+            Ok(()) => {
+                self.sequencer_editor.path = rel.clone();
+                self.sequencer_editor.dirty = false;
+                self.sequence_cache.remove(&rel);
+                let _ = self.assets.scan();
+                self.console.info("sequencer", format!("Saved '{rel}'"));
+                self.set_toast(format!("Saved {rel}"));
+            }
+            Err(err) => {
+                self.console
+                    .error("sequencer", format!("Save failed: {err}"));
+            }
+        }
+    }
+
+    pub fn load_base_prefab_cached(&mut self, rel_path: &str) -> Option<PrefabData> {
+        if let Some(cached) = self.prefab_cache.get(rel_path) {
+            return cached.clone();
+        }
+        let abs = self.assets.resolve_path(rel_path);
+        let loaded = abs.exists().then(|| load_prefab_ron(&abs).ok()).flatten();
+        self.prefab_cache.insert(rel_path.to_string(), loaded.clone());
+        loaded
+    }
+
+    fn reset_m2_scene_caches(&mut self) {
+        self.skinned_anim_times.clear();
+        self.anim_state_machines.clear();
+        self.sequence_cache.clear();
+        self.prefab_cache.clear();
+        self.prefab_variant_name.clear();
+        self.sequencer_editor = init_sequencer_for_scene(&self.scene, &self.assets);
+    }
+
     // Scene actions
     pub fn new_scene(&mut self) {
         self.pie_stop();
@@ -995,6 +1411,7 @@ impl EditorApp {
         self.selected_entity = None;
         self.mode_2d = false;
         self.camera = ViewportCameraState::hero_3d();
+        self.reset_m2_scene_caches();
         self.console.info("scene", "Created new empty scene");
         self.set_toast("New scene created");
     }
@@ -1025,6 +1442,7 @@ impl EditorApp {
         self.show_grid = true;
         self.camera = ViewportCameraState::hero_3d();
         self.history.clear();
+        self.reset_m2_scene_caches();
         self.console.info("scene", "Loaded 3D PBR showcase scene");
         self.set_toast("Loaded 3D Demo");
     }
@@ -1055,6 +1473,7 @@ impl EditorApp {
         self.show_grid = false;
         self.camera = ViewportCameraState::default_2d();
         self.history.clear();
+        self.reset_m2_scene_caches();
         self.console.info("scene", "Loaded 2D sprite showcase scene");
         self.set_toast("Loaded 2D Demo");
     }
@@ -1076,6 +1495,7 @@ impl EditorApp {
                     ViewportCameraState::hero_3d()
                 };
                 self.history.clear();
+                self.reset_m2_scene_caches();
                 self.console.info("scene", format!("Opened '{}'", path.display()));
                 self.set_toast(format!("Opened {}", path.file_name().unwrap_or_default().to_string_lossy()));
             }
@@ -1266,6 +1686,80 @@ impl EditorApp {
             after,
         });
         self.selected_entity = Some(e);
+        e
+    }
+
+    pub fn spawn_tilemap_entity(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("Tilemap2D");
+        let _ = self.scene.world.insert_one(e, Tilemap2D::new(24, 12, 0.75));
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add Tilemap2D".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        self.set_toast("Created 24×12 Tilemap2D");
+        e
+    }
+
+    pub fn spawn_light2d_entity(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("Light2D");
+        let _ = self.scene.world.insert_one(e, Light2D::default());
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add Light2D".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        self.set_toast("Created Light2D");
+        e
+    }
+
+    pub fn spawn_skinned_biped(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("RiggedBiped");
+        if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(e) {
+            tf.position = self.camera.pivot;
+        }
+        let _ = self.scene.world.insert_one(
+            e,
+            MeshRenderer {
+                mesh: MeshSource::Asset(aether_assets::BUILTIN_RIGGED_BIPED.to_string()),
+                material: MaterialData {
+                    base_color: [0.85, 0.90, 0.96, 1.0],
+                    metallic: 0.78,
+                    roughness: 0.24,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+            },
+        );
+        let _ = self.scene.world.insert_one(
+            e,
+            SkinnedMesh {
+                skeleton_asset: aether_assets::BUILTIN_RIGGED_BIPED.to_string(),
+                active_clip: Some("Wave".to_string()),
+                playing: true,
+                speed: 1.0,
+                ..Default::default()
+            },
+        );
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add Rigged Biped".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        self.set_toast("Spawned Rigged Biped");
         e
     }
 
@@ -1521,8 +2015,9 @@ fn detect_scene_2d(scene: &Scene) -> bool {
         }
     }
     let has_sprite = scene.world.query::<&Sprite2D>().iter().next().is_some();
+    let has_tilemap = scene.world.query::<&Tilemap2D>().iter().next().is_some();
     let has_mesh = scene.world.query::<&MeshRenderer>().iter().next().is_some();
-    has_sprite && !has_mesh
+    (has_sprite || has_tilemap) && !has_mesh
 }
 
 fn pick_default_selected(scene: &Scene) -> Option<Entity> {
@@ -1584,4 +2079,43 @@ fn sync_input_from_egui(ctx: &egui::Context, input: &mut InputState) {
             input.set_key(ak, i.key_down(ek));
         }
     });
+}
+
+fn init_sequencer_for_scene(scene: &Scene, assets: &AssetServer) -> SequencerEditorState {
+    if let Some((_, sp)) = scene.world.query::<(Entity, &SequencePlayerRef)>().iter().next() {
+        if !sp.path.is_empty() {
+            let abs = assets.resolve_path(&sp.path);
+            if abs.exists() {
+                if let Ok(seq) = SequenceAsset::load_ron(&abs) {
+                    let first_track = seq.tracks.first().map(|t| t.id);
+                    return SequencerEditorState {
+                        asset: seq,
+                        player: aether_animation::SequencePlayer::new(),
+                        path: sp.path.clone(),
+                        selected_track: first_track,
+                        selected_key: first_track.map(|id| (id, 0)),
+                        add_track_property: aether_animation::TrackProperty::Position,
+                        dragging_key: None,
+                        dirty: false,
+                    };
+                }
+            }
+        }
+    }
+    SequencerEditorState::for_scene(scene)
+}
+
+fn sample_clip_or_rest(
+    clips: &[AnimationClip],
+    clip_name: Option<&str>,
+    time: f32,
+    skeleton: &aether_animation::Skeleton,
+) -> Vec<aether_animation::JointPose> {
+    let selected = clip_name
+        .and_then(|name| clips.iter().find(|c| c.name == name))
+        .or_else(|| clips.first());
+    match selected {
+        Some(clip) => clip.sample_poses(time, skeleton),
+        None => skeleton.rest_poses(),
+    }
 }

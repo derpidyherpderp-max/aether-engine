@@ -2,8 +2,9 @@
 
 use crate::components::{
     Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, CameraComponent, Collider2DDesc,
-    Collider3DDesc, GlobalTransform, LayerMask, LightComponent, MeshRenderer, Name, PrefabInstance,
-    RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Sprite2D, Tag, Transform,
+    Collider3DDesc, GlobalTransform, LayerMask, Light2D, LightComponent, MeshRenderer, Name,
+    PrefabInstance, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef,
+    SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
 };
 use crate::scene::{Scene, SceneError};
 use aether_core::{EntityGuid, FieldValue, Reflect};
@@ -59,6 +60,14 @@ pub struct SerializedEntity {
     pub audio_listener: Option<AudioListenerTag>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefab_instance: Option<PrefabInstance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilemap_2d: Option<Tilemap2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_2d: Option<Light2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skinned_mesh: Option<SkinnedMesh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_player: Option<SequencePlayerRef>,
 }
 
 /// Serializable full scene document (`.aether.ron`).
@@ -205,6 +214,22 @@ fn extract_entity(scene: &Scene, entity: Entity) -> Option<SerializedEntity> {
             .get::<&PrefabInstance>(entity)
             .ok()
             .map(|c| (*c).clone()),
+        tilemap_2d: scene
+            .world
+            .get::<&Tilemap2D>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        light_2d: scene.world.get::<&Light2D>(entity).ok().map(|c| *c),
+        skinned_mesh: scene
+            .world
+            .get::<&SkinnedMesh>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        sequence_player: scene
+            .world
+            .get::<&SequencePlayerRef>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
     })
 }
 
@@ -263,6 +288,18 @@ fn apply_entity_components(scene: &mut Scene, entity: Entity, record: Serialized
         let _ = scene.world.insert_one(entity, c);
     }
     if let Some(c) = record.prefab_instance {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.tilemap_2d {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.light_2d {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.skinned_mesh {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.sequence_player {
         let _ = scene.world.insert_one(entity, c);
     }
 }
@@ -377,6 +414,10 @@ pub struct PrefabData {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_prefab: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub variant_overrides: HashMap<String, FieldValue>,
     pub entities: Vec<SerializedEntity>,
 }
 
@@ -415,6 +456,8 @@ impl PrefabData {
         Ok(Self {
             name: name.into(),
             source_path: None,
+            base_prefab: None,
+            variant_overrides: HashMap::new(),
             entities,
         })
     }
@@ -541,6 +584,11 @@ fn apply_prefab_override(scene: &mut Scene, entity: Entity, key: &str, value: Fi
                     c.set_field(field, value);
                 }
             }
+            "light2d" | "light_2d" => {
+                if let Ok(mut c) = scene.world.get::<&mut Light2D>(entity) {
+                    c.set_field(field, value);
+                }
+            }
             _ => {}
         }
         return;
@@ -554,7 +602,11 @@ fn apply_prefab_override(scene: &mut Scene, entity: Entity, key: &str, value: Fi
         }
         "tag" => {
             if let FieldValue::String(s) = value {
-                let _ = scene.world.insert_one(entity, Tag(s));
+                if s.is_empty() {
+                    let _ = scene.world.remove_one::<Tag>(entity);
+                } else {
+                    let _ = scene.world.insert_one(entity, Tag(s));
+                }
             }
         }
         "active" => {
@@ -584,6 +636,99 @@ fn apply_prefab_override(scene: &mut Scene, entity: Entity, key: &str, value: Fi
                 }
             }
             if let Ok(mut c) = scene.world.get::<&mut Sprite2D>(entity) {
+                if c.set_field(field, value.clone()) {
+                    return;
+                }
+            }
+            if let Ok(mut c) = scene.world.get::<&mut Light2D>(entity) {
+                let _ = c.set_field(field, value);
+            }
+        }
+    }
+}
+
+/// Applies a prefab override directly to a serialized entity record.
+pub(crate) fn apply_override_to_record(record: &mut SerializedEntity, key: &str, value: FieldValue) {
+    if let Some((prefix, field)) = key.split_once('.') {
+        match prefix.to_ascii_lowercase().as_str() {
+            "transform" => {
+                if let Some(c) = record.transform.as_mut() {
+                    c.set_field(field, value);
+                }
+            }
+            "material" | "materialdata" | "meshrenderer" => {
+                if let Some(c) = record.mesh_renderer.as_mut() {
+                    c.material.set_field(field, value);
+                }
+            }
+            "light" | "lightcomponent" => {
+                if let Some(c) = record.light.as_mut() {
+                    c.set_field(field, value);
+                }
+            }
+            "camera" | "cameracomponent" => {
+                if let Some(c) = record.camera.as_mut() {
+                    c.set_field(field, value);
+                }
+            }
+            "sprite" | "sprite2d" => {
+                if let Some(c) = record.sprite_2d.as_mut() {
+                    c.set_field(field, value);
+                }
+            }
+            "light2d" | "light_2d" => {
+                if let Some(c) = record.light_2d.as_mut() {
+                    c.set_field(field, value);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key {
+        "name" => {
+            if let FieldValue::String(s) = value {
+                record.name = s;
+            }
+        }
+        "tag" => {
+            if let FieldValue::String(s) = value {
+                record.tag = if s.is_empty() { None } else { Some(Tag(s)) };
+            }
+        }
+        "active" => {
+            if let FieldValue::Bool(b) = value {
+                record.active = Some(Active(b));
+            }
+        }
+        field => {
+            if let Some(c) = record.transform.as_mut() {
+                if c.set_field(field, value.clone()) {
+                    return;
+                }
+            }
+            if let Some(c) = record.mesh_renderer.as_mut() {
+                if c.material.set_field(field, value.clone()) {
+                    return;
+                }
+            }
+            if let Some(c) = record.light.as_mut() {
+                if c.set_field(field, value.clone()) {
+                    return;
+                }
+            }
+            if let Some(c) = record.camera.as_mut() {
+                if c.set_field(field, value.clone()) {
+                    return;
+                }
+            }
+            if let Some(c) = record.sprite_2d.as_mut() {
+                if c.set_field(field, value.clone()) {
+                    return;
+                }
+            }
+            if let Some(c) = record.light_2d.as_mut() {
                 let _ = c.set_field(field, value);
             }
         }

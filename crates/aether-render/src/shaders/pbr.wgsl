@@ -1,18 +1,27 @@
-// Cook-Torrance GGX PBR shader with up to 16 directional/point/spot lights,
-// 3x3 PCF directional shadow mapping, hemisphere ambient IBL, albedo texture,
-// selection rim highlight, and shading modes (0=Lit, 1=Wireframe, 2=Unlit, 3=WorldNormals).
+// Cook-Torrance GGX PBR shader with:
+// - 3-cascade directional shadow maps (CSM) with 3x3 PCF
+// - Procedural cubemap IBL (diffuse irradiance + roughness-prefiltered specular)
+// - GPU skeletal skinning (up to 64 bone matrices)
+// - Dynamic MaterialGraph WGSL splice region
+// - Up to 16 directional/point/spot lights, selection rim, and shading modes (0..3)
 
 const PI: f32 = 3.14159265359;
 const MAX_LIGHTS: u32 = 16u;
+const IBL_MAX_MIP: f32 = 4.0;
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    cascade_view_proj: array<mat4x4<f32>, 3>,
+    cascade_splits: vec4<f32>,
     camera_pos: vec4<f32>,
-    params: vec4<f32>,
+    params: vec4<f32>,      // x=far, y=aspect, z=mode_2d, w=has_clear_override
     clear_color: vec4<f32>,
-    sun_dir: vec4<f32>,
+    sun_dir: vec4<f32>,     // xyz=direction toward sun, w=has_shadow
+    features: vec4<f32>,    // x=enable_ibl, y=enable_ssao, z=enable_bloom, w=elapsed_time
+    post_params: vec4<f32>, // x=bloom_intensity, y=ssao_strength, z=debug_cascades, w=enable_csm
+    _pad: vec4<f32>,
 };
 
 struct GpuLight {
@@ -33,11 +42,15 @@ struct ObjectUniform {
     base_color: vec4<f32>,
     emissive_strength: vec4<f32>,
     mat_params: vec4<f32>,  // x = metallic, y = roughness, z = is_selected, w = unused
-    pick_info: vec4<u32>,   // x = pick_id, y = wireframe_line_mode (1 if hardware polygon lines)
+    pick_info: vec4<u32>,   // x = pick_id, y = wireframe_line_mode, z = is_skinned, w = unused
     _pad0: vec4<f32>,
     _pad1: vec4<f32>,
     _pad2: vec4<f32>,
     _pad3: vec4<f32>,
+};
+
+struct BonePalette {
+    matrices: array<mat4x4<f32>, 64>,
 };
 
 @group(0) @binding(0)
@@ -45,9 +58,15 @@ var<uniform> camera: CameraUniform;
 @group(0) @binding(1)
 var<uniform> lighting: LightBuffer;
 @group(0) @binding(2)
-var shadow_map: texture_depth_2d;
+var shadow_map: texture_depth_2d_array;
 @group(0) @binding(3)
 var shadow_sampler: sampler_comparison;
+@group(0) @binding(4)
+var env_cube: texture_cube<f32>;
+@group(0) @binding(5)
+var irradiance_cube: texture_cube<f32>;
+@group(0) @binding(6)
+var ibl_sampler: sampler;
 
 @group(1) @binding(0)
 var<uniform> obj: ObjectUniform;
@@ -57,12 +76,44 @@ var albedo_tex: texture_2d<f32>;
 @group(2) @binding(1)
 var albedo_sampler: sampler;
 
+@group(3) @binding(0)
+var<uniform> bones: BonePalette;
+
+// @@AETHER_MATERIAL_GRAPH_BEGIN@@
+struct GraphSurface {
+    base_color: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    emissive: vec3<f32>,
+    alpha: f32,
+};
+
+fn eval_material_graph(
+    uv: vec2<f32>,
+    world_pos: vec3<f32>,
+    world_normal: vec3<f32>,
+    view_dir: vec3<f32>,
+    time: f32,
+    tex_color: vec4<f32>,
+) -> GraphSurface {
+    var surface: GraphSurface;
+    surface.base_color = obj.base_color.rgb * tex_color.rgb;
+    surface.metallic = clamp(obj.mat_params.x, 0.0, 1.0);
+    surface.roughness = clamp(obj.mat_params.y, 0.045, 1.0);
+    surface.emissive = obj.emissive_strength.rgb * max(obj.emissive_strength.w, 0.0);
+    surface.alpha = obj.base_color.a * tex_color.a;
+    return surface;
+}
+// @@AETHER_MATERIAL_GRAPH_END@@
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) color: vec4<f32>,
+    @location(5) joints: vec4<u32>,
+    @location(6) weights: vec4<f32>,
 };
 
 struct VertexOut {
@@ -76,16 +127,37 @@ struct VertexOut {
 
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
+    var local_pos = in.position;
+    var local_normal = in.normal;
+    if obj.pick_info.z == 1u {
+        let j0 = min(in.joints.x, 63u);
+        let j1 = min(in.joints.y, 63u);
+        let j2 = min(in.joints.z, 63u);
+        let j3 = min(in.joints.w, 63u);
+        let skin_mat = bones.matrices[j0] * in.weights.x
+                     + bones.matrices[j1] * in.weights.y
+                     + bones.matrices[j2] * in.weights.z
+                     + bones.matrices[j3] * in.weights.w;
+        local_pos = (skin_mat * vec4<f32>(in.position, 1.0)).xyz;
+        let skin_n = mat3x3<f32>(
+            skin_mat[0].xyz,
+            skin_mat[1].xyz,
+            skin_mat[2].xyz,
+        );
+        local_normal = skin_n * in.normal;
+    }
+
     var out: VertexOut;
-    let world_pos = obj.model * vec4<f32>(in.position, 1.0);
+    let world_pos = obj.model * vec4<f32>(local_pos, 1.0);
     let nmat = mat3x3<f32>(
         obj.normal_matrix[0].xyz,
         obj.normal_matrix[1].xyz,
         obj.normal_matrix[2].xyz,
     );
+    let wn = nmat * local_normal;
     out.clip_pos = camera.view_proj * world_pos;
     out.world_pos = world_pos.xyz;
-    out.world_normal = normalize(nmat * in.normal);
+    out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), normalize(wn), dot(wn, wn) > 1e-8);
     out.uv = in.uv;
     out.color = in.color;
     out.local_pos = in.position;
@@ -112,6 +184,11 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     let f = pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
     return f0 + (vec3<f32>(1.0) - f0) * f;
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let f = pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * f;
 }
 
 fn eval_brdf(
@@ -141,35 +218,67 @@ fn eval_brdf(
     return (diffuse + specular) * radiance * n_dot_l;
 }
 
-fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, l_dir: vec3<f32>) -> f32 {
+fn select_cascade(view_depth: f32) -> i32 {
+    if view_depth <= camera.cascade_splits.x {
+        return 0;
+    }
+    if view_depth <= camera.cascade_splits.y {
+        return 1;
+    }
+    return 2;
+}
+
+fn sample_shadow_csm(world_pos: vec3<f32>, n: vec3<f32>, l_dir: vec3<f32>) -> vec2<f32> {
+    let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
+    let view_depth = max(-view_pos.z, 0.0);
+    let cascade_idx = select_cascade(view_depth);
+
+    var light_vp = camera.cascade_view_proj[0];
+    var bias_scale = 1.0;
+    if cascade_idx == 1 {
+        light_vp = camera.cascade_view_proj[1];
+        bias_scale = 1.75;
+    } else if cascade_idx == 2 {
+        light_vp = camera.cascade_view_proj[2];
+        bias_scale = 2.8;
+    }
+
     let ndl = max(dot(n, l_dir), 0.0);
-    let normal_offset = 0.025 * (1.0 - ndl) + 0.008;
+    let normal_offset = (0.025 * (1.0 - ndl) + 0.008) * bias_scale;
     let biased_pos = world_pos + n * normal_offset;
-    let light_clip = camera.light_view_proj * vec4<f32>(biased_pos, 1.0);
+    let light_clip = light_vp * vec4<f32>(biased_pos, 1.0);
     let inv_w = 1.0 / max(abs(light_clip.w), 1e-6);
     let proj = light_clip.xyz * inv_w;
 
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
-    let depth_bias = max(0.0022 * (1.0 - ndl), 0.0006);
+    let depth_bias = max(0.0022 * (1.0 - ndl), 0.0007) * bias_scale;
     let current_depth = proj.z - depth_bias;
 
     let dims = vec2<f32>(textureDimensions(shadow_map));
     let texel = 1.0 / max(dims, vec2<f32>(1.0));
 
-    // Unconditional textureSampleCompareLevel satisfies uniform control-flow rules.
+    // Unconditional textureSampleCompareLevel satisfies WGSL uniform control-flow rules.
     var sum = 0.0;
     for (var oy = -1; oy <= 1; oy = oy + 1) {
         for (var ox = -1; ox <= 1; ox = ox + 1) {
             let offset = vec2<f32>(f32(ox), f32(oy)) * texel;
             let sample_uv = clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, current_depth);
+            sum += textureSampleCompareLevel(
+                shadow_map,
+                shadow_sampler,
+                sample_uv,
+                cascade_idx,
+                current_depth,
+            );
         }
     }
     let pcf = sum / 9.0;
 
-    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && proj.z >= 0.0 && proj.z <= 1.0;
-    let enabled = lighting.header.z > 0u;
-    return select(1.0, pcf, in_bounds && enabled);
+    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0
+                 && proj.z >= 0.0 && proj.z <= 1.0
+                 && view_depth <= camera.cascade_splits.z;
+    let enabled = lighting.header.z > 0u && camera.post_params.w > 0.5;
+    return vec2<f32>(select(1.0, pcf, in_bounds && enabled), f32(cascade_idx));
 }
 
 @fragment
@@ -178,17 +287,22 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let local_deriv = fwidth(in.local_pos * 4.0);
     let uv_deriv = fwidth(in.uv * 4.0);
 
-    let n = normalize(in.world_normal);
-    let v = normalize(camera.camera_pos.xyz - in.world_pos);
-    let albedo = obj.base_color.rgb * tex_color.rgb * in.color.rgb;
-    let alpha = obj.base_color.a * tex_color.a * in.color.a;
-    let metallic = clamp(obj.mat_params.x, 0.0, 1.0);
-    let roughness = clamp(obj.mat_params.y, 0.045, 1.0);
-    let emissive = obj.emissive_strength.rgb * max(obj.emissive_strength.w, 0.0);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(in.world_normal), dot(in.world_normal, in.world_normal) > 1e-8);
+    let v_raw = camera.camera_pos.xyz - in.world_pos;
+    let v = select(vec3<f32>(0.0, 0.0, 1.0), normalize(v_raw), dot(v_raw, v_raw) > 1e-8);
+
+    let gsurf = eval_material_graph(in.uv, in.world_pos, n, v, camera.features.w, tex_color);
+    let albedo = gsurf.base_color * in.color.rgb;
+    let alpha = gsurf.alpha * in.color.a;
+    let metallic = clamp(gsurf.metallic, 0.0, 1.0);
+    let roughness = clamp(gsurf.roughness, 0.045, 1.0);
+    let emissive = gsurf.emissive;
     let is_selected = obj.mat_params.z;
 
     let sun_l = normalize(camera.sun_dir.xyz);
-    let primary_shadow = sample_shadow_pcf(in.world_pos, n, sun_l);
+    let shadow_sample = sample_shadow_csm(in.world_pos, n, sun_l);
+    let primary_shadow = shadow_sample.x;
+    let cascade_idx = u32(shadow_sample.y + 0.5);
 
     let mode = lighting.header.y;
 
@@ -263,24 +377,48 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         lo += eval_brdf(n, v, l, albedo, metallic, roughness, light_col * attenuation * shadow);
     }
 
-    // Subtle hemisphere ambient IBL approximation (sky blue zenith vs warm ground bounce).
-    let hemi = n.y * 0.5 + 0.5;
-    let sky_ambient = vec3<f32>(0.24, 0.34, 0.56);
-    let ground_ambient = vec3<f32>(0.11, 0.095, 0.085);
-    let ambient_irrad = mix(ground_ambient, sky_ambient, hemi);
-    let k_d_amb = (1.0 - metallic) * 0.55;
+    // Procedural cubemap IBL (unconditionally sampled via textureSampleLevel for uniform control flow).
     let refl = reflect(-v, n);
-    let refl_hemi = refl.y * 0.5 + 0.5;
-    let env_spec_color = mix(ground_ambient * 0.7, sky_ambient * 1.4, refl_hemi);
+    let ibl_irrad = textureSampleLevel(irradiance_cube, ibl_sampler, n, 0.0).rgb;
+    let ibl_prefiltered = textureSampleLevel(env_cube, ibl_sampler, refl, roughness * IBL_MAX_MIP).rgb;
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let fres_amb = fresnel_schlick(max(dot(n, v), 0.0), f0);
-    let ambient = k_d_amb * albedo * ambient_irrad + fres_amb * env_spec_color * (1.0 - roughness * 0.78);
+    let ndotv = max(dot(n, v), 0.0);
+
+    var ambient: vec3<f32>;
+    if camera.features.x > 0.5 {
+        let fres_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);
+        let kd_ibl = (vec3<f32>(1.0) - fres_ibl) * (1.0 - metallic);
+        let spec_att = 1.0 - roughness * 0.62;
+        ambient = kd_ibl * albedo * ibl_irrad * 0.58 + fres_ibl * ibl_prefiltered * spec_att * 0.92;
+    } else {
+        // Fallback analytical hemisphere ambient when IBL is toggled off.
+        let hemi = n.y * 0.5 + 0.5;
+        let sky_ambient = vec3<f32>(0.24, 0.34, 0.56);
+        let ground_ambient = vec3<f32>(0.11, 0.095, 0.085);
+        let ambient_irrad = mix(ground_ambient, sky_ambient, hemi);
+        let k_d_amb = (1.0 - metallic) * 0.55;
+        let refl_hemi = refl.y * 0.5 + 0.5;
+        let env_spec_color = mix(ground_ambient * 0.7, sky_ambient * 1.4, refl_hemi);
+        let fres_amb = fresnel_schlick(ndotv, f0);
+        ambient = k_d_amb * albedo * ambient_irrad + fres_amb * env_spec_color * (1.0 - roughness * 0.78);
+    }
 
     var color = ambient + lo + emissive;
 
+    // Optional cascade debug tint.
+    if camera.post_params.z > 0.5 {
+        var tint = vec3<f32>(0.25, 1.0, 0.35);
+        if cascade_idx == 1u {
+            tint = vec3<f32>(0.25, 0.55, 1.0);
+        } else if cascade_idx == 2u {
+            tint = vec3<f32>(1.0, 0.30, 0.25);
+        }
+        color = mix(color, color * tint + tint * 0.14, 0.45);
+    }
+
     // Selection rim highlight tint.
     if is_selected > 0.5 {
-        let rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 2.5);
+        let rim = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.5);
         color += vec3<f32>(1.0, 0.56, 0.10) * rim * 1.65;
     }
 

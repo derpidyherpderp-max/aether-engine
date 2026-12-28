@@ -40,9 +40,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
+name = "aether-animation"
+version = "0.1.0"
+dependencies = [
+ "aether-core",
+ "glam 0.34.4",
+ "ron",
+ "serde",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "aether-assets"
 version = "0.1.0"
 dependencies = [
+ "aether-animation",
  "bytemuck",
  "crossbeam-channel",
  "glam 0.34.4",
@@ -83,9 +95,11 @@ dependencies = [
 name = "aether-editor"
 version = "0.1.0"
 dependencies = [
+ "aether-animation",
  "aether-assets",
  "aether-audio",
  "aether-core",
+ "aether-material",
  "aether-physics",
  "aether-render",
  "aether-scene",
@@ -109,6 +123,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether-material"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.4",
+ "naga",
+ "ron",
+ "serde",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "aether-physics"
 version = "0.1.0"
 dependencies = [
@@ -126,8 +151,10 @@ dependencies = [
 name = "aether-render"
 version = "0.1.0"
 dependencies = [
+ "aether-animation",
  "aether-assets",
  "aether-core",
+ "aether-material",
  "aether-scene",
  "bytemuck",
  "glam 0.34.4",
@@ -145,9 +172,11 @@ dependencies = [
 name = "aether-runtime"
 version = "0.1.0"
 dependencies = [
+ "aether-animation",
  "aether-assets",
  "aether-audio",
  "aether-core",
+ "aether-material",
  "aether-physics",
  "aether-render",
  "aether-scene",

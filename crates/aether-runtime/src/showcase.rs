@@ -4,19 +4,26 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use aether_core::EntityGuid;
+use aether_animation::{AnimStateMachine, SequenceAsset};
+use aether_assets::BUILTIN_RIGGED_BIPED;
+use aether_core::{EntityGuid, FieldValue};
+use aether_material::MaterialGraph;
 use aether_render::ViewportCamera;
+use aether_scene::serialization::pretty_config;
 use aether_scene::{
-    instantiate_prefab, save_prefab_ron, save_scene_ron, AudioListenerTag, BlueprintRef, BodyType,
-    CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
-    Collider3DShape, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource, Name,
-    PrefabData, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, Sprite2D,
-    Tag, Transform,
+    create_prefab_variant, instantiate_prefab, save_prefab_ron, AudioListenerTag, BlueprintRef,
+    BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
+    Collider3DShape, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
+    MeshSource, Name, PrefabData, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
+    Scene, SequencePlayerRef, SerializedScene, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
 };
 use aether_scripting::BlueprintGraph;
 use anyhow::{Context, Result};
 use glam::{Quat, Vec2, Vec3};
 use uuid::Uuid;
+
+const DEMO_3D_CRYSTAL_MONOLITH_SEED: u128 = 0x1030;
+const DEMO_3D_ORBIT_LIGHT_SEED: u128 = 0x1081;
 
 /// Paths written by [`write_showcase_assets`].
 #[derive(Clone, Debug)]
@@ -27,6 +34,12 @@ pub struct ShowcaseAssetPaths {
     pub script_orbit_light: PathBuf,
     pub script_beacon_2d: PathBuf,
     pub prefab_crate: PathBuf,
+    pub prefab_gold_crate_variant: PathBuf,
+    pub matgraph_plasma_energy: PathBuf,
+    pub matgraph_iridescent_metal: PathBuf,
+    pub matgraph_procedural_checker: PathBuf,
+    pub anim_biped: PathBuf,
+    pub seq_showcase: PathBuf,
 }
 
 /// Deterministic UUID generator so exported showcase assets stay byte-stable across runs.
@@ -105,6 +118,7 @@ pub fn build_physics_crate_prefab() -> PrefabData {
                 emissive: [0.0, 0.0, 0.0],
                 emissive_strength: 0.0,
                 albedo_texture: None,
+                ..Default::default()
             },
             cast_shadows: true,
             visible: true,
@@ -135,6 +149,27 @@ pub fn build_physics_crate_prefab() -> PrefabData {
         PrefabData::from_subtree(&scene, crate_entity, "PhysicsCrate").expect("valid crate prefab");
     prefab.source_path = Some("prefabs/physics_crate.prefab.ron".to_string());
     prefab
+}
+
+/// Builds the brushed-gold physics crate prefab variant derived from `physics_crate.prefab.ron`.
+pub fn build_gold_crate_variant_prefab() -> PrefabData {
+    let base = build_physics_crate_prefab();
+    let mut overrides = HashMap::new();
+    overrides.insert(
+        "material.base_color".to_string(),
+        FieldValue::Color([0.96, 0.72, 0.18, 1.0]),
+    );
+    overrides.insert("material.metallic".to_string(), FieldValue::Float(0.95));
+    overrides.insert("material.roughness".to_string(), FieldValue::Float(0.20));
+
+    let mut variant = create_prefab_variant(
+        "Gold Crate Variant",
+        "prefabs/physics_crate.prefab.ron",
+        &base,
+        overrides,
+    );
+    variant.source_path = Some("prefabs/gold_crate_variant.prefab.ron".to_string());
+    variant
 }
 
 /// Builds the canonical 3D PBR showcase scene (`assets/scenes/demo_3d.aether.ron`).
@@ -186,6 +221,7 @@ pub fn build_demo_3d_scene() -> Scene {
                 emissive: [0.0, 0.0, 0.0],
                 emissive_strength: 0.0,
                 albedo_texture: None,
+                ..Default::default()
             },
             cast_shadows: false,
             visible: true,
@@ -293,6 +329,7 @@ pub fn build_demo_3d_scene() -> Scene {
                 emissive: [0.04, 0.84, 1.0],
                 emissive_strength: 1.85,
                 albedo_texture: None,
+                ..Default::default()
             },
             cast_shadows: false,
             visible: true,
@@ -302,7 +339,7 @@ pub fn build_demo_3d_scene() -> Scene {
     // Uniform-scale Blueprint root driving the floating glowing cyan monolith + orbital shards.
     let crystal_root = spawn_named(
         &mut scene,
-        0x1030,
+        DEMO_3D_CRYSTAL_MONOLITH_SEED,
         "CrystalMonolith",
         Transform::from_pos_rot_scale(Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY, Vec3::ONE),
     );
@@ -335,6 +372,8 @@ pub fn build_demo_3d_scene() -> Scene {
                 emissive: [0.05, 0.82, 1.0],
                 emissive_strength: 1.55,
                 albedo_texture: None,
+                shader_graph: Some("materials/plasma_energy.matgraph.ron".to_string()),
+                ..Default::default()
             },
             cast_shadows: true,
             visible: true,
@@ -373,6 +412,7 @@ pub fn build_demo_3d_scene() -> Scene {
                     emissive: [1.0, 0.62, 0.16],
                     emissive_strength: 0.9,
                     albedo_texture: None,
+                    ..Default::default()
                 },
                 cast_shadows: true,
                 visible: true,
@@ -579,6 +619,59 @@ pub fn build_demo_3d_scene() -> Scene {
         }
     }
 
+    // Prefab variant instance with an extra local override so Inspector shows live Prefab Diffs.
+    let gold_variant = build_gold_crate_variant_prefab();
+    let mut gold_local_overrides = HashMap::new();
+    gold_local_overrides.insert("material.roughness".to_string(), FieldValue::Float(0.28));
+    let gold_crate = instantiate_prefab(&mut scene, &gold_variant, &gold_local_overrides)
+        .expect("instantiate gold crate variant");
+    let _ = scene.world.insert_one(gold_crate, stable_guid(0x1064));
+    let _ = scene
+        .world
+        .insert_one(gold_crate, Name("GoldCrateVariant".to_string()));
+    if let Ok(mut tf) = scene.world.get::<&mut Transform>(gold_crate) {
+        tf.position = Vec3::new(1.85, 0.38, 2.75);
+        tf.set_euler_degrees(Vec3::new(0.0, 22.0, 0.0));
+    }
+
+    // Stylized metallic-robot biped standing cleanly on y = 0.0 facing slightly toward the camera.
+    let hero_biped = spawn_named(
+        &mut scene,
+        0x1068,
+        "HeroBiped",
+        Transform::from_pos_rot_scale(
+            Vec3::new(-3.2, 0.0, 0.4),
+            Quat::from_rotation_y(196.0_f32.to_radians()),
+            Vec3::ONE,
+        ),
+    );
+    let _ = scene.world.insert_one(
+        hero_biped,
+        MeshRenderer {
+            mesh: MeshSource::Asset(BUILTIN_RIGGED_BIPED.to_string()),
+            material: MaterialData {
+                base_color: [0.92, 0.94, 0.98, 1.0],
+                metallic: 0.72,
+                roughness: 0.24,
+                ..Default::default()
+            },
+            cast_shadows: true,
+            visible: true,
+        },
+    );
+    let _ = scene.world.insert_one(
+        hero_biped,
+        SkinnedMesh {
+            skeleton_asset: BUILTIN_RIGGED_BIPED.to_string(),
+            animator_asset: Some("animations/biped_animator.anim.ron".to_string()),
+            active_clip: Some("Wave".to_string()),
+            speed: 1.0,
+            playing: true,
+            blend_param: 0.0,
+            bone_matrices: Vec::new(),
+        },
+    );
+
     // Background architectural monument arch (flanking pillars + lintel) with generous clearance.
     let arch_mat = MaterialData {
         base_color: [0.22, 0.20, 0.19, 1.0],
@@ -627,7 +720,7 @@ pub fn build_demo_3d_scene() -> Scene {
         },
     );
 
-    // Standing brushed-bronze torus framing the crystal monolith cleanly inside the arch.
+    // Standing iridescent-metal torus framing the crystal monolith cleanly inside the arch.
     let backdrop_torus = spawn_named(
         &mut scene,
         0x1073,
@@ -646,6 +739,7 @@ pub fn build_demo_3d_scene() -> Scene {
                 base_color: [0.72, 0.46, 0.16, 1.0],
                 metallic: 0.94,
                 roughness: 0.24,
+                shader_graph: Some("materials/iridescent_metal.matgraph.ron".to_string()),
                 ..Default::default()
             },
             cast_shadows: true,
@@ -705,7 +799,7 @@ pub fn build_demo_3d_scene() -> Scene {
     // Orbiting warm point light driven by Rhai, paired with an emissive marker orb child.
     let orbit_light = spawn_named(
         &mut scene,
-        0x1081,
+        DEMO_3D_ORBIT_LIGHT_SEED,
         "OrbitWarmLight",
         Transform::from_pos_rot_scale(Vec3::new(4.8, 3.2, 0.0), Quat::IDENTITY, Vec3::ONE),
     );
@@ -743,6 +837,7 @@ pub fn build_demo_3d_scene() -> Scene {
                 emissive: [1.0, 0.58, 0.20],
                 emissive_strength: 3.2,
                 albedo_texture: None,
+                ..Default::default()
             },
             cast_shadows: false,
             visible: true,
@@ -764,6 +859,18 @@ pub fn build_demo_3d_scene() -> Scene {
             color: [0.35, 0.65, 1.0],
             intensity: 7.0,
             cast_shadows: false,
+        },
+    );
+
+    // Looping timeline sequence animating the orbiting key light and monolith events.
+    let cinematic = spawn_named(&mut scene, 0x1090, "ShowcaseCinematic", Transform::default());
+    let _ = scene.world.insert_one(
+        cinematic,
+        SequencePlayerRef {
+            path: "sequences/showcase_cinematic.seq.ron".to_string(),
+            playing: true,
+            looping: true,
+            time: 0.0,
         },
     );
 
@@ -905,105 +1012,86 @@ pub fn build_demo_2d_scene() -> Scene {
         );
     }
 
-    // Wide static ground platform + 2 floating platforms with crisp top trim strips.
-    struct PlatformSpec {
-        seed: u128,
-        trim_seed: u128,
-        name: &'static str,
-        pos: Vec3,
-        size: Vec2,
-        body_color: [f32; 4],
-        trim_color: [f32; 4],
+    // Sculpted 24x12 auto-tiled cavern tilemap (world x in [-9, +9], y in [-5, +4], z_order -1).
+    let tilemap_pos = Vec3::new(0.0, -0.5, -0.5);
+    let mut tilemap = Tilemap2D::new(24, 12, 0.75);
+    tilemap.z_order = -1;
+
+    // 1 = Slate Stone, 2 = Neon Cyan Trim, 3 = Amber Brick, 4 = Moss Platform, 5 = Hazard Gold.
+    for x in 0..24 {
+        tilemap.set_tile(x, 0, 1);
     }
-    let platforms = [
-        PlatformSpec {
-            seed: 0x2020,
-            trim_seed: 0x2021,
-            name: "GroundPlatform",
-            pos: Vec3::new(0.0, -3.9, 0.0),
-            size: Vec2::new(16.4, 0.9),
-            body_color: [0.10, 0.14, 0.22, 1.0],
-            trim_color: [0.08, 0.85, 0.72, 1.0],
-        },
-        PlatformSpec {
-            seed: 0x2022,
-            trim_seed: 0x2023,
-            name: "LeftPlatform",
-            pos: Vec3::new(-4.2, -0.9, 0.0),
-            size: Vec2::new(4.2, 0.45),
-            body_color: [0.14, 0.19, 0.30, 1.0],
-            trim_color: [0.10, 0.65, 1.0, 1.0],
-        },
-        PlatformSpec {
-            seed: 0x2024,
-            trim_seed: 0x2025,
-            name: "RightPlatform",
-            pos: Vec3::new(4.0, 0.3, 0.0),
-            size: Vec2::new(4.2, 0.45),
-            body_color: [0.14, 0.19, 0.30, 1.0],
-            trim_color: [1.0, 0.56, 0.12, 1.0],
-        },
-    ];
-    for spec in platforms {
-        let p = spawn_named(
+    for y in 1..9 {
+        for x in 0..2 {
+            tilemap.set_tile(x, y, if y == 5 || y == 6 { 3 } else { 1 });
+        }
+        for x in 22..24 {
+            tilemap.set_tile(x, y, if y == 5 || y == 6 { 3 } else { 1 });
+        }
+    }
+    // Corner hazard trim markers.
+    tilemap.set_tile(2, 1, 5);
+    tilemap.set_tile(21, 1, 5);
+    // Amber brick arch caps and high central overhang clearing the orbiting beacon.
+    for x in 1..4 {
+        tilemap.set_tile(x, 9, 3);
+    }
+    for x in 20..23 {
+        tilemap.set_tile(x, 9, 3);
+    }
+    for x in 9..15 {
+        tilemap.set_tile(x, 11, 3);
+    }
+    // Left lower moss step & stepped neon-cyan ledge (world y_top = -1.25, x in [-6.75, -2.25]).
+    for x in 2..5 {
+        tilemap.set_tile(x, 2, 4);
+    }
+    for x in 3..9 {
+        tilemap.set_tile(x, 4, 2);
+    }
+    // Right moss platform ledge (world y_top = -0.50, x in [2.25, 6.75]).
+    for x in 15..21 {
+        tilemap.set_tile(x, 5, 4);
+    }
+    tilemap.recompute_auto_tiles();
+
+    let collider_rects = tilemap.bake_collider_rects();
+    let tilemap_entity = spawn_named(
+        &mut scene,
+        0x2020,
+        "CavernTilemap",
+        Transform::from_pos_rot_scale(tilemap_pos, Quat::IDENTITY, Vec3::ONE),
+    );
+    let _ = scene.world.insert_one(tilemap_entity, tilemap);
+
+    // Baked static 2D colliders placed at world coordinates (PhysicsWorld2D syncs local Transform).
+    for (idx, (center_local, half_extents)) in collider_rects.into_iter().enumerate() {
+        let world_pos = Vec3::new(center_local.x, center_local.y + tilemap_pos.y, 0.0);
+        let col_entity = spawn_named(
             &mut scene,
-            spec.seed,
-            spec.name,
-            Transform::from_pos_rot_scale(spec.pos, Quat::IDENTITY, Vec3::ONE),
+            0x2100 + idx as u128,
+            &format!("TilemapCollider_{idx}"),
+            Transform::from_pos_rot_scale(world_pos, Quat::IDENTITY, Vec3::ONE),
         );
         let _ = scene.world.insert_one(
-            p,
-            Sprite2D {
-                texture: None,
-                color: spec.body_color,
-                size: spec.size,
-                pivot: Vec2::splat(0.5),
-                z_order: 0,
-                ..Default::default()
-            },
-        );
-        let _ = scene.world.insert_one(
-            p,
+            col_entity,
             RigidBody2DDesc {
                 body_type: BodyType::Fixed,
                 ..Default::default()
             },
         );
         let _ = scene.world.insert_one(
-            p,
+            col_entity,
             Collider2DDesc {
-                shape: Collider2DShape::Cuboid(spec.size * 0.5),
-                restitution: 0.3,
+                shape: Collider2DShape::Cuboid(half_extents),
+                restitution: 0.28,
                 friction: 0.55,
                 is_sensor: false,
             },
         );
-
-        let trim = spawn_named(
-            &mut scene,
-            spec.trim_seed,
-            &format!("{}_Trim", spec.name),
-            Transform::from_pos_rot_scale(
-                Vec3::new(0.0, spec.size.y * 0.5 - 0.06, 0.0),
-                Quat::IDENTITY,
-                Vec3::ONE,
-            ),
-        );
-        let _ = scene.world.insert_one(
-            trim,
-            Sprite2D {
-                texture: None,
-                color: spec.trim_color,
-                size: Vec2::new(spec.size.x, 0.12),
-                pivot: Vec2::splat(0.5),
-                z_order: 1,
-                ..Default::default()
-            },
-        );
-        let _ = scene.set_parent(trim, Some(p));
     }
 
-    // Vibrant hero character sprite dropping gently onto the main ground platform.
+    // Vibrant hero character sprite dropping gently onto the main stone floor (y_top = -4.25).
     let hero = spawn_named(
         &mut scene,
         0x2030,
@@ -1063,7 +1151,7 @@ pub fn build_demo_2d_scene() -> Scene {
     );
     let _ = scene.set_parent(visor, Some(hero));
 
-    // Dynamic bouncing 2D physics boxes landing across the floating platforms.
+    // Dynamic bouncing 2D physics boxes landing cleanly on the auto-tiled ledges.
     struct BoxSpec {
         seed: u128,
         name: &'static str,
@@ -1076,7 +1164,7 @@ pub fn build_demo_2d_scene() -> Scene {
         BoxSpec {
             seed: 0x2040,
             name: "BounceBox_Amber",
-            pos: Vec3::new(-4.3, 1.6, 0.0),
+            pos: Vec3::new(-4.5, 1.4, 0.0),
             size: Vec2::new(0.95, 0.95),
             color: [0.98, 0.52, 0.06, 1.0],
             restitution: 0.48,
@@ -1084,7 +1172,7 @@ pub fn build_demo_2d_scene() -> Scene {
         BoxSpec {
             seed: 0x2041,
             name: "BounceBox_Coral",
-            pos: Vec3::new(-3.6, 3.0, 0.0),
+            pos: Vec3::new(-3.6, 2.8, 0.0),
             size: Vec2::new(0.78, 0.78),
             color: [0.92, 0.16, 0.18, 1.0],
             restitution: 0.52,
@@ -1092,7 +1180,7 @@ pub fn build_demo_2d_scene() -> Scene {
         BoxSpec {
             seed: 0x2042,
             name: "BounceBox_Mint",
-            pos: Vec3::new(3.7, 2.5, 0.0),
+            pos: Vec3::new(3.8, 1.8, 0.0),
             size: Vec2::new(0.88, 0.88),
             color: [0.10, 0.88, 0.42, 1.0],
             restitution: 0.50,
@@ -1100,31 +1188,25 @@ pub fn build_demo_2d_scene() -> Scene {
         BoxSpec {
             seed: 0x2043,
             name: "BounceBox_Violet",
-            pos: Vec3::new(4.5, 3.8, 0.0),
+            pos: Vec3::new(4.7, 3.0, 0.0),
             size: Vec2::new(0.72, 0.72),
             color: [0.64, 0.18, 0.94, 1.0],
             restitution: 0.54,
         },
     ];
     for spec in boxes {
-        let seed = spec.seed;
-        let name = spec.name;
-        let pos = spec.pos;
-        let size = spec.size;
-        let color = spec.color;
-        let restitution = spec.restitution;
         let b = spawn_named(
             &mut scene,
-            seed,
-            name,
-            Transform::from_pos_rot_scale(pos, Quat::IDENTITY, Vec3::ONE),
+            spec.seed,
+            spec.name,
+            Transform::from_pos_rot_scale(spec.pos, Quat::IDENTITY, Vec3::ONE),
         );
         let _ = scene.world.insert_one(
             b,
             Sprite2D {
                 texture: None,
-                color,
-                size,
+                color: spec.color,
+                size: spec.size,
                 pivot: Vec2::splat(0.5),
                 z_order: 3,
                 ..Default::default()
@@ -1144,8 +1226,8 @@ pub fn build_demo_2d_scene() -> Scene {
         let _ = scene.world.insert_one(
             b,
             Collider2DDesc {
-                shape: Collider2DShape::Cuboid(size * 0.5),
-                restitution,
+                shape: Collider2DShape::Cuboid(spec.size * 0.5),
+                restitution: spec.restitution,
                 friction: 0.4,
                 is_sensor: false,
             },
@@ -1201,11 +1283,240 @@ pub fn build_demo_2d_scene() -> Scene {
     );
     let _ = scene.set_parent(beacon_halo, Some(beacon));
 
+    // Four dynamic Light2D sources illuminating the beveled auto-tiles and sprites.
+    let light_ambient = spawn_named(&mut scene, 0x2060, "Light2D_Ambient", Transform::default());
+    let _ = scene.world.insert_one(
+        light_ambient,
+        Light2D {
+            kind: Light2DKind::Ambient,
+            color: [0.42, 0.48, 0.78],
+            intensity: 0.42,
+            radius: 50.0,
+            falloff: 1.0,
+            cast_shadows: false,
+        },
+    );
+
+    let light_torch = spawn_named(
+        &mut scene,
+        0x2061,
+        "Light2D_WarmTorch",
+        Transform::from_position(Vec3::new(-5.2, 0.3, 0.0)),
+    );
+    let _ = scene.world.insert_one(
+        light_torch,
+        Light2D {
+            kind: Light2DKind::Point,
+            color: [1.0, 0.62, 0.22],
+            intensity: 1.85,
+            radius: 7.5,
+            falloff: 1.35,
+            cast_shadows: true,
+        },
+    );
+
+    let light_hero = spawn_named(
+        &mut scene,
+        0x2062,
+        "Light2D_HeroCyan",
+        Transform::from_position(Vec3::new(0.0, -2.0, 0.0)),
+    );
+    let _ = scene.world.insert_one(
+        light_hero,
+        Light2D {
+            kind: Light2DKind::Point,
+            color: [0.18, 0.88, 1.0],
+            intensity: 1.45,
+            radius: 7.0,
+            falloff: 1.4,
+            cast_shadows: true,
+        },
+    );
+
+    let light_spot = spawn_named(
+        &mut scene,
+        0x2063,
+        "Light2D_MagentaSpot",
+        Transform::from_position(Vec3::new(2.4, 2.9, 0.0)),
+    );
+    let _ = scene.world.insert_one(
+        light_spot,
+        Light2D {
+            kind: Light2DKind::Spot {
+                direction_deg: -75.0,
+                cone_deg: 80.0,
+            },
+            color: [1.0, 0.24, 0.78],
+            intensity: 1.9,
+            radius: 10.5,
+            falloff: 1.1,
+            cast_shadows: true,
+        },
+    );
+
     scene.propagate_transforms();
     scene
 }
 
-/// Writes all canonical showcase scenes, Blueprint, Rhai scripts, and prefab under `assets_root`.
+/// Deterministically sorts entries inside named RON map blocks (e.g. `variant_overrides: { ... }`)
+/// so files serialized from `HashMap` stay byte-identical across runs and processes.
+fn sort_ron_map_blocks(input: &str, field_names: &[&str]) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    let bytes = input.as_bytes();
+
+    while pos < bytes.len() {
+        let mut matched_open = None;
+        for &name in field_names {
+            let pattern = format!("{name}: {{");
+            if input[pos..].starts_with(&pattern) {
+                matched_open = Some(pos + pattern.len());
+                break;
+            }
+        }
+
+        let Some(body_start) = matched_open else {
+            let ch = input[pos..].chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
+            continue;
+        };
+
+        out.push_str(&input[pos..body_start]);
+
+        // Find matching closing brace tracking string escapes and nested braces.
+        let mut depth = 1usize;
+        let mut in_string = false;
+        let mut escape = false;
+        let mut idx = body_start;
+        while idx < bytes.len() && depth > 0 {
+            let ch = input[idx..].chars().next().unwrap();
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+            } else {
+                match ch {
+                    '"' => in_string = true,
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth > 0 {
+                idx += ch.len_utf8();
+            }
+        }
+
+        if depth != 0 {
+            out.push_str(&input[body_start..]);
+            break;
+        }
+
+        let body = &input[body_start..idx];
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            out.push_str(body);
+        } else {
+            let mut entries = split_top_level_ron_entries(body);
+            entries.sort_by(|a, b| a.trim().cmp(b.trim()));
+            let trailing_indent = body
+                .rsplit('\n')
+                .next()
+                .filter(|s| s.chars().all(|c| c == ' ' || c == '\t'))
+                .unwrap_or("");
+            out.push('\n');
+            for entry in entries {
+                out.push_str(entry.trim_matches(|c| c == '\n' || c == '\r'));
+                if !entry.trim_end().ends_with(',') {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(trailing_indent);
+        }
+        out.push('}');
+        pos = idx + 1;
+    }
+
+    out
+}
+
+fn split_top_level_ron_entries(body: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+
+    for (idx, ch) in body.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            ',' if paren == 0 && bracket == 0 && brace == 0 => {
+                let piece = &body[start..idx];
+                if !piece.trim().is_empty() {
+                    entries.push(piece.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = &body[start..];
+    if !tail.trim().is_empty() {
+        entries.push(tail.to_string());
+    }
+    entries
+}
+
+fn write_text_file(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(path, contents).with_context(|| format!("write {}", path.display()))
+}
+
+fn save_scene_deterministic(scene: &Scene, path: &Path) -> Result<()> {
+    let serialized = SerializedScene::from_scene(scene);
+    let raw = ron::ser::to_string_pretty(&serialized, pretty_config())
+        .with_context(|| format!("serialize scene {}", path.display()))?;
+    let sorted = sort_ron_map_blocks(&raw, &["overrides", "variant_overrides"]);
+    write_text_file(path, &sorted)
+}
+
+fn save_prefab_deterministic(prefab: &PrefabData, path: &Path) -> Result<()> {
+    let raw = ron::ser::to_string_pretty(prefab, pretty_config())
+        .with_context(|| format!("serialize prefab {}", path.display()))?;
+    let sorted = sort_ron_map_blocks(&raw, &["variant_overrides", "overrides"]);
+    write_text_file(path, &sorted)
+}
+
+/// Writes all canonical M1 + M2 showcase scenes, Blueprint, Rhai scripts, material graphs,
+/// animation state machine, cinematic sequence, and prefabs under `assets_root`.
 pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let scene_3d = assets_root.join("scenes/demo_3d.aether.ron");
     let scene_2d = assets_root.join("scenes/demo_2d.aether.ron");
@@ -1213,30 +1524,66 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let script_orbit_light = assets_root.join("scripts/orbit_light.rhai");
     let script_beacon_2d = assets_root.join("scripts/beacon_2d.rhai");
     let prefab_crate = assets_root.join("prefabs/physics_crate.prefab.ron");
+    let prefab_gold_crate_variant = assets_root.join("prefabs/gold_crate_variant.prefab.ron");
+    let matgraph_plasma_energy = assets_root.join("materials/plasma_energy.matgraph.ron");
+    let matgraph_iridescent_metal = assets_root.join("materials/iridescent_metal.matgraph.ron");
+    let matgraph_procedural_checker = assets_root.join("materials/procedural_checker.matgraph.ron");
+    let anim_biped = assets_root.join("animations/biped_animator.anim.ron");
+    let seq_showcase = assets_root.join("sequences/showcase_cinematic.seq.ron");
 
     let bp = BlueprintGraph::demo_spin_and_bob();
     bp.save_ron(&blueprint_spin_bob)
         .with_context(|| format!("write {}", blueprint_spin_bob.display()))?;
 
-    if let Some(parent) = script_orbit_light.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&script_orbit_light, demo_orbit_light_rhai())
-        .with_context(|| format!("write {}", script_orbit_light.display()))?;
-    fs::write(&script_beacon_2d, demo_beacon_2d_rhai())
-        .with_context(|| format!("write {}", script_beacon_2d.display()))?;
+    write_text_file(&script_orbit_light, demo_orbit_light_rhai())?;
+    write_text_file(&script_beacon_2d, demo_beacon_2d_rhai())?;
 
     let prefab = build_physics_crate_prefab();
     save_prefab_ron(&prefab, &prefab_crate)
         .with_context(|| format!("write {}", prefab_crate.display()))?;
 
+    let gold_variant = build_gold_crate_variant_prefab();
+    save_prefab_deterministic(&gold_variant, &prefab_gold_crate_variant)?;
+
+    for (path, graph) in [
+        (&matgraph_plasma_energy, MaterialGraph::preset_plasma_energy()),
+        (
+            &matgraph_iridescent_metal,
+            MaterialGraph::preset_iridescent_metal(),
+        ),
+        (
+            &matgraph_procedural_checker,
+            MaterialGraph::preset_procedural_checker(),
+        ),
+    ] {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        graph
+            .save_ron(path)
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+
+    let biped_anim = AnimStateMachine::demo_biped_state_machine();
+    let biped_ron = biped_anim
+        .to_ron_string()
+        .with_context(|| format!("serialize {}", anim_biped.display()))?;
+    let biped_sorted = sort_ron_map_blocks(&biped_ron, &["float_params", "bool_params"]);
+    write_text_file(&anim_biped, &biped_sorted)?;
+
+    let showcase_seq = SequenceAsset::demo_showcase_sequence(
+        stable_guid(DEMO_3D_ORBIT_LIGHT_SEED),
+        stable_guid(DEMO_3D_CRYSTAL_MONOLITH_SEED),
+    );
+    showcase_seq
+        .save_ron(&seq_showcase)
+        .with_context(|| format!("write {}", seq_showcase.display()))?;
+
     let s3d = build_demo_3d_scene();
-    save_scene_ron(&s3d, &scene_3d)
-        .with_context(|| format!("write {}", scene_3d.display()))?;
+    save_scene_deterministic(&s3d, &scene_3d)?;
 
     let s2d = build_demo_2d_scene();
-    save_scene_ron(&s2d, &scene_2d)
-        .with_context(|| format!("write {}", scene_2d.display()))?;
+    save_scene_deterministic(&s2d, &scene_2d)?;
 
     Ok(ShowcaseAssetPaths {
         scene_3d,
@@ -1245,5 +1592,11 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
         script_orbit_light,
         script_beacon_2d,
         prefab_crate,
+        prefab_gold_crate_variant,
+        matgraph_plasma_energy,
+        matgraph_iridescent_metal,
+        matgraph_procedural_checker,
+        anim_biped,
+        seq_showcase,
     })
 }

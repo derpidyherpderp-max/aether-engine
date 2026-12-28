@@ -3,6 +3,7 @@
 pub mod database;
 pub mod error;
 pub mod mesh;
+pub mod skinning;
 pub mod texture;
 
 pub use database::{
@@ -11,8 +12,9 @@ pub use database::{
 pub use error::AssetError;
 pub use mesh::{
     create_capsule, create_cube, create_cylinder, create_plane, create_quad, create_torus,
-    create_uv_sphere, load_gltf, load_obj, Aabb, MeshData, Vertex3D,
+    create_uv_sphere, load_gltf, load_obj, Aabb, MeshData, SkinVertexData, Vertex3D,
 };
+pub use skinning::{create_rigged_biped, load_gltf_rigged, RiggedModelData, BUILTIN_RIGGED_BIPED};
 pub use texture::{checkerboard, flat_normal_1x1, load_texture, uv_grid, white_1x1, TextureData};
 
 #[cfg(test)]
@@ -259,5 +261,426 @@ f 1/1 2/2 3/3
             thread::sleep(Duration::from_millis(25));
         }
         assert!(saw_event, "expected create/modify event for test.rhai");
+    }
+
+    #[test]
+    fn m2_asset_kinds_classify_compound_ron_suffixes() {
+        let cases = [
+            ("shaders/metal.matgraph.ron", AssetKind::MaterialGraph),
+            ("shaders/BASIC.MATGRAPH.RON", AssetKind::MaterialGraph),
+            ("materials/steel.mat.ron", AssetKind::Material),
+            ("anims/run.anim.ron", AssetKind::Animation),
+            ("cutscenes/intro.seq.ron", AssetKind::Sequence),
+            ("levels/overworld.tilemap.ron", AssetKind::Tilemap),
+            ("scenes/demo.aether.ron", AssetKind::Scene),
+            ("prefabs/bot.prefab.ron", AssetKind::Prefab),
+            ("blueprints/door.bp.ron", AssetKind::Blueprint),
+            ("misc/custom.ron", AssetKind::Unknown),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                AssetKind::from_path(std::path::Path::new(path)),
+                expected,
+                "unexpected kind for {path}"
+            );
+        }
+
+        let tmp = TempDir::new("aether_m2_kinds");
+        fs::write(tmp.0.join("pbr.matgraph.ron"), "()").expect("write matgraph");
+        fs::write(tmp.0.join("idle.anim.ron"), "()").expect("write anim");
+        fs::write(tmp.0.join("intro.seq.ron"), "()").expect("write seq");
+        fs::write(tmp.0.join("map.tilemap.ron"), "()").expect("write tilemap");
+
+        let mut server = AssetServer::new(&tmp.0);
+        assert_eq!(server.scan().expect("scan"), 4);
+        assert_eq!(server.entries_of_kind(AssetKind::MaterialGraph).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::Animation).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::Sequence).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::Tilemap).len(), 1);
+    }
+
+    #[test]
+    fn skin_vertex_data_layout_and_normalization() {
+        assert_eq!(std::mem::size_of::<SkinVertexData>(), 32);
+        assert_eq!(std::mem::align_of::<SkinVertexData>(), 4);
+
+        let def = SkinVertexData::default();
+        assert_eq!(def.joint_indices, [0; 4]);
+        assert_eq!(def.joint_weights, [1.0, 0.0, 0.0, 0.0]);
+        let bytes = bytemuck::bytes_of(&def);
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(*bytemuck::from_bytes::<SkinVertexData>(bytes), def);
+
+        let norm = SkinVertexData::normalized([1, 2, 3, 4], [2.0, 2.0, -1.0, f32::NAN]);
+        assert_eq!(norm.joint_weights, [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(
+            SkinVertexData::normalized([3, 4, 5, 6], [0.0, -2.0, f32::INFINITY, 0.0]),
+            def
+        );
+    }
+
+    #[test]
+    fn mesh_merge_preserves_and_pads_skin_data() {
+        let mut a = create_quad(1.0, 1.0);
+        let mut b = create_quad(2.0, 2.0);
+        assert!(a.skin.is_none() && b.skin.is_none());
+
+        // None + None -> None
+        let mut nn = a.clone();
+        nn.merge(&b);
+        assert!(nn.skin.is_none());
+
+        let custom_a = vec![SkinVertexData::rigid(3); a.vertices.len()];
+        let custom_b = vec![
+            SkinVertexData::normalized([1, 2, 0, 0], [0.25, 0.75, 0.0, 0.0]);
+            b.vertices.len()
+        ];
+
+        // Some + None -> padded default tail
+        a.skin = Some(custom_a.clone());
+        let mut sn = a.clone();
+        sn.merge(&b);
+        let sn_skin = sn.skin.as_ref().expect("skin present");
+        assert_eq!(sn_skin.len(), sn.vertices.len());
+        assert_eq!(&sn_skin[..4], custom_a.as_slice());
+        assert!(sn_skin[4..].iter().all(|s| *s == SkinVertexData::default()));
+
+        // None + Some -> padded default head
+        b.skin = Some(custom_b.clone());
+        let mut ns = create_quad(1.0, 1.0);
+        ns.merge(&b);
+        let ns_skin = ns.skin.as_ref().expect("skin present");
+        assert_eq!(ns_skin.len(), ns.vertices.len());
+        assert!(ns_skin[..4].iter().all(|s| *s == SkinVertexData::default()));
+        assert_eq!(&ns_skin[4..], custom_b.as_slice());
+
+        // Some + Some -> concatenated cleanly
+        let mut ss = a.clone();
+        ss.merge(&b);
+        let ss_skin = ss.skin.as_ref().expect("skin present");
+        assert_eq!(ss_skin.len(), ss.vertices.len());
+        assert_eq!(&ss_skin[..4], custom_a.as_slice());
+        assert_eq!(&ss_skin[4..], custom_b.as_slice());
+    }
+
+    fn assert_valid_skinned_mesh(mesh: &MeshData, joint_count: usize) {
+        assert!(!mesh.vertices.is_empty());
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+
+        let skin = mesh.skin.as_ref().expect("skinned mesh must have skin data");
+        assert_eq!(skin.len(), mesh.vertices.len());
+        for (i, s) in skin.iter().enumerate() {
+            let mut sum = 0.0_f32;
+            for (&idx, &w) in s.joint_indices.iter().zip(&s.joint_weights) {
+                assert!(
+                    (idx as usize) < joint_count,
+                    "vertex {i} joint index {idx} out of range ({joint_count})"
+                );
+                assert!(w.is_finite() && w >= 0.0, "invalid weight {w} at vertex {i}");
+                sum += w;
+            }
+            assert!(
+                (sum - 1.0).abs() < 1e-4,
+                "vertex {i} weights sum to {sum}, expected 1.0"
+            );
+        }
+
+        for v in &mesh.vertices {
+            let n = Vec3::from(v.normal);
+            assert!(n.is_finite() && (n.length() - 1.0).abs() < 1e-3);
+            let t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+            assert!(t.is_finite() && (t.length() - 1.0).abs() < 1e-3);
+            assert!(n.dot(t).abs() < 1e-2);
+            assert!(v.tangent[3] == 1.0 || v.tangent[3] == -1.0);
+        }
+
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let v0 = &mesh.vertices[tri[0] as usize];
+            let v1 = &mesh.vertices[tri[1] as usize];
+            let v2 = &mesh.vertices[tri[2] as usize];
+            let p0 = Vec3::from(v0.position);
+            let p1 = Vec3::from(v1.position);
+            let p2 = Vec3::from(v2.position);
+            let face_n = (p1 - p0).cross(p2 - p0);
+            if face_n.length_squared() < 1e-10 {
+                continue;
+            }
+            let avg_n = (Vec3::from(v0.normal) + Vec3::from(v1.normal) + Vec3::from(v2.normal))
+                .normalize_or_zero();
+            assert!(
+                face_n.dot(avg_n) > 0.0,
+                "skinned mesh winding inverted: face_n={face_n:?}, avg_n={avg_n:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_rigged_biped_geometry_weights_and_clips_are_valid() {
+        let model = create_rigged_biped();
+        assert_eq!(model.skeleton.joints.len(), 9);
+        assert_eq!(model.meshes.len(), 2);
+        assert_eq!(model.meshes[0].0, "Body");
+        assert_eq!(model.meshes[1].0, "Visor");
+
+        let mut used_joints = [false; 9];
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (_, mesh) in &model.meshes {
+            assert_valid_skinned_mesh(mesh, model.skeleton.joints.len());
+            min_y = min_y.min(mesh.aabb.min.y);
+            max_y = max_y.max(mesh.aabb.max.y);
+            for s in mesh.skin.as_ref().unwrap() {
+                for (&idx, &w) in s.joint_indices.iter().zip(&s.joint_weights) {
+                    if w > 0.0 {
+                        used_joints[idx as usize] = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            used_joints.iter().all(|&u| u),
+            "expected all 9 joints to influence vertices: {used_joints:?}"
+        );
+        assert!(min_y.abs() < 1e-5, "feet must rest at y = 0.0, got {min_y}");
+        assert!(
+            (max_y - 2.0).abs() < 0.02,
+            "biped height must be ~2.0, got {max_y}"
+        );
+
+        // Visor faces -Z forward.
+        let visor = &model.meshes[1].1;
+        assert!(visor.aabb.center().z < -0.1, "visor must sit on -Z front");
+
+        // Rest-pose skin matrices are identity.
+        let rest = model.skeleton.rest_poses();
+        for (i, mat) in model.skeleton.compute_skin_matrices(&rest).iter().enumerate() {
+            let diff = mat
+                .to_cols_array()
+                .iter()
+                .zip(glam::Mat4::IDENTITY.to_cols_array())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(diff < 1e-5, "joint {i} rest skin matrix not identity (diff {diff})");
+        }
+
+        let clip_names: Vec<&str> = model.clips.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(clip_names, vec!["Idle", "Walk", "Wave"]);
+    }
+
+    fn build_glb(json_str: &str, bin_data: &[u8]) -> Vec<u8> {
+        let mut json_bytes = json_str.as_bytes().to_vec();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let mut bin_bytes = bin_data.to_vec();
+        while !bin_bytes.len().is_multiple_of(4) {
+            bin_bytes.push(0);
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin_bytes.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+
+        glb.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin_bytes);
+        glb
+    }
+
+    fn push_f32s(buf: &mut Vec<u8>, vals: &[f32]) -> (usize, usize) {
+        let offset = buf.len();
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        (offset, buf.len() - offset)
+    }
+
+    #[test]
+    fn load_gltf_rigged_parses_skin_normalizes_weights_and_extracts_clips() {
+        let tmp = TempDir::new("aether_gltf_rigged");
+        let glb_path = tmp.0.join("rigged.glb");
+
+        let mut bin = Vec::new();
+        let (pos_off, pos_len) = push_f32s(
+            &mut bin,
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        );
+        let joints_off = bin.len();
+        // 3 vertices x 4 u8 joint indices (including an out-of-range index 9 clamped to 1).
+        bin.extend_from_slice(&[0, 1, 0, 0, 1, 9, 0, 0, 0, 1, 0, 0]);
+        let joints_len = bin.len() - joints_off;
+        let (weights_off, weights_len) = push_f32s(
+            &mut bin,
+            &[
+                2.0, 2.0, 0.0, 0.0, // unnormalized -> [0.5, 0.5, 0, 0]
+                0.0, 0.0, 0.0, 0.0, // zero sum -> default [1, 0, 0, 0]
+                1.0, 3.0, 0.0, 0.0, // unnormalized -> [0.25, 0.75, 0, 0]
+            ],
+        );
+        let ibm0 = glam::Mat4::IDENTITY.to_cols_array();
+        let ibm1 = glam::Mat4::from_translation(Vec3::new(0.0, -2.0, 0.0)).to_cols_array();
+        let mut ibms = Vec::with_capacity(32);
+        ibms.extend_from_slice(&ibm0);
+        ibms.extend_from_slice(&ibm1);
+        let (ibm_off, ibm_len) = push_f32s(&mut bin, &ibms);
+        let (t_in_off, t_in_len) = push_f32s(&mut bin, &[0.0, 1.0]);
+        let (t_out_off, t_out_len) = push_f32s(&mut bin, &[0.0, 2.0, 0.0, 0.0, 3.0, 0.0]);
+        let (r_in_off, r_in_len) = push_f32s(&mut bin, &[0.0, 0.5, 1.0]);
+        let q0 = glam::Quat::IDENTITY.to_array();
+        let q1 = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).to_array();
+        let q2 = glam::Quat::IDENTITY.to_array();
+        let mut rots = Vec::with_capacity(12);
+        rots.extend_from_slice(&q0);
+        rots.extend_from_slice(&q1);
+        rots.extend_from_slice(&q2);
+        let (r_out_off, r_out_len) = push_f32s(&mut bin, &rots);
+
+        let json = format!(
+            r#"{{
+  "asset": {{ "version": "2.0" }},
+  "buffers": [{{ "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len} }},
+    {{ "buffer": 0, "byteOffset": {joints_off}, "byteLength": {joints_len} }},
+    {{ "buffer": 0, "byteOffset": {weights_off}, "byteLength": {weights_len} }},
+    {{ "buffer": 0, "byteOffset": {ibm_off}, "byteLength": {ibm_len} }},
+    {{ "buffer": 0, "byteOffset": {t_in_off}, "byteLength": {t_in_len} }},
+    {{ "buffer": 0, "byteOffset": {t_out_off}, "byteLength": {t_out_len} }},
+    {{ "buffer": 0, "byteOffset": {r_in_off}, "byteLength": {r_in_len} }},
+    {{ "buffer": 0, "byteOffset": {r_out_off}, "byteLength": {r_out_len} }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] }},
+    {{ "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" }},
+    {{ "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" }},
+    {{ "bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4" }},
+    {{ "bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1] }},
+    {{ "bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC3" }},
+    {{ "bufferView": 6, "componentType": 5126, "count": 3, "type": "SCALAR", "min": [0], "max": [1] }},
+    {{ "bufferView": 7, "componentType": 5126, "count": 3, "type": "VEC4" }}
+  ],
+  "meshes": [{{
+    "name": "Tri",
+    "primitives": [{{
+      "attributes": {{ "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 }}
+    }}]
+  }}],
+  "nodes": [
+    {{ "name": "RootJoint", "children": [1] }},
+    {{ "name": "ChildJoint", "translation": [0.0, 2.0, 0.0] }},
+    {{ "name": "MeshNode", "mesh": 0, "skin": 0 }}
+  ],
+  "skins": [{{
+    "name": "TestRig",
+    "inverseBindMatrices": 3,
+    "joints": [0, 1]
+  }}],
+  "animations": [{{
+    "name": "Lift",
+    "samplers": [
+      {{ "input": 4, "output": 5, "interpolation": "LINEAR" }},
+      {{ "input": 6, "output": 7, "interpolation": "LINEAR" }}
+    ],
+    "channels": [
+      {{ "sampler": 0, "target": {{ "node": 1, "path": "translation" }} }},
+      {{ "sampler": 1, "target": {{ "node": 1, "path": "rotation" }} }}
+    ]
+  }}],
+  "scenes": [{{ "nodes": [0, 2] }}],
+  "scene": 0
+}}"#,
+            bin.len()
+        );
+        fs::write(&glb_path, build_glb(&json, &bin)).expect("write glb");
+
+        let rigged = load_gltf_rigged(&glb_path).expect("load rigged glb");
+        assert_eq!(rigged.skeleton.name, "TestRig");
+        assert_eq!(rigged.skeleton.joints.len(), 2);
+        assert_eq!(rigged.skeleton.joints[0].parent, None);
+        assert_eq!(rigged.skeleton.joints[1].parent, Some(0));
+
+        let rest = rigged.skeleton.rest_poses();
+        let rest_skins = rigged.skeleton.compute_skin_matrices(&rest);
+        for m in rest_skins {
+            assert!((m.w_axis.truncate()).length() < 1e-5);
+        }
+
+        assert_eq!(rigged.meshes.len(), 1);
+        let skin = rigged.meshes[0].1.skin.as_ref().expect("skin");
+        assert_eq!(skin[0].joint_indices, [0, 1, 0, 0]);
+        assert_eq!(skin[0].joint_weights, [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(skin[1], SkinVertexData::default());
+        assert_eq!(skin[2].joint_indices, [0, 1, 0, 0]);
+        assert_eq!(skin[2].joint_weights, [0.25, 0.75, 0.0, 0.0]);
+
+        assert_eq!(rigged.clips.len(), 1);
+        let clip = &rigged.clips[0];
+        assert_eq!(clip.name, "Lift");
+        assert!((clip.duration - 1.0).abs() < 1e-5);
+        let poses_mid = clip.sample_poses(0.5, &rigged.skeleton);
+        assert!((poses_mid[1].translation - Vec3::new(0.0, 2.5, 0.0)).length() < 1e-4);
+        assert!(poses_mid[1].rotation.dot(glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)).abs() > 0.999);
+        assert!((poses_mid[1].scale - Vec3::ONE).length() < 1e-5);
+
+        // AssetServer caches both built-in biped and GLB rigged models.
+        let mut server = AssetServer::new(&tmp.0);
+        let b1 = server.load_rigged_biped();
+        let b2 = server
+            .load_rigged_model(BUILTIN_RIGGED_BIPED)
+            .expect("load builtin biped");
+        assert!(std::sync::Arc::ptr_eq(&b1, &b2));
+
+        let g1 = server.load_rigged_model("rigged.glb").expect("load glb 1");
+        let g2 = server.load_rigged_model("rigged.glb").expect("load glb 2");
+        assert!(std::sync::Arc::ptr_eq(&g1, &g2));
+        server.invalidate(&glb_path);
+        let g3 = server.load_rigged_model("rigged.glb").expect("load glb 3");
+        assert!(!std::sync::Arc::ptr_eq(&g1, &g3));
+        assert!(server.load_rigged_model("nope.obj").is_err());
+    }
+
+    #[test]
+    fn load_gltf_rigged_unskinned_falls_back_to_single_root_joint() {
+        let tmp = TempDir::new("aether_gltf_unskinned");
+        let glb_path = tmp.0.join("static.glb");
+
+        let mut bin = Vec::new();
+        let (pos_off, pos_len) = push_f32s(
+            &mut bin,
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        );
+        let json = format!(
+            r#"{{
+  "asset": {{ "version": "2.0" }},
+  "buffers": [{{ "byteLength": {} }}],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len} }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] }}
+  ],
+  "meshes": [{{ "name": "StaticTri", "primitives": [{{ "attributes": {{ "POSITION": 0 }} }}] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "scenes": [{{ "nodes": [0] }}],
+  "scene": 0
+}}"#,
+            bin.len()
+        );
+        fs::write(&glb_path, build_glb(&json, &bin)).expect("write glb");
+
+        let rigged = load_gltf_rigged(&glb_path).expect("load unskinned glb");
+        assert_eq!(rigged.skeleton.joints.len(), 1);
+        assert_eq!(rigged.skeleton.joints[0].name, "Root");
+        assert!(rigged.clips.is_empty());
+        let skin = rigged.meshes[0].1.skin.as_ref().expect("fallback skin");
+        assert_eq!(skin.len(), 3);
+        assert!(skin.iter().all(|s| *s == SkinVertexData::default()));
     }
 }

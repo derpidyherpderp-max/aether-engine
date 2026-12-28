@@ -4,17 +4,22 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use aether_animation::{
+    AnimStateMachine, AnimationClip, KeyframeValue, SequenceAsset, SequencePlayer, TrackProperty,
+};
 use aether_assets::AssetServer;
 use aether_audio::{AudioBus, AudioEngine, SoundInstanceId};
 use aether_core::hecs::Entity;
-use aether_core::{ConsoleLogBuffer, EngineTime, InputState, SignalBus};
+use aether_core::{ConsoleLogBuffer, EngineTime, InputState, SignalBus, SignalPayload};
+use aether_material::MaterialGraph;
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
 use aether_render::{
     GpuContext, RenderOptions, RenderStats, ShadingMode, ViewportCamera, ViewportRenderer,
 };
 use aether_scene::{
-    load_scene_ron, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, CameraProjection,
-    GlobalTransform, MeshRenderer, RhaiScriptRef, Scene, Sprite2D,
+    load_scene_ron, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, CameraComponent,
+    CameraProjection, GlobalTransform, LightComponent, MeshRenderer, RhaiScriptRef, Scene,
+    SequencePlayerRef, SkinnedMesh, Sprite2D, Tilemap2D, Transform,
 };
 use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
@@ -80,9 +85,9 @@ pub fn infer_assets_root(scene_path: &Path) -> PathBuf {
     default_assets_root()
 }
 
-/// Returns `true` when `scene` should be rendered in 2D orthographic sprite mode:
+/// Returns `true` when `scene` should be rendered in 2D orthographic sprite/tilemap mode:
 /// either the primary camera uses `CameraProjection::Orthographic`, or the scene contains
-/// at least one active `Sprite2D` entity and zero active `MeshRenderer` entities.
+/// at least one active `Sprite2D` or `Tilemap2D` entity and zero active visible `MeshRenderer` entities.
 pub fn detect_2d_mode(scene: &Scene) -> bool {
     if let Some((_, _, cam)) = scene.primary_camera() {
         if matches!(cam.projection, CameraProjection::Orthographic { .. }) {
@@ -90,25 +95,43 @@ pub fn detect_2d_mode(scene: &Scene) -> bool {
         }
     }
 
-    let mut has_sprite = false;
-    let mut has_mesh = false;
-    for (_, _, active) in scene.world.query::<(Entity, &Sprite2D, Option<&Active>)>().iter() {
+    let mut has_2d = false;
+    for (_, _, active) in scene
+        .world
+        .query::<(Entity, &Sprite2D, Option<&Active>)>()
+        .iter()
+    {
         if active.is_none_or(|a| a.0) {
-            has_sprite = true;
+            has_2d = true;
             break;
         }
     }
+    if !has_2d {
+        for (_, _, active) in scene
+            .world
+            .query::<(Entity, &Tilemap2D, Option<&Active>)>()
+            .iter()
+        {
+            if active.is_none_or(|a| a.0) {
+                has_2d = true;
+                break;
+            }
+        }
+    }
+    if !has_2d {
+        return false;
+    }
+
     for (_, mr, active) in scene
         .world
         .query::<(Entity, &MeshRenderer, Option<&Active>)>()
         .iter()
     {
         if active.is_none_or(|a| a.0) && mr.visible {
-            has_mesh = true;
-            break;
+            return false;
         }
     }
-    has_sprite && !has_mesh
+    true
 }
 
 /// Standalone zero-editor game simulation runner.
@@ -133,6 +156,14 @@ pub struct GameRunner {
     started_rhai: HashSet<Entity>,
     started_audio: HashSet<Entity>,
     active_audio_emitters: HashMap<Entity, SoundInstanceId>,
+    loaded_material_graphs: HashMap<String, MaterialGraph>,
+    failed_material_graphs: HashSet<String>,
+    anim_machines: HashMap<Entity, (String, AnimStateMachine)>,
+    anim_times: HashMap<Entity, f32>,
+    failed_anim_assets: HashSet<String>,
+    sequences: HashMap<String, SequenceAsset>,
+    sequence_players: HashMap<Entity, (String, SequencePlayer)>,
+    failed_sequences: HashSet<String>,
     last_render_stats: RenderStats,
 }
 
@@ -241,6 +272,14 @@ impl GameRunner {
             started_rhai: HashSet::new(),
             started_audio: HashSet::new(),
             active_audio_emitters: HashMap::new(),
+            loaded_material_graphs: HashMap::new(),
+            failed_material_graphs: HashSet::new(),
+            anim_machines: HashMap::new(),
+            anim_times: HashMap::new(),
+            failed_anim_assets: HashSet::new(),
+            sequences: HashMap::new(),
+            sequence_players: HashMap::new(),
+            failed_sequences: HashSet::new(),
             last_render_stats: RenderStats::default(),
         }
     }
@@ -270,6 +309,21 @@ impl GameRunner {
         self.rhai_bindings.len()
     }
 
+    /// Returns the number of `.matgraph.ron` shader graphs loaded from scene materials.
+    pub fn loaded_material_graph_count(&self) -> usize {
+        self.loaded_material_graphs.len()
+    }
+
+    /// Returns the number of loaded `.seq.ron` sequence assets.
+    pub fn loaded_sequence_count(&self) -> usize {
+        self.sequences.len()
+    }
+
+    /// Returns the number of active skeletal animation state machine instances.
+    pub fn active_anim_machine_count(&self) -> usize {
+        self.anim_machines.len()
+    }
+
     /// Resolves an asset path relative to the asset root (falling back to absolute path as-is).
     fn resolve_asset_path(&self, rel_or_abs: &str) -> PathBuf {
         let p = Path::new(rel_or_abs);
@@ -292,8 +346,12 @@ impl GameRunner {
         self.mode_2d = detect_2d_mode(&self.scene);
 
         self.sync_script_assets();
+        self.sync_material_graphs();
         self.physics3d.sync_from_scene(&self.scene);
         self.physics2d.sync_from_scene(&self.scene);
+
+        // Apply initial sequence & skeletal poses so frame 0 renders accurately.
+        self.step_sequences(0.0);
 
         // Fire Blueprint OnStart once per entity in deterministic entity-id order.
         let bp_entities = self.sorted_blueprint_entities();
@@ -331,6 +389,7 @@ impl GameRunner {
             }
         }
 
+        self.step_skinned_meshes(0.0);
         self.scene.propagate_transforms();
         self.sync_audio(true);
     }
@@ -370,6 +429,7 @@ impl GameRunner {
 
     fn step_sim(&mut self, dt: f32) {
         self.sync_script_assets();
+        self.sync_material_graphs();
 
         // 1. Advance unified 3D & 2D physics worlds.
         self.physics3d.step(dt, &mut self.scene, &mut self.signals);
@@ -403,13 +463,17 @@ impl GameRunner {
             }
         }
 
-        // 3. Fire Blueprint OnUpdate for every enabled Blueprint entity.
+        // 3. Step timeline sequences before Blueprints/Rhai so additive gameplay scripts stay harmonious
+        //    while emitted EventSignals remain visible on SignalBus until the next step's drain.
+        self.step_sequences(dt);
+
+        // 4. Fire Blueprint OnUpdate for every enabled Blueprint entity.
         let bp_entities = self.sorted_blueprint_entities();
         for entity in bp_entities {
             self.fire_blueprint_event(entity, &BpEvent::OnUpdate);
         }
 
-        // 4. Fire Rhai on_update for every enabled Rhai entity.
+        // 5. Fire Rhai on_update for every enabled Rhai entity.
         let rhai_entities = self.sorted_rhai_entities();
         for entity in rhai_entities {
             if let Some(script_key) = self.rhai_bindings.get(&entity).cloned() {
@@ -435,10 +499,14 @@ impl GameRunner {
             }
         }
 
-        // 5. Propagate final world transforms & sync spatial audio.
+        // 6. Step skeletal animation state machines & clips, writing skinning matrices.
+        self.step_skinned_meshes(dt);
+
+        // 7. Propagate final world transforms, refresh 2D mode, sync spatial audio & decay meters.
         self.scene.propagate_transforms();
         self.mode_2d = detect_2d_mode(&self.scene);
         self.sync_audio(false);
+        self.audio.tick_meters(dt);
     }
 
     /// Ensures all active entities with `BlueprintRef` or `RhaiScriptRef` have compiled assets
@@ -516,6 +584,304 @@ impl GameRunner {
             let prev = self.rhai_bindings.insert(entity, key.clone());
             if prev.as_deref() != Some(key.as_str()) {
                 self.started_rhai.remove(&entity);
+            }
+        }
+    }
+
+    /// Ensures all active entities with `MaterialData::shader_graph` have their `.matgraph.ron`
+    /// asset loaded and cached for registration into [`ViewportRenderer`].
+    fn sync_material_graphs(&mut self) {
+        let mut graph_paths: Vec<String> = self
+            .scene
+            .world
+            .query::<(Entity, &MeshRenderer, Option<&Active>)>()
+            .iter()
+            .filter_map(|(_, mr, active)| {
+                if active.is_some_and(|a| !a.0) || !mr.visible {
+                    return None;
+                }
+                mr.material
+                    .shader_graph
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+        graph_paths.sort();
+        graph_paths.dedup();
+
+        for key in graph_paths {
+            if self.loaded_material_graphs.contains_key(&key)
+                || self.failed_material_graphs.contains(&key)
+            {
+                continue;
+            }
+            let full_path = self.resolve_asset_path(&key);
+            match MaterialGraph::load_ron(&full_path) {
+                Ok(graph) => {
+                    self.loaded_material_graphs.insert(key, graph);
+                }
+                Err(err) => {
+                    self.failed_material_graphs.insert(key.clone());
+                    let msg = format!(
+                        "failed to load material graph '{key}' ({}): {err}",
+                        full_path.display()
+                    );
+                    self.logs.warn("material", msg.clone());
+                    tracing::warn!(target: "aether_runtime::material", "{msg}");
+                }
+            }
+        }
+    }
+
+    /// Advances active `SkinnedMesh` entities via `AnimStateMachine` or direct clip sampling
+    /// and writes evaluated skinning matrices onto `SkinnedMesh::bone_matrices`.
+    fn step_skinned_meshes(&mut self, dt: f32) {
+        struct SkinnedEntry {
+            entity: Entity,
+            skeleton_asset: String,
+            animator_asset: Option<String>,
+            active_clip: Option<String>,
+            speed: f32,
+            playing: bool,
+            blend_param: f32,
+        }
+
+        let mut entries: Vec<SkinnedEntry> = self
+            .scene
+            .world
+            .query::<(Entity, &SkinnedMesh, Option<&Active>)>()
+            .iter()
+            .filter_map(|(entity, sm, active)| {
+                if active.is_some_and(|a| !a.0) || sm.skeleton_asset.trim().is_empty() {
+                    return None;
+                }
+                Some(SkinnedEntry {
+                    entity,
+                    skeleton_asset: sm.skeleton_asset.clone(),
+                    animator_asset: sm.animator_asset.clone(),
+                    active_clip: sm.active_clip.clone(),
+                    speed: sm.speed,
+                    playing: sm.playing,
+                    blend_param: sm.blend_param,
+                })
+            })
+            .collect();
+        entries.sort_by_key(|e| e.entity.to_bits());
+
+        let live_entities: HashSet<Entity> = entries.iter().map(|e| e.entity).collect();
+        self.anim_machines.retain(|e, _| live_entities.contains(e));
+        self.anim_times.retain(|e, _| live_entities.contains(e));
+
+        for SkinnedEntry {
+            entity,
+            skeleton_asset,
+            animator_asset,
+            active_clip,
+            speed,
+            playing,
+            blend_param,
+        } in entries
+        {
+            let rigged = match self.assets.load_rigged_model(&skeleton_asset) {
+                Ok(model) => model,
+                Err(err) => {
+                    if self.failed_anim_assets.insert(skeleton_asset.clone()) {
+                        let msg = format!("failed to load rigged model '{skeleton_asset}': {err}");
+                        self.logs.warn("animation", msg.clone());
+                        tracing::warn!(target: "aether_runtime::animation", "{msg}");
+                    }
+                    continue;
+                }
+            };
+
+            let clips_map: HashMap<String, AnimationClip> = rigged
+                .clips
+                .iter()
+                .map(|c| (c.name.clone(), c.clone()))
+                .collect();
+
+            let scaled_dt = if playing && speed.is_finite() {
+                (dt * speed).max(0.0)
+            } else {
+                0.0
+            };
+
+            let mut used_state_machine = false;
+            let mut local_poses = None;
+
+            if let Some(anim_path) = animator_asset.as_deref().filter(|p| !p.trim().is_empty()) {
+                let needs_load = self
+                    .anim_machines
+                    .get(&entity)
+                    .is_none_or(|(bound_path, _)| bound_path != anim_path);
+                if needs_load && !self.failed_anim_assets.contains(anim_path) {
+                    let full_path = self.resolve_asset_path(anim_path);
+                    match AnimStateMachine::load_ron(&full_path) {
+                        Ok(sm) => {
+                            self.anim_machines
+                                .insert(entity, (anim_path.to_string(), sm));
+                        }
+                        Err(err) => {
+                            self.failed_anim_assets.insert(anim_path.to_string());
+                            let msg = format!(
+                                "failed to load animator '{anim_path}' ({}): {err}",
+                                full_path.display()
+                            );
+                            self.logs.warn("animation", msg.clone());
+                            tracing::warn!(target: "aether_runtime::animation", "{msg}");
+                        }
+                    }
+                }
+
+                if let Some((_, sm)) = self.anim_machines.get_mut(&entity) {
+                    sm.set_float("speed", blend_param);
+                    if let Some(clip_name) = active_clip.as_deref() {
+                        if clip_name.eq_ignore_ascii_case("wave") {
+                            sm.set_bool("wave", true);
+                        } else if clip_name.eq_ignore_ascii_case("idle")
+                            || clip_name.eq_ignore_ascii_case("walk")
+                            || clip_name.eq_ignore_ascii_case("locomotion")
+                        {
+                            sm.set_bool("wave", false);
+                        }
+                    } else {
+                        sm.set_bool("wave", false);
+                    }
+                    local_poses = Some(sm.step(scaled_dt, &clips_map, &rigged.skeleton));
+                    used_state_machine = true;
+                }
+            }
+
+            if !used_state_machine {
+                self.anim_machines.remove(&entity);
+                let time = self.anim_times.entry(entity).or_insert(0.0);
+                *time += scaled_dt;
+                let selected_clip = active_clip
+                    .as_deref()
+                    .and_then(|name| clips_map.get(name))
+                    .or_else(|| rigged.clips.first());
+                local_poses = Some(match selected_clip {
+                    Some(clip) => clip.sample_poses(*time, &rigged.skeleton),
+                    None => rigged.skeleton.rest_poses(),
+                });
+            }
+
+            if let Some(poses) = local_poses {
+                let skin_mats = rigged.skeleton.compute_skin_matrices(&poses);
+                if let Ok(mut sm_comp) = self.scene.world.get::<&mut SkinnedMesh>(entity) {
+                    sm_comp.bone_matrices = skin_mats;
+                }
+            }
+        }
+    }
+
+    /// Loads and steps active `SequencePlayerRef` timeline assets, applying evaluated tracks to
+    /// matching `EntityGuid` entities and emitting `EventSignal` keyframes onto [`SignalBus`].
+    fn step_sequences(&mut self, dt: f32) {
+        let mut refs: Vec<(Entity, String, bool, bool, f32)> = self
+            .scene
+            .world
+            .query::<(Entity, &SequencePlayerRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(entity, sr, active)| {
+                if active.is_some_and(|a| !a.0) || sr.path.trim().is_empty() {
+                    return None;
+                }
+                Some((entity, sr.path.clone(), sr.playing, sr.looping, sr.time))
+            })
+            .collect();
+        refs.sort_by_key(|r| r.0.to_bits());
+
+        let live_entities: HashSet<Entity> = refs.iter().map(|r| r.0).collect();
+        self.sequence_players
+            .retain(|e, _| live_entities.contains(e));
+
+        for (entity, path, playing, looping, ref_time) in refs {
+            if !self.sequences.contains_key(&path) && !self.failed_sequences.contains(&path) {
+                let full_path = self.resolve_asset_path(&path);
+                match SequenceAsset::load_ron(&full_path) {
+                    Ok(asset) => {
+                        self.sequences.insert(path.clone(), asset);
+                    }
+                    Err(err) => {
+                        self.failed_sequences.insert(path.clone());
+                        let msg = format!(
+                            "failed to load sequence '{path}' ({}): {err}",
+                            full_path.display()
+                        );
+                        self.logs.warn("sequencer", msg.clone());
+                        tracing::warn!(target: "aether_runtime::sequencer", "{msg}");
+                        continue;
+                    }
+                }
+            }
+
+            let Some(seq) = self.sequences.get(&path) else {
+                continue;
+            };
+
+            let needs_init = self
+                .sequence_players
+                .get(&entity)
+                .is_none_or(|(bound_path, _)| bound_path != &path);
+            if needs_init {
+                let mut player = SequencePlayer::new();
+                player.playing = playing;
+                player.seek(ref_time, seq);
+                self.sequence_players.insert(entity, (path.clone(), player));
+            }
+
+            let Some((_, player)) = self.sequence_players.get_mut(&entity) else {
+                continue;
+            };
+
+            let was_playing = playing;
+            player.playing = playing;
+            if (player.current_time - ref_time).abs() > 1e-3 {
+                player.seek(ref_time, seq);
+            }
+
+            let (prev_t, curr_t) = step_sequence_player(player, dt, seq, looping);
+            let next_playing = player.playing;
+
+            if let Ok(mut sr) = self.scene.world.get::<&mut SequencePlayerRef>(entity) {
+                sr.time = curr_t;
+                sr.playing = next_playing;
+            }
+
+            if was_playing && dt > 0.0 {
+                let events = if seq.looping == looping || curr_t >= prev_t {
+                    seq.collect_events(prev_t, curr_t)
+                } else {
+                    let mut patched = seq.clone();
+                    patched.looping = looping;
+                    patched.collect_events(prev_t, curr_t)
+                };
+                for (target_guid, signal_name) in events {
+                    self.signals
+                        .emit(signal_name, Some(target_guid), SignalPayload::None);
+                }
+            }
+
+            if was_playing || dt == 0.0 {
+                let samples = if seq.looping == looping {
+                    seq.evaluate_at(curr_t)
+                } else {
+                    let mut patched = seq.clone();
+                    patched.looping = looping;
+                    patched.evaluate_at(curr_t)
+                };
+                for sample in samples {
+                    if let Some(target_entity) = self.scene.entity_by_guid(sample.target_guid) {
+                        apply_sequence_sample(
+                            &mut self.scene,
+                            target_entity,
+                            sample.property,
+                            &sample.value,
+                        );
+                    }
+                }
             }
         }
     }
@@ -679,7 +1045,7 @@ impl GameRunner {
         }
     }
 
-    /// Builds [`RenderOptions`] matching the active scene mode (2D vs 3D) and grid flag.
+    /// Builds [`RenderOptions`] matching the active scene mode (2D vs 3D), M2 render features, and grid flag.
     pub fn render_options(&self) -> RenderOptions {
         let clear_color = if self.mode_2d {
             self.scene
@@ -695,11 +1061,37 @@ impl GameRunner {
             selected_entity: None,
             mode_2d: self.mode_2d,
             clear_color,
+            enable_csm: true,
+            enable_ibl: true,
+            enable_ssao: true,
+            enable_bloom: true,
+            bloom_intensity: 0.38,
+            ssao_strength: 0.55,
+            elapsed_time: self.time.elapsed_secs as f32,
+            ..Default::default()
         }
     }
 
-    /// Renders the current scene state into `renderer`.
+    /// Renders the current scene state into `renderer`, registering any loaded `.matgraph.ron`
+    /// shader graphs before drawing.
     pub fn render_into(&mut self, renderer: &mut ViewportRenderer) -> RenderStats {
+        self.sync_material_graphs();
+        let mut graph_keys: Vec<String> = self.loaded_material_graphs.keys().cloned().collect();
+        graph_keys.sort();
+        for key in graph_keys {
+            if self.failed_material_graphs.contains(&key) {
+                continue;
+            }
+            if let Some(graph) = self.loaded_material_graphs.get(&key) {
+                if let Err(err) = renderer.register_material_graph(&key, graph) {
+                    self.failed_material_graphs.insert(key.clone());
+                    let msg = format!("failed to compile material graph '{key}': {err}");
+                    self.logs.warn("material", msg.clone());
+                    tracing::warn!(target: "aether_runtime::material", "{msg}");
+                }
+            }
+        }
+
         let camera = self.active_camera();
         let opts = self.render_options();
         let stats = renderer.render_scene(&self.scene, &mut self.assets, &camera, &opts);
@@ -742,5 +1134,86 @@ impl GameRunner {
         }
 
         Ok(stats)
+    }
+}
+
+fn step_sequence_player(
+    player: &mut SequencePlayer,
+    dt: f32,
+    seq: &SequenceAsset,
+    looping: bool,
+) -> (f32, f32) {
+    if !player.playing || seq.duration <= 0.0 || !dt.is_finite() || dt <= 0.0 {
+        return (player.current_time, player.current_time);
+    }
+    if seq.looping == looping {
+        return player.step(dt, seq);
+    }
+    let prev = player.current_time;
+    let next = prev + dt * player.speed;
+    if looping {
+        player.current_time = next.rem_euclid(seq.duration);
+    } else if next >= seq.duration {
+        player.current_time = seq.duration;
+        player.playing = false;
+    } else if next < 0.0 {
+        player.current_time = 0.0;
+        player.playing = false;
+    } else {
+        player.current_time = next;
+    }
+    (prev, player.current_time)
+}
+
+fn apply_sequence_sample(
+    scene: &mut Scene,
+    entity: Entity,
+    property: TrackProperty,
+    value: &KeyframeValue,
+) {
+    match (property, value) {
+        (TrackProperty::Position, KeyframeValue::Vec3(v)) => {
+            if let Ok(mut tf) = scene.world.get::<&mut Transform>(entity) {
+                tf.position = *v;
+            }
+        }
+        (TrackProperty::RotationEuler, KeyframeValue::Vec3(v)) => {
+            if let Ok(mut tf) = scene.world.get::<&mut Transform>(entity) {
+                tf.set_euler_degrees(*v);
+            }
+        }
+        (TrackProperty::Scale, KeyframeValue::Vec3(v)) => {
+            if let Ok(mut tf) = scene.world.get::<&mut Transform>(entity) {
+                tf.scale = *v;
+            }
+        }
+        (TrackProperty::BaseColor, KeyframeValue::Color(c)) => {
+            if let Ok(mut mr) = scene.world.get::<&mut MeshRenderer>(entity) {
+                mr.material.base_color = *c;
+            }
+        }
+        (TrackProperty::EmissiveStrength, KeyframeValue::Float(v)) => {
+            if let Ok(mut mr) = scene.world.get::<&mut MeshRenderer>(entity) {
+                mr.material.emissive_strength = v.max(0.0);
+            }
+        }
+        (TrackProperty::LightIntensity, KeyframeValue::Float(v)) => {
+            if let Ok(mut light) = scene.world.get::<&mut LightComponent>(entity) {
+                light.intensity = v.max(0.0);
+            }
+        }
+        (TrackProperty::LightColor, KeyframeValue::Color(c)) => {
+            if let Ok(mut light) = scene.world.get::<&mut LightComponent>(entity) {
+                light.color = [c[0], c[1], c[2]];
+            }
+        }
+        (TrackProperty::CameraFov, KeyframeValue::Float(v)) => {
+            if let Ok(mut cam) = scene.world.get::<&mut CameraComponent>(entity) {
+                if let CameraProjection::Perspective { fov_y_deg } = &mut cam.projection {
+                    *fov_y_deg = v.clamp(1.0, 170.0);
+                }
+            }
+        }
+        _ => {}
     }
 }

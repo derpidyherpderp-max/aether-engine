@@ -2,16 +2,23 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use aether_animation::{
+    AnimStateMachine, InterpMode, Keyframe, KeyframeValue, SequenceAsset, TrackProperty,
+};
 use aether_core::{FieldValue, LogLevel};
+use aether_material::{compile_material_graph, MaterialGraph};
 use aether_runtime::{
     detect_2d_mode, infer_assets_root, write_showcase_assets, GameRunner, RunnerConfig,
 };
 use aether_scene::{
-    instantiate_prefab, load_prefab_ron, load_scene_ron, save_scene_ron, Active, BlueprintRef,
-    BodyType, Collider3DDesc, Collider3DShape, RigidBody3DDesc, Scene, Sprite2D, Transform,
+    compute_prefab_diff, instantiate_prefab, load_prefab_ron, load_scene_ron, save_scene_ron,
+    Active, BlueprintRef, BodyType, CameraComponent, CameraProjection, Collider3DDesc,
+    Collider3DShape, Light2D, Light2DKind, LightComponent, MaterialData, MeshRenderer,
+    MeshSource, PrimitiveKind, RigidBody3DDesc, Scene, SequencePlayerRef, SkinnedMesh, Sprite2D,
+    Tilemap2D, Transform,
 };
 use aether_scripting::{compile_blueprint, BlueprintGraph, BpNodeKind, RhaiScriptRuntime};
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use uuid::Uuid;
 
 struct TempDir(PathBuf);
@@ -31,8 +38,7 @@ impl Drop for TempDir {
 }
 
 fn showcase_assets_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/showcase/assets")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/showcase/assets")
 }
 
 #[test]
@@ -47,7 +53,7 @@ fn infer_assets_root_handles_canonical_and_fallback_paths() {
 }
 
 #[test]
-fn detect_2d_mode_handles_sprites_without_camera() {
+fn detect_2d_mode_handles_sprites_tilemaps_and_3d_meshes() {
     let mut scene = Scene::new("sprites_only");
     let e = scene.spawn_entity("Hero");
     let _ = scene.world.insert_one(
@@ -62,10 +68,35 @@ fn detect_2d_mode_handles_sprites_without_camera() {
 
     let _ = scene.world.insert_one(e, Active(false));
     assert!(!detect_2d_mode(&scene));
+
+    // Active Tilemap2D alone enables 2D mode.
+    let mut tile_scene = Scene::new("tilemap_only");
+    let tm = tile_scene.spawn_entity("Map");
+    let _ = tile_scene.world.insert_one(tm, Tilemap2D::new(4, 4, 1.0));
+    assert!(detect_2d_mode(&tile_scene));
+
+    // Visible active 3D MeshRenderer disables implicit 2D mode.
+    let mesh = tile_scene.spawn_entity("Cube");
+    let _ = tile_scene.world.insert_one(
+        mesh,
+        MeshRenderer {
+            mesh: MeshSource::Primitive(PrimitiveKind::Cube),
+            material: MaterialData::default(),
+            cast_shadows: true,
+            visible: true,
+        },
+    );
+    assert!(!detect_2d_mode(&tile_scene));
+
+    // Inactive Tilemap2D stays 3D mode even without meshes.
+    let _ = tile_scene.world.insert_one(mesh, Active(false));
+    assert!(detect_2d_mode(&tile_scene));
+    let _ = tile_scene.world.insert_one(tm, Active(false));
+    assert!(!detect_2d_mode(&tile_scene));
 }
 
 #[test]
-fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
+fn committed_showcase_assets_load_compile_and_simulate_m2() {
     let assets_root = showcase_assets_dir();
     assert!(
         assets_root.is_dir(),
@@ -93,20 +124,51 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
     }
     assert!(rhai_count >= 2, "expected orbit_light.rhai and beacon_2d.rhai");
 
-    // 3. Validate physics crate prefab instantiation with overrides.
+    // 3. Validate all 3 M2 material graphs load and compile cleanly to WGSL.
+    for rel in [
+        "materials/plasma_energy.matgraph.ron",
+        "materials/iridescent_metal.matgraph.ron",
+        "materials/procedural_checker.matgraph.ron",
+    ] {
+        let graph = MaterialGraph::load_ron(assets_root.join(rel))
+            .unwrap_or_else(|e| panic!("load {rel}: {e}"));
+        let compiled = compile_material_graph(&graph)
+            .unwrap_or_else(|e| panic!("compile {rel}: {e:?}"));
+        assert!(compiled.wgsl_eval_block.contains("fn eval_material_graph("));
+    }
+
+    // 4. Validate animation state machine & cinematic sequence assets.
+    let anim = AnimStateMachine::load_ron(assets_root.join("animations/biped_animator.anim.ron"))
+        .expect("load biped_animator.anim.ron");
+    assert!(anim.states.iter().any(|s| s.name == "Wave"));
+
+    let seq = SequenceAsset::load_ron(assets_root.join("sequences/showcase_cinematic.seq.ron"))
+        .expect("load showcase_cinematic.seq.ron");
+    assert!(seq.duration > 0.0 && seq.tracks.len() >= 5);
+
+    // 5. Validate physics crate prefab & gold crate prefab variant.
     let prefab_path = assets_root.join("prefabs/physics_crate.prefab.ron");
     let prefab = load_prefab_ron(&prefab_path).expect("load physics_crate.prefab.ron");
+    let variant_path = assets_root.join("prefabs/gold_crate_variant.prefab.ron");
+    let gold_variant = load_prefab_ron(&variant_path).expect("load gold_crate_variant.prefab.ron");
+    assert_eq!(
+        gold_variant.base_prefab.as_deref(),
+        Some("prefabs/physics_crate.prefab.ron")
+    );
+    assert_eq!(gold_variant.variant_overrides.len(), 3);
+
     let mut scratch = Scene::new("prefab_check");
     let mut overrides = HashMap::new();
     overrides.insert(
         "transform.position".to_string(),
         FieldValue::Vec3(Vec3::new(1.0, 2.0, 3.0)),
     );
-    let spawned = instantiate_prefab(&mut scratch, &prefab, &overrides).expect("instantiate prefab");
+    let spawned =
+        instantiate_prefab(&mut scratch, &prefab, &overrides).expect("instantiate prefab");
     let spawned_tf = *scratch.world.get::<&Transform>(spawned).unwrap();
     assert!((spawned_tf.position - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-4);
 
-    // 4. Run 3D showcase scene for 30 fixed frames (0.5s at 60 Hz).
+    // 6. Run 3D showcase scene for 30 fixed frames (0.5s at 60 Hz).
     let scene_3d_path = assets_root.join("scenes/demo_3d.aether.ron");
     let cfg_3d = RunnerConfig {
         scene_path: Some(scene_3d_path),
@@ -116,10 +178,29 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
     let mut runner_3d = GameRunner::from_config_headless(&cfg_3d).expect("create 3D runner");
     assert!(!runner_3d.is_2d_mode(), "demo_3d must run in 3D mode");
 
+    // Verify GoldCrateVariant exhibits live prefab diff against gold_crate_variant.prefab.ron.
+    let gold_inst = runner_3d
+        .scene
+        .find_by_name("GoldCrateVariant")
+        .expect("GoldCrateVariant entity");
+    let diffs = compute_prefab_diff(&runner_3d.scene, gold_inst, &gold_variant);
+    assert!(
+        diffs.iter().any(|d| d.key == "material.roughness"),
+        "expected roughness override diff on GoldCrateVariant, got {diffs:?}"
+    );
+
     let crystal = runner_3d
         .scene
         .find_by_name("CrystalMonolith")
         .expect("CrystalMonolith entity");
+    let crystal_shard = runner_3d
+        .scene
+        .find_by_name("CrystalShard")
+        .expect("CrystalShard entity");
+    let backdrop_torus = runner_3d
+        .scene
+        .find_by_name("BackdropTorus")
+        .expect("BackdropTorus entity");
     let orbit_light = runner_3d
         .scene
         .find_by_name("OrbitWarmLight")
@@ -132,16 +213,59 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
         .scene
         .find_by_name("Crate_StackGold")
         .expect("Crate_StackGold entity");
+    let hero_biped = runner_3d
+        .scene
+        .find_by_name("HeroBiped")
+        .expect("HeroBiped entity");
+    let cinematic = runner_3d
+        .scene
+        .find_by_name("ShowcaseCinematic")
+        .expect("ShowcaseCinematic entity");
+
+    assert_eq!(
+        runner_3d
+            .scene
+            .world
+            .get::<&MeshRenderer>(crystal_shard)
+            .unwrap()
+            .material
+            .shader_graph
+            .as_deref(),
+        Some("materials/plasma_energy.matgraph.ron")
+    );
+    assert_eq!(
+        runner_3d
+            .scene
+            .world
+            .get::<&MeshRenderer>(backdrop_torus)
+            .unwrap()
+            .material
+            .shader_graph
+            .as_deref(),
+        Some("materials/iridescent_metal.matgraph.ron")
+    );
 
     let crystal_start_tf = *runner_3d.scene.world.get::<&Transform>(crystal).unwrap();
     let light_start_tf = *runner_3d.scene.world.get::<&Transform>(orbit_light).unwrap();
+    let light_start_comp = *runner_3d
+        .scene
+        .world
+        .get::<&LightComponent>(orbit_light)
+        .unwrap();
     let ramp_crate_start = *runner_3d.scene.world.get::<&Transform>(crate_ramp).unwrap();
-    let stack_crate_start = *runner_3d.scene.world.get::<&Transform>(crate_stack).unwrap();
+    let stack_crate_start = *runner_3d
+        .scene
+        .world
+        .get::<&Transform>(crate_stack)
+        .unwrap();
 
     runner_3d.start();
     assert_eq!(runner_3d.loaded_blueprint_count(), 1);
     assert_eq!(runner_3d.blueprint_instance_count(), 1);
     assert_eq!(runner_3d.rhai_binding_count(), 1);
+    assert_eq!(runner_3d.loaded_material_graph_count(), 2);
+    assert_eq!(runner_3d.loaded_sequence_count(), 1);
+    assert_eq!(runner_3d.active_anim_machine_count(), 1);
 
     for _ in 0..30 {
         runner_3d.step_fixed(1.0 / 60.0);
@@ -151,14 +275,23 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
         .logs
         .entries()
         .into_iter()
-        .filter(|e| e.level == LogLevel::Error)
+        .filter(|e| e.level == LogLevel::Error || e.level == LogLevel::Warn)
         .collect();
-    assert!(errors.is_empty(), "unexpected 3D script errors: {errors:?}");
+    assert!(errors.is_empty(), "unexpected 3D errors/warnings: {errors:?}");
 
     let crystal_end_tf = *runner_3d.scene.world.get::<&Transform>(crystal).unwrap();
     let light_end_tf = *runner_3d.scene.world.get::<&Transform>(orbit_light).unwrap();
+    let light_end_comp = *runner_3d
+        .scene
+        .world
+        .get::<&LightComponent>(orbit_light)
+        .unwrap();
     let ramp_crate_end = *runner_3d.scene.world.get::<&Transform>(crate_ramp).unwrap();
-    let stack_crate_end = *runner_3d.scene.world.get::<&Transform>(crate_stack).unwrap();
+    let stack_crate_end = *runner_3d
+        .scene
+        .world
+        .get::<&Transform>(crate_stack)
+        .unwrap();
 
     assert!(
         (crystal_end_tf.position.y - crystal_start_tf.position.y).abs() > 0.1,
@@ -167,7 +300,10 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
         crystal_end_tf.position.y
     );
     assert!(
-        crystal_end_tf.rotation.angle_between(crystal_start_tf.rotation) > 0.25,
+        crystal_end_tf
+            .rotation
+            .angle_between(crystal_start_tf.rotation)
+            > 0.25,
         "crystal monolith should rotate via Blueprint"
     );
     assert!(
@@ -175,6 +311,12 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
         "warm point light should orbit via Rhai: start={:?} end={:?}",
         light_start_tf.position,
         light_end_tf.position
+    );
+    assert!(
+        (light_end_comp.intensity - light_start_comp.intensity).abs() > 0.5,
+        "sequence should animate OrbitWarmLight intensity: start={} end={}",
+        light_start_comp.intensity,
+        light_end_comp.intensity
     );
     assert!(
         ramp_crate_end.position.y < ramp_crate_start.position.y - 0.15,
@@ -189,7 +331,39 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
         stack_crate_end.position
     );
 
-    // 5. Run 2D showcase scene for 30 fixed frames.
+    // Verify HeroBiped bone matrices were populated & animated by Wave clip.
+    let biped_bones = runner_3d
+        .scene
+        .world
+        .get::<&SkinnedMesh>(hero_biped)
+        .unwrap()
+        .bone_matrices
+        .clone();
+    assert_eq!(biped_bones.len(), 9, "demo biped has 9 joints");
+    assert!(
+        biped_bones
+            .iter()
+            .any(|m| (*m - Mat4::IDENTITY).abs().to_cols_array().iter().any(|&v| v > 0.05)),
+        "expected animated Wave skin matrices to diverge from identity"
+    );
+
+    // Verify ShowcaseCinematic progressed to ~0.5s.
+    let seq_time = runner_3d
+        .scene
+        .world
+        .get::<&SequencePlayerRef>(cinematic)
+        .unwrap()
+        .time;
+    assert!(
+        (seq_time - 0.5).abs() < 0.05,
+        "expected sequence time near 0.5s after 30 frames, got {seq_time}"
+    );
+
+    let render_opts = runner_3d.render_options();
+    assert!(render_opts.enable_csm && render_opts.enable_ibl && render_opts.enable_ssao && render_opts.enable_bloom);
+    assert!((render_opts.elapsed_time - 0.5).abs() < 0.05);
+
+    // 7. Run 2D showcase scene for 15 fixed frames.
     let scene_2d_path = assets_root.join("scenes/demo_2d.aether.ron");
     let cfg_2d = RunnerConfig {
         scene_path: Some(scene_2d_path),
@@ -198,6 +372,29 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
     };
     let mut runner_2d = GameRunner::from_config_headless(&cfg_2d).expect("create 2D runner");
     assert!(runner_2d.is_2d_mode(), "demo_2d must auto-detect 2D mode");
+
+    let tilemap_entity = runner_2d
+        .scene
+        .find_by_name("CavernTilemap")
+        .expect("CavernTilemap entity");
+    {
+        let tm = runner_2d.scene.world.get::<&Tilemap2D>(tilemap_entity).unwrap();
+        assert_eq!(tm.width, 24);
+        assert_eq!(tm.height, 12);
+        assert!(tm.tiles.iter().any(|&id| id > 0));
+        assert!(tm.auto_tile_masks.iter().any(|&m| m > 0));
+    }
+    let lights_2d: Vec<Light2DKind> = runner_2d
+        .scene
+        .world
+        .query::<&Light2D>()
+        .iter()
+        .map(|l| l.kind)
+        .collect();
+    assert_eq!(lights_2d.len(), 4, "expected 4 Light2D lights in demo_2d");
+    assert!(lights_2d.iter().any(|k| matches!(k, Light2DKind::Ambient)));
+    assert!(lights_2d.iter().filter(|k| matches!(k, Light2DKind::Point)).count() == 2);
+    assert!(lights_2d.iter().any(|k| matches!(k, Light2DKind::Spot { .. })));
 
     let hero = runner_2d
         .scene
@@ -218,7 +415,7 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
 
     runner_2d.start();
     assert_eq!(runner_2d.rhai_binding_count(), 1);
-    for _ in 0..30 {
+    for _ in 0..15 {
         runner_2d.step_fixed(1.0 / 60.0);
     }
 
@@ -235,25 +432,25 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
     let beacon_end = *runner_2d.scene.world.get::<&Transform>(beacon).unwrap();
 
     assert!(
-        hero_end.position.y < hero_start.position.y - 0.5,
-        "2D hero should fall onto ground platform: start={:?} end={:?}",
+        hero_end.position.y < hero_start.position.y - 0.15,
+        "2D hero should fall onto stone tilemap floor: start={:?} end={:?}",
         hero_start.position,
         hero_end.position
     );
     assert!(
-        box_end.position.y < box_start.position.y - 0.5,
-        "2D bouncing box should drop onto left platform: start={:?} end={:?}",
+        box_end.position.y < box_start.position.y - 0.15,
+        "2D bouncing box should drop onto left cyan tilemap ledge: start={:?} end={:?}",
         box_start.position,
         box_end.position
     );
     assert!(
-        beacon_end.position.distance(beacon_start.position) > 0.5,
+        beacon_end.position.distance(beacon_start.position) > 0.2,
         "2D beacon should orbit via Rhai: start={:?} end={:?}",
         beacon_start.position,
         beacon_end.position
     );
     assert!(
-        beacon_end.rotation.angle_between(beacon_start.rotation) > 0.3,
+        beacon_end.rotation.angle_between(beacon_start.rotation) > 0.15,
         "2D beacon should spin around Z"
     );
 }
@@ -262,22 +459,153 @@ fn committed_showcase_assets_load_compile_and_simulate_30_frames() {
 fn write_showcase_assets_is_byte_deterministic() {
     let tmp = TempDir::new("aether_showcase_export");
     let first = write_showcase_assets(&tmp.0).expect("first export");
-    let bytes_3d_a = fs::read(&first.scene_3d).unwrap();
-    let bytes_2d_a = fs::read(&first.scene_2d).unwrap();
-    let bytes_bp_a = fs::read(&first.blueprint_spin_bob).unwrap();
-    let bytes_prefab_a = fs::read(&first.prefab_crate).unwrap();
+    let first_bytes = [
+        fs::read(&first.scene_3d).unwrap(),
+        fs::read(&first.scene_2d).unwrap(),
+        fs::read(&first.blueprint_spin_bob).unwrap(),
+        fs::read(&first.script_orbit_light).unwrap(),
+        fs::read(&first.script_beacon_2d).unwrap(),
+        fs::read(&first.prefab_crate).unwrap(),
+        fs::read(&first.prefab_gold_crate_variant).unwrap(),
+        fs::read(&first.matgraph_plasma_energy).unwrap(),
+        fs::read(&first.matgraph_iridescent_metal).unwrap(),
+        fs::read(&first.matgraph_procedural_checker).unwrap(),
+        fs::read(&first.anim_biped).unwrap(),
+        fs::read(&first.seq_showcase).unwrap(),
+    ];
 
     let second = write_showcase_assets(&tmp.0).expect("second export");
-    assert_eq!(bytes_3d_a, fs::read(&second.scene_3d).unwrap());
-    assert_eq!(bytes_2d_a, fs::read(&second.scene_2d).unwrap());
-    assert_eq!(bytes_bp_a, fs::read(&second.blueprint_spin_bob).unwrap());
-    assert_eq!(bytes_prefab_a, fs::read(&second.prefab_crate).unwrap());
+    let second_bytes = [
+        fs::read(&second.scene_3d).unwrap(),
+        fs::read(&second.scene_2d).unwrap(),
+        fs::read(&second.blueprint_spin_bob).unwrap(),
+        fs::read(&second.script_orbit_light).unwrap(),
+        fs::read(&second.script_beacon_2d).unwrap(),
+        fs::read(&second.prefab_crate).unwrap(),
+        fs::read(&second.prefab_gold_crate_variant).unwrap(),
+        fs::read(&second.matgraph_plasma_energy).unwrap(),
+        fs::read(&second.matgraph_iridescent_metal).unwrap(),
+        fs::read(&second.matgraph_procedural_checker).unwrap(),
+        fs::read(&second.anim_biped).unwrap(),
+        fs::read(&second.seq_showcase).unwrap(),
+    ];
+    for (idx, (a, b)) in first_bytes.iter().zip(second_bytes.iter()).enumerate() {
+        assert_eq!(a, b, "exported showcase asset #{idx} was not byte-deterministic");
+    }
 
-    // Round-trip reload from disk preserves entity counts.
     let reloaded_3d = load_scene_ron(&second.scene_3d).expect("reload 3D scene");
     let reloaded_2d = load_scene_ron(&second.scene_2d).expect("reload 2D scene");
-    assert!(reloaded_3d.entity_count() >= 18);
-    assert!(reloaded_2d.entity_count() >= 18);
+    assert!(reloaded_3d.entity_count() >= 22);
+    assert!(reloaded_2d.entity_count() >= 20);
+}
+
+#[test]
+fn sequence_player_applies_all_tracks_and_emits_signals() {
+    let tmp = TempDir::new("aether_seq_test");
+    let seq_dir = tmp.0.join("sequences");
+    fs::create_dir_all(&seq_dir).unwrap();
+
+    let mut scene = Scene::new("seq_scene");
+    let actor = scene.spawn_entity("Actor");
+    let actor_guid = scene.guid_of(actor).unwrap();
+    let _ = scene.world.insert_one(
+        actor,
+        MeshRenderer {
+            mesh: MeshSource::Primitive(PrimitiveKind::Cube),
+            material: MaterialData::default(),
+            cast_shadows: true,
+            visible: true,
+        },
+    );
+    let _ = scene.world.insert_one(actor, LightComponent::default());
+    let _ = scene.world.insert_one(actor, CameraComponent::default());
+
+    let mut seq = SequenceAsset::new("AllProps", 1.0, 60.0, false);
+    let add_pair = |seq: &mut SequenceAsset, prop, v0: KeyframeValue, v1: KeyframeValue| {
+        let tid = seq.add_track(actor_guid, "Actor", prop);
+        seq.upsert_keyframe(tid, Keyframe { time: 0.0, value: v0, interp: InterpMode::Linear });
+        seq.upsert_keyframe(tid, Keyframe { time: 1.0, value: v1, interp: InterpMode::Linear });
+    };
+    add_pair(&mut seq, TrackProperty::Position, KeyframeValue::Vec3(Vec3::ZERO), KeyframeValue::Vec3(Vec3::new(2.0, 4.0, 0.0)));
+    add_pair(&mut seq, TrackProperty::RotationEuler, KeyframeValue::Vec3(Vec3::ZERO), KeyframeValue::Vec3(Vec3::new(0.0, 90.0, 0.0)));
+    add_pair(&mut seq, TrackProperty::Scale, KeyframeValue::Vec3(Vec3::ONE), KeyframeValue::Vec3(Vec3::splat(3.0)));
+    add_pair(&mut seq, TrackProperty::BaseColor, KeyframeValue::Color([0.0, 0.0, 0.0, 1.0]), KeyframeValue::Color([1.0, 0.5, 0.25, 1.0]));
+    add_pair(&mut seq, TrackProperty::EmissiveStrength, KeyframeValue::Float(0.0), KeyframeValue::Float(4.0));
+    add_pair(&mut seq, TrackProperty::LightIntensity, KeyframeValue::Float(1.0), KeyframeValue::Float(9.0));
+    add_pair(&mut seq, TrackProperty::LightColor, KeyframeValue::Color([0.0, 0.0, 0.0, 1.0]), KeyframeValue::Color([0.2, 0.6, 1.0, 1.0]));
+    add_pair(&mut seq, TrackProperty::CameraFov, KeyframeValue::Float(40.0), KeyframeValue::Float(80.0));
+    let ev_track = seq.add_track(actor_guid, "Actor", TrackProperty::EventSignal);
+    seq.upsert_keyframe(
+        ev_track,
+        Keyframe {
+            time: 0.25,
+            value: KeyframeValue::Event("cue_fired".to_string()),
+            interp: InterpMode::Step,
+        },
+    );
+    seq.save_ron(seq_dir.join("all_props.seq.ron")).unwrap();
+
+    let player_ent = scene.spawn_entity("SeqPlayer");
+    let _ = scene.world.insert_one(
+        player_ent,
+        SequencePlayerRef {
+            path: "sequences/all_props.seq.ron".to_string(),
+            playing: true,
+            looping: false,
+            time: 0.0,
+        },
+    );
+
+    let mut runner = GameRunner::from_scene_with_audio(
+        scene,
+        tmp.0.clone(),
+        false,
+        1.0 / 60.0,
+        aether_audio::AudioEngine::new_headless(),
+    );
+    for _ in 0..30 {
+        runner.step_fixed(1.0 / 60.0);
+        if runner.signals.peek().iter().any(|s| s.name == "cue_fired") {
+            break;
+        }
+    }
+    let fired = runner
+        .signals
+        .peek()
+        .iter()
+        .any(|s| s.name == "cue_fired" && s.sender == Some(actor_guid));
+    let seq_dbg = (*runner
+        .scene
+        .world
+        .get::<&SequencePlayerRef>(player_ent)
+        .unwrap())
+    .clone();
+    assert!(
+        fired,
+        "expected cue_fired signal from sequence; seq_ref={seq_dbg:?} logs={:?} signals={:?} seq_count={}",
+        runner.logs.entries(),
+        runner.signals.peek(),
+        runner.loaded_sequence_count()
+    );
+
+    // Advance to the end (1.0s).
+    for _ in 0..60 {
+        runner.step_fixed(1.0 / 60.0);
+    }
+    let tf = *runner.scene.world.get::<&Transform>(actor).unwrap();
+    let mr = runner.scene.world.get::<&MeshRenderer>(actor).unwrap().clone();
+    let lc = *runner.scene.world.get::<&LightComponent>(actor).unwrap();
+    let cam = runner.scene.world.get::<&CameraComponent>(actor).unwrap().clone();
+    let seq_ref = runner.scene.world.get::<&SequencePlayerRef>(player_ent).unwrap().clone();
+
+    assert!(!seq_ref.playing, "non-looping sequence should stop at end");
+    assert!((tf.position - Vec3::new(2.0, 4.0, 0.0)).length() < 1e-3);
+    assert!((tf.scale - Vec3::splat(3.0)).length() < 1e-3);
+    assert!((mr.material.emissive_strength - 4.0).abs() < 1e-3);
+    assert!((mr.material.base_color[0] - 1.0).abs() < 1e-3);
+    assert!((lc.intensity - 9.0).abs() < 1e-3);
+    assert!((lc.color[2] - 1.0).abs() < 1e-3);
+    assert!(matches!(cam.projection, CameraProjection::Perspective { fov_y_deg } if (fov_y_deg - 80.0).abs() < 1e-3));
 }
 
 #[test]

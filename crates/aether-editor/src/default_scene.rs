@@ -59,6 +59,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
             emissive: [0.0, 0.0, 0.0],
             emissive_strength: 0.0,
             albedo_texture: None,
+            ..Default::default()
         },
     );
     let _ = scene.world.insert_one(
@@ -94,6 +95,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
             emissive: [0.0, 0.0, 0.0],
             emissive_strength: 0.0,
             albedo_texture: None,
+            ..Default::default()
         },
     );
     let _ = scene.world.insert_one(
@@ -126,6 +128,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
             emissive: [0.08, 0.78, 1.0],
             emissive_strength: 1.8,
             albedo_texture: None,
+            ..Default::default()
         },
     );
 
@@ -144,6 +147,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
             emissive: [0.10, 0.85, 1.0],
             emissive_strength: 2.2,
             albedo_texture: None,
+            ..Default::default()
         },
     );
     let _ = scene.world.insert_one(crystal, Tag("hero".to_string()));
@@ -201,6 +205,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
                 emissive: [0.0, 0.0, 0.0],
                 emissive_strength: 0.0,
                 albedo_texture: None,
+                ..Default::default()
             },
         );
         let _ = scene.world.insert_one(
@@ -234,6 +239,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
             emissive: [0.0, 0.0, 0.0],
             emissive_strength: 0.0,
             albedo_texture: None,
+            ..Default::default()
         },
     );
     let _ = scene.world.insert_one(
@@ -274,6 +280,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
                 emissive: [0.0, 0.0, 0.0],
                 emissive_strength: 0.0,
                 albedo_texture: None,
+                ..Default::default()
             },
         );
         let _ = scene.world.insert_one(c, Tag("physics_prop".to_string()));
@@ -304,6 +311,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
             emissive: [0.0, 0.0, 0.0],
             emissive_strength: 0.0,
             albedo_texture: None,
+            ..Default::default()
         },
     );
     for (name, x) in [("PillarLeft", -4.4), ("PillarRight", 4.4)] {
@@ -321,6 +329,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
                 emissive: [0.0, 0.0, 0.0],
                 emissive_strength: 0.0,
                 albedo_texture: None,
+                ..Default::default()
             },
         );
     }
@@ -383,6 +392,7 @@ pub fn build_default_3d_scene() -> (Scene, Option<Entity>) {
             emissive: [1.0, 0.58, 0.18],
             emissive_strength: 3.5,
             albedo_texture: None,
+            ..Default::default()
         },
     );
     let _ = scene.set_parent(orb, Some(orbit_light));

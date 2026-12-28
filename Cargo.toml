@@ -8,6 +8,8 @@ members = [
     "crates/aether-scripting",
     "crates/aether-physics",
     "crates/aether-render",
+    "crates/aether-material",
+    "crates/aether-animation",
     "crates/aether-editor",
     "crates/aether-runtime",
 ]
@@ -26,6 +28,8 @@ aether-audio = { path = "crates/aether-audio" }
 aether-scripting = { path = "crates/aether-scripting" }
 aether-physics = { path = "crates/aether-physics" }
 aether-render = { path = "crates/aether-render" }
+aether-material = { path = "crates/aether-material" }
+aether-animation = { path = "crates/aether-animation" }
 
 # Graphics, Windowing & Studio UI (aligned to egui-wgpu 0.38.1 -> wgpu ^30.0)
 wgpu = "30.0.2"

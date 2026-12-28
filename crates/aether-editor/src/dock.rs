@@ -8,8 +8,12 @@ pub enum EditorTab {
     Viewport,
     Outliner,
     Inspector,
+    ShaderGraph,
     Blueprint,
     Script,
+    Sequencer,
+    Tilemap,
+    AudioMixer,
     ContentBrowser,
     Console,
     Profiler,
@@ -17,12 +21,16 @@ pub enum EditorTab {
 
 impl EditorTab {
     #[cfg(test)]
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Viewport,
         Self::Outliner,
         Self::Inspector,
+        Self::ShaderGraph,
         Self::Blueprint,
         Self::Script,
+        Self::Sequencer,
+        Self::Tilemap,
+        Self::AudioMixer,
         Self::ContentBrowser,
         Self::Console,
         Self::Profiler,
@@ -33,11 +41,34 @@ impl EditorTab {
             Self::Viewport => "Viewport",
             Self::Outliner => "Outliner",
             Self::Inspector => "Inspector",
+            Self::ShaderGraph => "Shader Graph",
             Self::Blueprint => "Blueprint",
             Self::Script => "Script",
+            Self::Sequencer => "Sequencer",
+            Self::Tilemap => "Tilemap",
+            Self::AudioMixer => "Audio Mixer",
             Self::ContentBrowser => "Content Browser",
             Self::Console => "Console",
             Self::Profiler => "Profiler",
+        }
+    }
+
+    /// Parses a CLI `--focus-tab` argument name into an [`EditorTab`].
+    pub fn from_cli_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "viewport" => Some(Self::Viewport),
+            "outliner" => Some(Self::Outliner),
+            "inspector" => Some(Self::Inspector),
+            "shader-graph" | "shadergraph" | "shader" => Some(Self::ShaderGraph),
+            "blueprint" => Some(Self::Blueprint),
+            "script" => Some(Self::Script),
+            "sequencer" | "timeline" => Some(Self::Sequencer),
+            "tilemap" => Some(Self::Tilemap),
+            "audio-mixer" | "audiomixer" | "audio" => Some(Self::AudioMixer),
+            "content" | "content-browser" | "contentbrowser" => Some(Self::ContentBrowser),
+            "console" => Some(Self::Console),
+            "profiler" => Some(Self::Profiler),
+            _ => None,
         }
     }
 }
@@ -48,14 +79,18 @@ pub enum LayoutPreset {
     #[default]
     DefaultStudio,
     Mode2D,
+    ShaderStudio,
+    Cinematics,
     BlueprintWorkspace,
     WideViewport,
 }
 
 impl LayoutPreset {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::DefaultStudio,
         Self::Mode2D,
+        Self::ShaderStudio,
+        Self::Cinematics,
         Self::BlueprintWorkspace,
         Self::WideViewport,
     ];
@@ -64,6 +99,8 @@ impl LayoutPreset {
         match self {
             Self::DefaultStudio => "Default Studio",
             Self::Mode2D => "2D Mode",
+            Self::ShaderStudio => "Shader Studio",
+            Self::Cinematics => "Cinematics",
             Self::BlueprintWorkspace => "Blueprint Workspace",
             Self::WideViewport => "Wide Viewport",
         }
@@ -73,29 +110,94 @@ impl LayoutPreset {
     ///
     /// Note: in `egui_dock`, `split_*(parent, fraction, new_tabs)` assigns `fraction`
     /// of the parent's extent to the **existing** (`parent`) node and the remainder
-    /// `1.0 - fraction` to the newly created node.
+    /// `1.0 - fraction` to the newly created node (except `split_left` which assigns
+    /// `fraction` to the new left node).
     pub fn build(self) -> DockState<EditorTab> {
         match self {
             Self::DefaultStudio | Self::Mode2D => {
                 // Target widths: Outliner ~18%, Center ~56%, Inspector ~26%.
-                // Target heights in Center: Viewport/BP/Script ~68%, Bottom tabs ~32%.
+                // Target heights in Center: top ~66%, bottom ~34%.
                 let mut state = DockState::new(vec![
                     EditorTab::Viewport,
+                    EditorTab::ShaderGraph,
                     EditorTab::Blueprint,
                     EditorTab::Script,
                 ]);
                 let tree = state.main_surface_mut();
                 let [center_left, _inspector] =
                     tree.split_right(NodeIndex::root(), 0.74, vec![EditorTab::Inspector]);
-                // In egui_dock, split_left assigns `fraction` to the LEFT child (Outliner).
                 // 0.18 / 0.74 ≈ 0.243 gives Outliner ~18% total width and Center ~56%.
                 let [center, _outliner] =
                     tree.split_left(center_left, 0.243, vec![EditorTab::Outliner]);
-                let [_top, _bottom] = tree.split_below(
-                    center,
-                    0.68,
+                let bottom_tabs = if self == Self::Mode2D {
+                    vec![
+                        EditorTab::Tilemap,
+                        EditorTab::ContentBrowser,
+                        EditorTab::Sequencer,
+                        EditorTab::AudioMixer,
+                        EditorTab::Console,
+                        EditorTab::Profiler,
+                    ]
+                } else {
                     vec![
                         EditorTab::ContentBrowser,
+                        EditorTab::Sequencer,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
+                        EditorTab::Console,
+                        EditorTab::Profiler,
+                    ]
+                };
+                let [_top, _bottom] = tree.split_below(center, 0.66, bottom_tabs);
+                state
+            }
+            Self::ShaderStudio => {
+                // Side-by-side ShaderGraph + Viewport, Inspector right, Console/Content bottom.
+                let mut state = DockState::new(vec![
+                    EditorTab::ShaderGraph,
+                    EditorTab::Blueprint,
+                    EditorTab::Script,
+                ]);
+                let tree = state.main_surface_mut();
+                let [main_left, _inspector] =
+                    tree.split_right(NodeIndex::root(), 0.76, vec![EditorTab::Inspector]);
+                let [top_row, _bottom] = tree.split_below(
+                    main_left,
+                    0.72,
+                    vec![
+                        EditorTab::Console,
+                        EditorTab::ContentBrowser,
+                        EditorTab::Outliner,
+                        EditorTab::Sequencer,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
+                        EditorTab::Profiler,
+                    ],
+                );
+                let [_shader, _vp] = tree.split_right(top_row, 0.56, vec![EditorTab::Viewport]);
+                state
+            }
+            Self::Cinematics => {
+                // Viewport top, wide Sequencer + AudioMixer bottom, Outliner/Inspector sides.
+                let mut state = DockState::new(vec![
+                    EditorTab::Viewport,
+                    EditorTab::ShaderGraph,
+                    EditorTab::Blueprint,
+                    EditorTab::Script,
+                ]);
+                let tree = state.main_surface_mut();
+                let [center_left, _inspector] =
+                    tree.split_right(NodeIndex::root(), 0.77, vec![EditorTab::Inspector]);
+                let [center, _outliner] =
+                    tree.split_left(center_left, 0.21, vec![EditorTab::Outliner]);
+                let [_top, _bottom] = tree.split_below(
+                    center,
+                    0.56,
+                    vec![
+                        EditorTab::Sequencer,
+                        EditorTab::AudioMixer,
+                        EditorTab::ContentBrowser,
+                        EditorTab::Tilemap,
                         EditorTab::Console,
                         EditorTab::Profiler,
                     ],
@@ -105,18 +207,25 @@ impl LayoutPreset {
             Self::BlueprintWorkspace => {
                 let mut state = DockState::new(vec![
                     EditorTab::Blueprint,
+                    EditorTab::ShaderGraph,
                     EditorTab::Script,
                     EditorTab::Viewport,
                 ]);
                 let tree = state.main_surface_mut();
-                let [main_left, _right] =
-                    tree.split_right(NodeIndex::root(), 0.72, vec![EditorTab::Inspector, EditorTab::Outliner]);
+                let [main_left, _right] = tree.split_right(
+                    NodeIndex::root(),
+                    0.72,
+                    vec![EditorTab::Inspector, EditorTab::Outliner],
+                );
                 let [_bp, _bottom] = tree.split_below(
                     main_left,
                     0.72,
                     vec![
                         EditorTab::Console,
                         EditorTab::ContentBrowser,
+                        EditorTab::Sequencer,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
                         EditorTab::Profiler,
                     ],
                 );
@@ -125,6 +234,7 @@ impl LayoutPreset {
             Self::WideViewport => {
                 let mut state = DockState::new(vec![
                     EditorTab::Viewport,
+                    EditorTab::ShaderGraph,
                     EditorTab::Blueprint,
                     EditorTab::Script,
                 ]);
@@ -140,6 +250,9 @@ impl LayoutPreset {
                     vec![
                         EditorTab::Console,
                         EditorTab::ContentBrowser,
+                        EditorTab::Sequencer,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
                         EditorTab::Profiler,
                     ],
                 );
@@ -169,7 +282,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn every_layout_preset_contains_all_eight_tabs_exactly_once() {
+    fn every_layout_preset_contains_all_twelve_tabs_exactly_once() {
         for preset in LayoutPreset::ALL {
             let state = preset.build();
             let tabs: Vec<EditorTab> = state.iter_all_tabs().map(|(_, &t)| t).collect();
@@ -195,8 +308,31 @@ mod tests {
     #[test]
     fn focus_tab_switches_active_tab() {
         let mut state = LayoutPreset::DefaultStudio.build();
-        assert!(focus_tab(&mut state, EditorTab::Blueprint));
-        let found = state.iter_all_tabs().find(|(_, &t)| t == EditorTab::Blueprint);
-        assert!(found.is_some());
+        for tab in [
+            EditorTab::ShaderGraph,
+            EditorTab::Sequencer,
+            EditorTab::Tilemap,
+            EditorTab::AudioMixer,
+            EditorTab::Blueprint,
+        ] {
+            assert!(focus_tab(&mut state, tab));
+            let found = state.iter_all_tabs().find(|(_, &t)| t == tab);
+            assert!(found.is_some());
+        }
+    }
+
+    #[test]
+    fn cli_tab_names_parse_cleanly() {
+        assert_eq!(EditorTab::from_cli_name("viewport"), Some(EditorTab::Viewport));
+        assert_eq!(EditorTab::from_cli_name("shader-graph"), Some(EditorTab::ShaderGraph));
+        assert_eq!(EditorTab::from_cli_name("sequencer"), Some(EditorTab::Sequencer));
+        assert_eq!(EditorTab::from_cli_name("tilemap"), Some(EditorTab::Tilemap));
+        assert_eq!(EditorTab::from_cli_name("audio-mixer"), Some(EditorTab::AudioMixer));
+        assert_eq!(EditorTab::from_cli_name("blueprint"), Some(EditorTab::Blueprint));
+        assert_eq!(EditorTab::from_cli_name("script"), Some(EditorTab::Script));
+        assert_eq!(EditorTab::from_cli_name("content"), Some(EditorTab::ContentBrowser));
+        assert_eq!(EditorTab::from_cli_name("console"), Some(EditorTab::Console));
+        assert_eq!(EditorTab::from_cli_name("profiler"), Some(EditorTab::Profiler));
+        assert_eq!(EditorTab::from_cli_name("unknown-panel"), None);
     }
 }

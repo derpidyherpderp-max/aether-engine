@@ -1,16 +1,40 @@
 //! Card-based ECS component Inspector with PBR material pickers, physics descriptors, and Add Component menu.
 
+use aether_assets::BUILTIN_RIGGED_BIPED;
+use aether_core::FieldValue;
 use aether_scene::{
+    apply_all_overrides_to_prefab, apply_override_to_prefab, compute_prefab_diff,
+    create_prefab_variant, revert_all_prefab_overrides, revert_prefab_field, save_prefab_ron,
     Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType, CameraComponent,
     CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc, Collider3DShape,
-    EditorCommand, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource, Name,
-    PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Sprite2D, Tag, Transform,
+    EditorCommand, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
+    MeshSource, Name, PrefabInstance, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc,
+    RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
 };
-use egui::{Button, Color32, ComboBox, DragValue, RichText, ScrollArea, Slider, TextEdit};
+use egui::{Button, Color32, ComboBox, CornerRadius, DragValue, RichText, ScrollArea, Slider, Stroke, TextEdit};
 use glam::{Vec2, Vec3};
 
+use crate::dock::{focus_tab, EditorTab};
 use crate::state::{EditorApp, TransformEditSnapshot};
 use crate::theme;
+
+fn format_field_value(v: &FieldValue) -> String {
+    match v {
+        FieldValue::Bool(b) => b.to_string(),
+        FieldValue::Int(i) => i.to_string(),
+        FieldValue::Float(f) => format!("{f:.2}"),
+        FieldValue::Vec2(v) => format!("({:.2}, {:.2})", v.x, v.y),
+        FieldValue::Vec3(v) => format!("({:.2}, {:.2}, {:.2})", v.x, v.y, v.z),
+        FieldValue::Color(c) => format!("[{:.2}, {:.2}, {:.2}, {:.2}]", c[0], c[1], c[2], c[3]),
+        FieldValue::String(s) => {
+            if s.is_empty() {
+                "\"\"".to_string()
+            } else {
+                s.clone()
+            }
+        }
+    }
+}
 
 fn drag_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut Vec3, speed: f64) -> (bool, bool, bool) {
     let mut changed = false;
@@ -83,10 +107,17 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     let mut pending_open_bp: Option<String> = None;
     let mut pending_open_script: Option<String> = None;
+    let mut pending_open_matgraph: Option<String> = None;
+    let mut pending_open_seq: Option<String> = None;
+    let mut pending_open_tilemap = false;
     let mut remove_mesh = false;
     let mut remove_light = false;
     let mut remove_cam = false;
     let mut remove_sprite = false;
+    let mut remove_tilemap = false;
+    let mut remove_light2d = false;
+    let mut remove_skinned = false;
+    let mut remove_seq_player = false;
     let mut remove_rb3d = false;
     let mut remove_col3d = false;
     let mut remove_rb2d = false;
@@ -157,6 +188,186 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                     );
                 }
             });
+
+            // Visual Prefab Overrides Card
+            if let Some(inst) = app
+                .scene
+                .world
+                .get::<&PrefabInstance>(entity)
+                .ok()
+                .map(|p| (*p).clone())
+            {
+                let mut refresh_base = false;
+                let mut revert_key: Option<String> = None;
+                let mut apply_key: Option<String> = None;
+                let mut revert_all = false;
+                let mut apply_all = false;
+                let mut save_variant = false;
+
+                let base_opt = app.load_base_prefab_cached(&inst.source);
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("▌").color(theme::ACCENT_VIOLET).strong());
+                        ui.label(
+                            RichText::new("Prefab Overrides")
+                                .color(theme::TEXT_PRIMARY)
+                                .strong()
+                                .size(12.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("↻").on_hover_text("Reload base prefab from disk").clicked() {
+                                refresh_base = true;
+                            }
+                        });
+                    });
+                    theme::badge(ui, &inst.source, theme::ACCENT_VIOLET);
+                    ui.add_space(2.0);
+
+                    if let Some(ref base) = base_opt {
+                        let diffs = compute_prefab_diff(&app.scene, entity, base);
+                        if diffs.is_empty() {
+                            ui.label(
+                                RichText::new("Matches base prefab (no overrides)")
+                                    .size(10.5)
+                                    .color(theme::ACCENT_GREEN),
+                            );
+                        } else {
+                            for diff in &diffs {
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 0x1A))
+                                    .stroke(Stroke::new(
+                                        0.8,
+                                        Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 0x80),
+                                    ))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(5, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}: {} → {}",
+                                                diff.key,
+                                                format_field_value(&diff.base_value),
+                                                format_field_value(&diff.current_value)
+                                            ))
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(theme::ACCENT_AMBER),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Revert").clicked() {
+                                                revert_key = Some(diff.key.clone());
+                                            }
+                                            if ui.small_button("Apply").clicked() {
+                                                apply_key = Some(diff.key.clone());
+                                            }
+                                        });
+                                    });
+                            }
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Revert All").clicked() {
+                                    revert_all = true;
+                                }
+                                if ui.button("Apply All").clicked() {
+                                    apply_all = true;
+                                }
+                            });
+                        }
+
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            if app.prefab_variant_name.is_empty() {
+                                let slug = app.entity_name(entity).to_lowercase().replace(' ', "_");
+                                app.prefab_variant_name = format!("{slug}_variant");
+                            }
+                            ui.add(
+                                TextEdit::singleline(&mut app.prefab_variant_name)
+                                    .desired_width(110.0)
+                                    .hint_text("variant name"),
+                            );
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Save Variant").color(theme::ACCENT_VIOLET).size(10.5),
+                                    )
+                                    .fill(theme::BG_BASE),
+                                )
+                                .clicked()
+                            {
+                                save_variant = true;
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("Base .prefab.ron not found on disk.")
+                                .size(10.5)
+                                .color(theme::ACCENT_RED),
+                        );
+                    }
+                });
+
+                if refresh_base {
+                    app.prefab_cache.remove(&inst.source);
+                }
+                if let Some(ref base) = base_opt {
+                    if let Some(key) = revert_key {
+                        if revert_prefab_field(&mut app.scene, entity, base, &key) {
+                            app.set_toast(format!("Reverted {key}"));
+                        }
+                    } else if let Some(key) = apply_key {
+                        let mut updated = base.clone();
+                        if apply_override_to_prefab(&app.scene, entity, &mut updated, &key) {
+                            let abs = app.assets.resolve_path(&inst.source);
+                            match save_prefab_ron(&updated, &abs) {
+                                Ok(()) => {
+                                    app.prefab_cache.insert(inst.source.clone(), Some(updated));
+                                    let _ = app.assets.scan();
+                                    app.set_toast(format!("Applied {key} to prefab"));
+                                }
+                                Err(e) => app.console.error("prefab", format!("Save failed: {e}")),
+                            }
+                        }
+                    } else if revert_all {
+                        let n = revert_all_prefab_overrides(&mut app.scene, entity, base);
+                        app.set_toast(format!("Reverted {n} override(s)"));
+                    } else if apply_all {
+                        let mut updated = base.clone();
+                        let n = apply_all_overrides_to_prefab(&app.scene, entity, &mut updated);
+                        let abs = app.assets.resolve_path(&inst.source);
+                        match save_prefab_ron(&updated, &abs) {
+                            Ok(()) => {
+                                app.prefab_cache.insert(inst.source.clone(), Some(updated));
+                                let _ = app.assets.scan();
+                                app.set_toast(format!("Applied {n} override(s)"));
+                            }
+                            Err(e) => app.console.error("prefab", format!("Save failed: {e}")),
+                        }
+                    } else if save_variant {
+                        let diffs = compute_prefab_diff(&app.scene, entity, base);
+                        let ov_map = diffs
+                            .into_iter()
+                            .map(|d| (d.key, d.current_value))
+                            .collect();
+                        let vname = app.prefab_variant_name.trim().to_string();
+                        let slug = if vname.is_empty() {
+                            "variant".to_string()
+                        } else {
+                            vname.to_lowercase().replace(' ', "_")
+                        };
+                        let variant = create_prefab_variant(&vname, &inst.source, base, ov_map);
+                        let rel = format!("prefabs/{slug}.prefab.ron");
+                        let abs = app.assets.resolve_path(&rel);
+                        match save_prefab_ron(&variant, &abs) {
+                            Ok(()) => {
+                                let _ = app.assets.scan();
+                                app.console.info("prefab", format!("Saved variant '{rel}'"));
+                                app.set_toast(format!("Saved variant {slug}"));
+                            }
+                            Err(e) => app.console.error("prefab", format!("Variant save failed: {e}")),
+                        }
+                    }
+                }
+            }
 
             // Transform Card
             if let Some(mut tf) = app.scene.world.get::<&Transform>(entity).ok().map(|t| *t) {
@@ -309,6 +520,43 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                             changed = true;
                         }
                     });
+                    let mut ntex = mr.material.normal_texture.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Normal Tex").size(11.0).color(theme::TEXT_MUTED));
+                        if ui.add(TextEdit::singleline(&mut ntex).hint_text("none")).changed() {
+                            mr.material.normal_texture = (!ntex.trim().is_empty()).then_some(ntex);
+                            changed = true;
+                        }
+                    });
+                    let mut sg = mr.material.shader_graph.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Shader").size(11.0).color(theme::TEXT_MUTED));
+                        if ui
+                            .add(TextEdit::singleline(&mut sg).hint_text("materials/*.matgraph.ron"))
+                            .changed()
+                        {
+                            mr.material.shader_graph = (!sg.trim().is_empty()).then_some(sg.clone());
+                            changed = true;
+                        }
+                    });
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("◈ Open in Shader Graph")
+                                    .color(Color32::from_rgb(0xC0, 0x84, 0xFC))
+                                    .size(10.5),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(0xA7, 0x8B, 0xFA, 0x24)),
+                        )
+                        .clicked()
+                    {
+                        let target = mr
+                            .material
+                            .shader_graph
+                            .clone()
+                            .unwrap_or_else(|| app.shader_graph_editor.path.clone());
+                        pending_open_matgraph = Some(target);
+                    }
                 });
                 if changed {
                     let _ = app.scene.world.insert_one(entity, mr);
@@ -618,6 +866,236 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 });
             }
 
+            // SkinnedMesh Card
+            if let Some(mut sm) = app
+                .scene
+                .world
+                .get::<&SkinnedMesh>(entity)
+                .ok()
+                .map(|s| (*s).clone())
+            {
+                let mut changed = false;
+                let bone_count = sm.bone_matrices.len();
+                let clip_names: Vec<String> = if !sm.skeleton_asset.is_empty() {
+                    app.assets
+                        .load_rigged_model(&sm.skeleton_asset)
+                        .ok()
+                        .map(|r| r.clips.iter().map(|c| c.name.clone()).collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                theme::card_frame().show(ui, |ui| {
+                    remove_skinned = section_header(ui, "Skinned Mesh", theme::ACCENT_AMBER, true);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Skeleton").size(11.0).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(TextEdit::singleline(&mut sm.skeleton_asset).hint_text(BUILTIN_RIGGED_BIPED))
+                            .changed();
+                        if ui.small_button("Biped").on_hover_text("Use builtin://rigged_biped").clicked() {
+                            sm.skeleton_asset = BUILTIN_RIGGED_BIPED.to_string();
+                            sm.active_clip = Some("Wave".to_string());
+                            sm.bone_matrices.clear();
+                            changed = true;
+                        }
+                    });
+                    let mut anim_path = sm.animator_asset.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Animator").size(11.0).color(theme::TEXT_MUTED));
+                        if ui
+                            .add(TextEdit::singleline(&mut anim_path).hint_text("optional .anim.ron"))
+                            .changed()
+                        {
+                            sm.animator_asset = (!anim_path.trim().is_empty()).then_some(anim_path);
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Clip").size(11.0).color(theme::TEXT_MUTED));
+                        let cur_clip = sm.active_clip.clone().unwrap_or_else(|| "(first)".to_string());
+                        ComboBox::from_id_salt("skinned_clip_combo")
+                            .width(120.0)
+                            .selected_text(cur_clip)
+                            .show_ui(ui, |ui| {
+                                for cname in &clip_names {
+                                    if ui
+                                        .selectable_value(
+                                            &mut sm.active_clip,
+                                            Some(cname.clone()),
+                                            cname,
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        theme::badge(ui, &format!("{bone_count} bones"), theme::ACCENT_AMBER);
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut sm.playing, "Playing").changed();
+                        ui.label(RichText::new("Speed").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(DragValue::new(&mut sm.speed).speed(0.05).range(0.0..=5.0))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Blend").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut sm.blend_param, 0.0..=1.0).fixed_decimals(2))
+                            .changed();
+                    });
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, sm);
+                }
+            }
+
+            // Tilemap2D Card
+            if let Some((w, h, tile_size, z_order, filled)) = app
+                .scene
+                .world
+                .get::<&Tilemap2D>(entity)
+                .ok()
+                .map(|tm| {
+                    let filled = tm.tiles.iter().filter(|&&t| t != 0).count();
+                    (tm.width, tm.height, tm.tile_size, tm.z_order, filled)
+                })
+            {
+                theme::card_frame().show(ui, |ui| {
+                    remove_tilemap = section_header(ui, "Tilemap 2D", theme::ACCENT_TEAL, true);
+                    ui.horizontal(|ui| {
+                        theme::badge(ui, &format!("{w}×{h}"), theme::ACCENT_TEAL);
+                        ui.label(
+                            RichText::new(format!("tile {tile_size:.2} · z {z_order} · {filled} filled"))
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("⊞ Open Tilemap Editor")
+                                    .color(theme::ACCENT_TEAL)
+                                    .size(10.5),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(0x2D, 0xD4, 0xBF, 0x20)),
+                        )
+                        .clicked()
+                    {
+                        pending_open_tilemap = true;
+                    }
+                });
+            }
+
+            // Light2D Card
+            if let Some(mut l2) = app.scene.world.get::<&Light2D>(entity).ok().map(|l| *l) {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_light2d = section_header(ui, "Light 2D", theme::ACCENT_GOLD, true);
+                    let mut kind_idx = match l2.kind {
+                        Light2DKind::Point => 0,
+                        Light2DKind::Spot { .. } => 1,
+                        Light2DKind::Ambient => 2,
+                    };
+                    let prev_idx = kind_idx;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Kind").size(11.0).color(theme::TEXT_MUTED));
+                        ComboBox::from_id_salt("light2d_kind_combo")
+                            .selected_text(["Point", "Spot", "Ambient"][kind_idx])
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut kind_idx, 0, "Point");
+                                ui.selectable_value(&mut kind_idx, 1, "Spot");
+                                ui.selectable_value(&mut kind_idx, 2, "Ambient");
+                            });
+                    });
+                    if kind_idx != prev_idx {
+                        l2.kind = match kind_idx {
+                            0 => Light2DKind::Point,
+                            1 => Light2DKind::Spot {
+                                direction_deg: -90.0,
+                                cone_deg: 60.0,
+                            },
+                            _ => Light2DKind::Ambient,
+                        };
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Color").size(11.0).color(theme::TEXT_MUTED));
+                        changed |= ui.color_edit_button_rgb(&mut l2.color).changed();
+                        changed |= ui
+                            .add(DragValue::new(&mut l2.intensity).speed(0.05).range(0.0..=20.0).prefix("int "))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(DragValue::new(&mut l2.radius).speed(0.1).range(0.1..=100.0).prefix("r "))
+                            .changed();
+                        changed |= ui
+                            .add(DragValue::new(&mut l2.falloff).speed(0.05).range(0.0..=10.0).prefix("fall "))
+                            .changed();
+                    });
+                    if let Light2DKind::Spot {
+                        direction_deg,
+                        cone_deg,
+                    } = &mut l2.kind
+                    {
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(Slider::new(direction_deg, -180.0..=180.0).suffix("°"))
+                                .changed();
+                            changed |= ui
+                                .add(DragValue::new(cone_deg).speed(1.0).range(1.0..=180.0).prefix("cone "))
+                                .changed();
+                        });
+                    }
+                    changed |= ui.checkbox(&mut l2.cast_shadows, "Cast Shadows").changed();
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, l2);
+                }
+            }
+
+            // SequencePlayerRef Card
+            if let Some(mut sp) = app
+                .scene
+                .world
+                .get::<&SequencePlayerRef>(entity)
+                .ok()
+                .map(|s| (*s).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_seq_player = section_header(ui, "Sequence Player", Color32::from_rgb(0xFB, 0x92, 0x3C), true);
+                    changed |= ui
+                        .add(TextEdit::singleline(&mut sp.path).hint_text("sequences/*.seq.ron"))
+                        .changed();
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut sp.playing, "Play").changed();
+                        changed |= ui.checkbox(&mut sp.looping, "Loop").changed();
+                        changed |= ui
+                            .add(DragValue::new(&mut sp.time).speed(0.05).range(0.0..=120.0).suffix("s"))
+                            .changed();
+                    });
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("▶ Open in Sequencer")
+                                    .color(Color32::from_rgb(0xFB, 0x92, 0x3C))
+                                    .size(10.5),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(0xFB, 0x92, 0x3C, 0x20)),
+                        )
+                        .clicked()
+                    {
+                        pending_open_seq = Some(sp.path.clone());
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, sp);
+                }
+            }
+
             ui.add_space(6.0);
 
             // "+ Add Component" popover
@@ -639,6 +1117,18 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                             );
                             ui.close();
                         }
+                        if ui.button("Skinned Mesh").clicked() {
+                            let _ = app.scene.world.insert_one(
+                                entity,
+                                SkinnedMesh {
+                                    skeleton_asset: BUILTIN_RIGGED_BIPED.to_string(),
+                                    active_clip: Some("Wave".to_string()),
+                                    playing: true,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.close();
+                        }
                         if ui.button("Light Component").clicked() {
                             let _ = app.scene.world.insert_one(
                                 entity,
@@ -655,6 +1145,17 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                         if ui.button("Sprite 2D").clicked() {
                             let _ = app.scene.world.insert_one(entity, Sprite2D::default());
+                            ui.close();
+                        }
+                        if ui.button("Tilemap 2D").clicked() {
+                            let _ = app
+                                .scene
+                                .world
+                                .insert_one(entity, Tilemap2D::new(24, 12, 0.75));
+                            ui.close();
+                        }
+                        if ui.button("Light 2D").clicked() {
+                            let _ = app.scene.world.insert_one(entity, Light2D::default());
                             ui.close();
                         }
                         ui.separator();
@@ -681,6 +1182,18 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                             ui.close();
                         }
                         ui.separator();
+                        if ui.button("Sequence Player").clicked() {
+                            let _ = app.scene.world.insert_one(
+                                entity,
+                                SequencePlayerRef {
+                                    path: "sequences/demo_showcase.seq.ron".to_string(),
+                                    playing: false,
+                                    looping: true,
+                                    time: 0.0,
+                                },
+                            );
+                            ui.close();
+                        }
                         if ui.button("Blueprint Script").clicked() {
                             let _ = app.scene.world.insert_one(
                                 entity,
@@ -726,6 +1239,18 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     if remove_sprite {
         let _ = app.scene.world.remove_one::<Sprite2D>(entity);
     }
+    if remove_tilemap {
+        let _ = app.scene.world.remove_one::<Tilemap2D>(entity);
+    }
+    if remove_light2d {
+        let _ = app.scene.world.remove_one::<Light2D>(entity);
+    }
+    if remove_skinned {
+        let _ = app.scene.world.remove_one::<SkinnedMesh>(entity);
+    }
+    if remove_seq_player {
+        let _ = app.scene.world.remove_one::<SequencePlayerRef>(entity);
+    }
     if remove_rb3d {
         let _ = app.scene.world.remove_one::<RigidBody3DDesc>(entity);
     }
@@ -755,6 +1280,15 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if let Some(p) = pending_open_script {
         app.open_script(&p);
+    }
+    if let Some(p) = pending_open_matgraph {
+        app.open_material_graph(&p);
+    }
+    if let Some(p) = pending_open_seq {
+        app.open_sequence(&p);
+    }
+    if pending_open_tilemap {
+        focus_tab(&mut app.dock_state, EditorTab::Tilemap);
     }
 }
 

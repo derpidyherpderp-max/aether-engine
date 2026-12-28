@@ -1,14 +1,17 @@
 use aether_core::{FieldValue, Reflect};
 use aether_scene::{
-    from_ron_string, instantiate_prefab, load_prefab_ron, load_scene_ron, save_prefab_ron,
-    save_scene_ron, to_ron_string, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef,
-    BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
-    Collider3DShape, CommandHistory, EditorCommand, GlobalTransform, LayerMask, LightComponent,
-    LightKind, MaterialData, MeshRenderer, MeshSource, Name, PrefabData, PrefabInstance,
-    PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, SceneError,
-    SceneSnapshot, Sprite2D, Tag, Transform,
+    apply_all_overrides_to_prefab, apply_override_to_prefab, compute_prefab_diff,
+    create_prefab_variant, from_ron_string, instantiate_prefab, load_prefab_ron, load_scene_ron,
+    revert_all_prefab_overrides, revert_prefab_field, save_prefab_ron, save_scene_ron,
+    to_ron_string, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType,
+    CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
+    Collider3DShape, CommandHistory, EditorCommand, GlobalTransform, LayerMask, Light2D,
+    Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource, Name,
+    PrefabData, PrefabInstance, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
+    Scene, SceneError, SceneSnapshot, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D,
+    Transform,
 };
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use std::collections::HashMap;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -187,6 +190,8 @@ fn ron_round_trip_preserves_every_component_and_hierarchy() {
             emissive: [0.1, 0.0, 0.2],
             emissive_strength: 2.5,
             albedo_texture: Some("textures/albedo.png".into()),
+            shader_graph: Some("materials/glow.matgraph.ron".into()),
+            normal_texture: Some("textures/normal.png".into()),
         },
         cast_shadows: true,
         visible: true,
@@ -478,4 +483,345 @@ fn undo_redo_commands_and_pie_snapshot() {
     assert_eq!(live.entity_count(), 2);
     assert_eq!(history.redo(&mut live).as_deref(), Some("Spawn Temp"));
     assert_eq!(live.entity_count(), 3);
+}
+
+#[test]
+fn m1_assets_backward_compat_load() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let demo_3d_path = manifest_dir.join("../../examples/showcase/assets/scenes/demo_3d.aether.ron");
+    let demo_2d_path = manifest_dir.join("../../examples/showcase/assets/scenes/demo_2d.aether.ron");
+    let crate_prefab_path =
+        manifest_dir.join("../../examples/showcase/assets/prefabs/physics_crate.prefab.ron");
+
+    let demo_3d = load_scene_ron(&demo_3d_path).expect("M1 demo_3d scene must load seamlessly");
+    assert!(demo_3d.entity_count() > 5);
+    assert!(demo_3d.primary_camera().is_some());
+
+    let demo_2d = load_scene_ron(&demo_2d_path).expect("M1 demo_2d scene must load seamlessly");
+    assert!(demo_2d.entity_count() > 0);
+
+    let crate_prefab =
+        load_prefab_ron(&crate_prefab_path).expect("M1 physics_crate prefab must load seamlessly");
+    assert_eq!(crate_prefab.base_prefab, None);
+    assert!(crate_prefab.variant_overrides.is_empty());
+    assert!(!crate_prefab.entities.is_empty());
+    let mat = &crate_prefab.entities[0]
+        .mesh_renderer
+        .as_ref()
+        .unwrap()
+        .material;
+    assert_eq!(mat.shader_graph, None);
+    assert_eq!(mat.normal_texture, None);
+}
+
+#[test]
+fn m2_material_reflect_and_components_round_trip_and_duplicate() {
+    let mut mat = MaterialData::default();
+    assert!(mat.set_field(
+        "shader_graph",
+        FieldValue::String("materials/neon.matgraph.ron".into())
+    ));
+    assert!(mat.set_field(
+        "normal_texture",
+        FieldValue::String("textures/stone_n.png".into())
+    ));
+    assert_eq!(
+        mat.get_field("shader_graph"),
+        Some(FieldValue::String("materials/neon.matgraph.ron".into()))
+    );
+    assert_eq!(
+        mat.get_field("normal_texture"),
+        Some(FieldValue::String("textures/stone_n.png".into()))
+    );
+    assert!(mat.set_field("shader_graph", FieldValue::String(String::new())));
+    assert_eq!(mat.shader_graph, None);
+
+    let mut light2d = Light2D {
+        kind: Light2DKind::Spot {
+            direction_deg: 30.0,
+            cone_deg: 45.0,
+        },
+        color: [0.3, 0.8, 1.0],
+        intensity: 2.5,
+        radius: 9.0,
+        falloff: 1.2,
+        cast_shadows: true,
+    };
+    assert!(light2d.set_field("direction_deg", FieldValue::Float(-60.0)));
+    assert!(light2d.set_field("cone_deg", FieldValue::Float(70.0)));
+    assert!(light2d.set_field("radius", FieldValue::Float(12.0)));
+    assert_eq!(light2d.get_field("direction_deg"), Some(FieldValue::Float(-60.0)));
+    assert_eq!(light2d.get_field("cone_deg"), Some(FieldValue::Float(70.0)));
+    assert_eq!(light2d.get_field("radius"), Some(FieldValue::Float(12.0)));
+
+    let mut tilemap = Tilemap2D::new(6, 4, 2.0);
+    tilemap.z_order = -3;
+    tilemap.set_tile(1, 1, 1);
+    tilemap.set_tile(2, 1, 1);
+
+    let skinned = SkinnedMesh {
+        skeleton_asset: "meshes/hero.skel.ron".into(),
+        animator_asset: Some("anim/hero.animctrl.ron".into()),
+        active_clip: Some("Run".into()),
+        speed: 1.25,
+        playing: true,
+        blend_param: 0.65,
+        bone_matrices: vec![Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0))],
+    };
+
+    let seq = SequencePlayerRef {
+        path: "sequences/intro.seq.ron".into(),
+        playing: true,
+        looping: false,
+        time: 1.75,
+    };
+
+    let mut scene = Scene::new("M2Components");
+    let e = scene.spawn_entity("Actor2D3D");
+    scene
+        .world
+        .insert(e, (tilemap.clone(), light2d, skinned.clone(), seq.clone()))
+        .unwrap();
+
+    // Duplicate preserves every component including skipped runtime bone_matrices.
+    let dup = scene.duplicate_subtree(e).unwrap();
+    assert_eq!(*scene.world.get::<&Tilemap2D>(dup).unwrap(), tilemap);
+    assert_eq!(*scene.world.get::<&Light2D>(dup).unwrap(), light2d);
+    assert_eq!(
+        scene.world.get::<&SkinnedMesh>(dup).unwrap().bone_matrices.len(),
+        1
+    );
+    assert_eq!(*scene.world.get::<&SequencePlayerRef>(dup).unwrap(), seq);
+
+    // RON round-trip persists all serialized fields and skips bone_matrices.
+    let ron_str = to_ron_string(&scene).unwrap();
+    let loaded = from_ron_string(&ron_str).unwrap();
+    let le = loaded.find_by_name("Actor2D3D").unwrap();
+    assert_eq!(*loaded.world.get::<&Tilemap2D>(le).unwrap(), tilemap);
+    assert_eq!(*loaded.world.get::<&Light2D>(le).unwrap(), light2d);
+    let loaded_skinned = loaded.world.get::<&SkinnedMesh>(le).unwrap();
+    assert_eq!(loaded_skinned.skeleton_asset, skinned.skeleton_asset);
+    assert_eq!(loaded_skinned.animator_asset, skinned.animator_asset);
+    assert_eq!(loaded_skinned.active_clip, skinned.active_clip);
+    assert_eq!(loaded_skinned.speed, skinned.speed);
+    assert_eq!(loaded_skinned.playing, skinned.playing);
+    assert_eq!(loaded_skinned.blend_param, skinned.blend_param);
+    assert!(loaded_skinned.bone_matrices.is_empty());
+    assert_eq!(*loaded.world.get::<&SequencePlayerRef>(le).unwrap(), seq);
+}
+
+#[test]
+fn tilemap_auto_tile_flood_fill_coords_and_greedy_colliders() {
+    let palette = Tilemap2D::default_palette();
+    assert_eq!(palette.len(), 5);
+    assert_eq!(palette[0].name, "Slate Stone");
+    assert_eq!(palette[1].name, "Neon Cyan Trim");
+    assert_eq!(palette[2].name, "Amber Brick");
+    assert_eq!(palette[3].name, "Moss Platform");
+    assert_eq!(palette[4].name, "Hazard Gold");
+    for def in &palette {
+        assert!(def.solid);
+        assert!(def.auto_tile_group.is_some());
+    }
+
+    let mut tm = Tilemap2D::new(8, 6, 2.0);
+    // Cross centered at (3, 3): Y-up means N=(3,4), E=(4,3), S=(3,2), W=(2,3).
+    tm.set_tile(3, 3, 1);
+    tm.set_tile(3, 4, 1);
+    tm.set_tile(4, 3, 1);
+    tm.set_tile(3, 2, 1);
+    tm.set_tile(2, 3, 1);
+    // Different group adjacent to N must not connect to id 1.
+    tm.set_tile(4, 4, 2);
+
+    let w = tm.width;
+    let idx = |x: u32, y: u32| (y * w + x) as usize;
+    assert_eq!(tm.auto_tile_masks[idx(3, 3)], 1 | 2 | 4 | 8);
+    assert_eq!(tm.auto_tile_masks[idx(3, 4)], 4); // only S connects to (3,3)
+    assert_eq!(tm.auto_tile_masks[idx(4, 3)], 8); // only W connects to (3,3)
+    assert_eq!(tm.auto_tile_masks[idx(3, 2)], 1); // only N connects to (3,3)
+    assert_eq!(tm.auto_tile_masks[idx(2, 3)], 2); // only E connects to (3,3)
+    assert_eq!(tm.auto_tile_masks[idx(4, 4)], 0);
+
+    // Clearing North neighbor updates center mask to E|S|W.
+    tm.set_tile(3, 4, 0);
+    assert_eq!(tm.auto_tile_masks[idx(3, 3)], 2 | 4 | 8);
+    assert_eq!(tm.auto_tile_masks[idx(3, 4)], 0);
+
+    // Coordinate conversion centered around local origin (0, 0).
+    let c00 = tm.tile_to_local_center(0, 0);
+    assert!((c00 - Vec2::new(-7.0, -5.0)).length() < 1e-4);
+    assert_eq!(tm.world_to_tile(c00), Some((0, 0)));
+    assert_eq!(tm.world_to_tile(tm.tile_to_local_center(7, 5)), Some((7, 5)));
+    assert_eq!(tm.world_to_tile(Vec2::new(-100.0, 0.0)), None);
+    assert_eq!(tm.world_to_tile(Vec2::new(8.01, 0.0)), None);
+
+    // Flood fill on an enclosed 3x2 box.
+    let mut fill_tm = Tilemap2D::new(6, 5, 1.0);
+    for x in 0..6 {
+        fill_tm.set_tile(x, 0, 3);
+        fill_tm.set_tile(x, 3, 3);
+    }
+    fill_tm.set_tile(0, 1, 3);
+    fill_tm.set_tile(0, 2, 3);
+    fill_tm.set_tile(4, 1, 3);
+    fill_tm.set_tile(4, 2, 3);
+    // Interior is x in 1..=3, y in 1..=2 => 6 cells.
+    assert_eq!(fill_tm.flood_fill(2, 1, 4), 6);
+    assert_eq!(fill_tm.flood_fill(2, 1, 4), 0);
+    assert_eq!(fill_tm.get_tile(5, 1), 0); // outside wall untouched
+    assert_eq!(fill_tm.auto_tile_masks[6 + 2], 1 | 2 | 8); // N, E, W inside 3x2
+
+    // Greedy collider rect baking: 4x2 solid block merges into a single rect.
+    let mut col_tm = Tilemap2D::new(6, 4, 2.0);
+    for y in 0..2 {
+        for x in 1..5 {
+            col_tm.set_tile(x, y, 1);
+        }
+    }
+    let rects = col_tm.bake_collider_rects();
+    assert_eq!(rects.len(), 1);
+    let (center, half) = rects[0];
+    // Map origin = (-6, -4); x in [1,5) => center_x = -6 + 3*2 = 0, half_x = 4
+    // y in [0,2) => center_y = -4 + 1*2 = -2, half_y = 2
+    assert!((center - Vec2::new(0.0, -2.0)).length() < 1e-4, "center={center:?}");
+    assert!((half - Vec2::new(4.0, 2.0)).length() < 1e-4, "half={half:?}");
+
+    // Deserializing Tilemap2D without auto_tile_masks heals on set_tile.
+    let legacy_ron = "(width:2,height:1,tile_size:1.0,z_order:0,palette:[(name:\"A\",color:(1.0,1.0,1.0,1.0),solid:true,auto_tile_group:Some(1))],tiles:[1,0])";
+    let mut legacy: Tilemap2D = ron::from_str(legacy_ron).expect("legacy tilemap RON");
+    assert!(legacy.auto_tile_masks.is_empty());
+    legacy.set_tile(1, 0, 1);
+    assert_eq!(legacy.auto_tile_masks, vec![2, 8]);
+}
+
+#[test]
+fn prefab_diff_revert_apply_and_variant() {
+    let mut author = Scene::new("Author");
+    let src = author.spawn_entity("Lamp");
+    author
+        .world
+        .insert(
+            src,
+            (
+                Tag("prop".into()),
+                Active(true),
+                Transform::from_position(Vec3::new(1.0, 2.0, 3.0)),
+                MeshRenderer::default(),
+                LightComponent::default(),
+                CameraComponent::default(),
+                Sprite2D::default(),
+                Light2D::default(),
+            ),
+        )
+        .unwrap();
+    let mut base = PrefabData::from_subtree(&author, src, "Lamp").unwrap();
+    base.source_path = Some("prefabs/lamp.prefab.ron".into());
+
+    let mut live = Scene::new("Level");
+    let inst = instantiate_prefab(&mut live, &base, &HashMap::new()).unwrap();
+
+    // Sub-epsilon noise produces zero diffs.
+    live.world.get::<&mut Transform>(inst).unwrap().position.x += 5e-5;
+    assert!(compute_prefab_diff(&live, inst, &base).is_empty());
+
+    // Mutate multiple components.
+    live.world.insert_one(inst, Name("BossLamp".into())).unwrap();
+    live.world.insert_one(inst, Tag("boss".into())).unwrap();
+    live.world.insert_one(inst, Active(false)).unwrap();
+    live.world.get::<&mut Transform>(inst).unwrap().position = Vec3::new(9.0, 2.0, 3.0);
+    live.world
+        .get::<&mut MeshRenderer>(inst)
+        .unwrap()
+        .material
+        .metallic = 0.75;
+    live.world.get::<&mut LightComponent>(inst).unwrap().intensity = 8.0;
+    live.world.get::<&mut CameraComponent>(inst).unwrap().near = 0.5;
+    live.world.get::<&mut Sprite2D>(inst).unwrap().z_order = 7;
+    live.world.get::<&mut Light2D>(inst).unwrap().radius = 15.0;
+
+    let diffs = compute_prefab_diff(&live, inst, &base);
+    let keys: Vec<&str> = diffs.iter().map(|d| d.key.as_str()).collect();
+    for expected in [
+        "name",
+        "tag",
+        "active",
+        "transform.position",
+        "material.metallic",
+        "light.intensity",
+        "camera.near",
+        "sprite.z_order",
+        "light2d.radius",
+    ] {
+        assert!(keys.contains(&expected), "missing diff key {expected} in {keys:?}");
+    }
+
+    // Revert a single field.
+    assert!(revert_prefab_field(&mut live, inst, &base, "material.metallic"));
+    assert!(!revert_prefab_field(&mut live, inst, &base, "material.metallic"));
+    assert_eq!(
+        live.world
+            .get::<&MeshRenderer>(inst)
+            .unwrap()
+            .material
+            .metallic,
+        0.0
+    );
+
+    // Apply a single override back to base prefab.
+    assert!(apply_override_to_prefab(&live, inst, &mut base, "light.intensity"));
+    assert_eq!(base.entities[0].light.unwrap().intensity, 8.0);
+    assert!(
+        !compute_prefab_diff(&live, inst, &base)
+            .iter()
+            .any(|d| d.key == "light.intensity")
+    );
+
+    // Revert all remaining overrides.
+    let reverted = revert_all_prefab_overrides(&mut live, inst, &base);
+    assert!(reverted >= 7);
+    assert!(compute_prefab_diff(&live, inst, &base).is_empty());
+
+    // Apply all overrides.
+    live.world.get::<&mut Light2D>(inst).unwrap().intensity = 4.5;
+    live.world.get::<&mut Sprite2D>(inst).unwrap().flip_x = true;
+    assert_eq!(apply_all_overrides_to_prefab(&live, inst, &mut base), 2);
+    assert_eq!(base.entities[0].light_2d.unwrap().intensity, 4.5);
+    assert!(base.entities[0].sprite_2d.as_ref().unwrap().flip_x);
+
+    // Prefab variant creation pre-applies overrides and stores metadata.
+    let mut var_overrides = HashMap::new();
+    var_overrides.insert("name".into(), FieldValue::String("CrimsonLamp".into()));
+    var_overrides.insert(
+        "material.base_color".into(),
+        FieldValue::Color([1.0, 0.1, 0.1, 1.0]),
+    );
+    var_overrides.insert("light2d.radius".into(), FieldValue::Float(11.0));
+    let variant = create_prefab_variant(
+        "CrimsonLamp",
+        "prefabs/lamp.prefab.ron",
+        &base,
+        var_overrides.clone(),
+    );
+    assert_eq!(variant.base_prefab.as_deref(), Some("prefabs/lamp.prefab.ron"));
+    assert_eq!(variant.variant_overrides, var_overrides);
+
+    let vpath = temp_path("crimson_lamp.prefab.ron");
+    save_prefab_ron(&variant, &vpath).unwrap();
+    let loaded_variant = load_prefab_ron(&vpath).unwrap();
+    let _ = fs::remove_file(&vpath);
+    assert_eq!(loaded_variant.base_prefab, variant.base_prefab);
+    assert_eq!(loaded_variant.variant_overrides.len(), 3);
+
+    let vinst = instantiate_prefab(&mut live, &loaded_variant, &HashMap::new()).unwrap();
+    assert_eq!(live.world.get::<&Name>(vinst).unwrap().0, "CrimsonLamp");
+    assert_eq!(
+        live.world
+            .get::<&MeshRenderer>(vinst)
+            .unwrap()
+            .material
+            .base_color,
+        [1.0, 0.1, 0.1, 1.0]
+    );
+    assert_eq!(live.world.get::<&Light2D>(vinst).unwrap().radius, 11.0);
 }

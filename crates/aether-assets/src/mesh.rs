@@ -30,6 +30,53 @@ impl Default for Vertex3D {
     }
 }
 
+/// GPU-ready per-vertex skeletal skinning weights for up to 4 influencing joints (32 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SkinVertexData {
+    pub joint_indices: [u32; 4],
+    pub joint_weights: [f32; 4],
+}
+
+impl Default for SkinVertexData {
+    fn default() -> Self {
+        Self {
+            joint_indices: [0; 4],
+            joint_weights: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl SkinVertexData {
+    /// Creates a skin weight record with sanitized, normalized weights summing to `1.0`.
+    ///
+    /// Negative or non-finite weights are clamped to `0.0`. If the total weight is near zero,
+    /// falls back to [`SkinVertexData::default`] (`joint 0`, weight `1.0`).
+    pub fn normalized(joint_indices: [u32; 4], joint_weights: [f32; 4]) -> Self {
+        let mut weights = joint_weights.map(|w| if w.is_finite() && w > 0.0 { w } else { 0.0 });
+        let sum: f32 = weights.iter().sum();
+        if sum <= 1e-8 || !sum.is_finite() {
+            return Self::default();
+        }
+        let inv = 1.0 / sum;
+        for w in &mut weights {
+            *w *= inv;
+        }
+        Self {
+            joint_indices,
+            joint_weights: weights,
+        }
+    }
+
+    /// Creates a rigid skin weight bound 100% to a single joint index.
+    pub fn rigid(joint: u32) -> Self {
+        Self {
+            joint_indices: [joint, 0, 0, 0],
+            joint_weights: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
 /// Axis-aligned bounding box in local or world space.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Aabb {
@@ -86,6 +133,7 @@ pub struct MeshData {
     pub vertices: Vec<Vertex3D>,
     pub indices: Vec<u32>,
     pub aabb: Aabb,
+    pub skin: Option<Vec<SkinVertexData>>,
 }
 
 impl MeshData {
@@ -95,6 +143,7 @@ impl MeshData {
             vertices,
             indices,
             aabb: Aabb::default(),
+            skin: None,
         };
         mesh.compute_aabb();
         mesh
@@ -213,10 +262,36 @@ impl MeshData {
     }
 
     /// Merges another mesh into `self`, offsetting the appended indices.
+    ///
+    /// If either operand has skinning data, the merged mesh preserves `skin` with
+    /// [`SkinVertexData::default`] (`joint 0`, weight `1.0`) filling any unskinned vertices
+    /// so `skin.len()` always matches `vertices.len()`.
     pub fn merge(&mut self, other: &MeshData) {
-        let base = self.vertices.len() as u32;
+        let base_len = self.vertices.len();
+        let other_len = other.vertices.len();
+        let base = base_len as u32;
         self.vertices.extend_from_slice(&other.vertices);
         self.indices.extend(other.indices.iter().map(|i| i + base));
+
+        if self.skin.is_some() || other.skin.is_some() {
+            let mut merged_skin = self
+                .skin
+                .take()
+                .unwrap_or_else(|| vec![SkinVertexData::default(); base_len]);
+            merged_skin.resize(base_len, SkinVertexData::default());
+            match &other.skin {
+                Some(other_skin) => {
+                    let take_len = other_skin.len().min(other_len);
+                    merged_skin.extend_from_slice(&other_skin[..take_len]);
+                    if take_len < other_len {
+                        merged_skin.resize(base_len + other_len, SkinVertexData::default());
+                    }
+                }
+                None => merged_skin.resize(base_len + other_len, SkinVertexData::default()),
+            }
+            self.skin = Some(merged_skin);
+        }
+
         self.compute_aabb();
     }
 }
