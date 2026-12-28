@@ -1,0 +1,1587 @@
+//! Central editor state, camera controller, PIE lifecycle, scripting cache, and scene commands.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use aether_assets::{AssetKind, AssetServer};
+use aether_audio::AudioEngine;
+use aether_core::{
+    ConsoleLogBuffer, EngineTime, EntityGuid, FrameProfiler, InputState, KeyCode, SignalBus,
+};
+use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
+use aether_render::{RenderOptions, RenderStats, ShadingMode, ViewportCamera};
+use aether_scene::{
+    instantiate_prefab, load_prefab_ron, load_scene_ron, save_prefab_ron, save_scene_ron, Active,
+    BlueprintRef, CameraComponent, CameraProjection, CommandHistory, EditorCommand,
+    GlobalTransform, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource, Name,
+    PrefabData, PrimitiveKind, RhaiScriptRef, Scene, SceneSnapshot, Sprite2D, Tag, Transform,
+};
+use aether_scripting::{
+    compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
+    CompileDiagnostic, NodeId, PinId, RhaiScriptRuntime, ScriptDiagnostic,
+};
+use glam::{Quat, Vec2, Vec3};
+use hecs::Entity;
+
+use crate::default_scene::{build_default_2d_scene, build_default_3d_scene};
+use crate::dock::{focus_tab, EditorTab, LayoutPreset};
+use crate::gizmo::{GizmoAxis, GizmoDragState, GizmoSpace, GizmoTool};
+use crate::host_bridge::EditorScriptHost;
+
+/// Play-in-Editor simulation state.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PlayState {
+    #[default]
+    Editing,
+    Playing,
+    Paused,
+}
+
+/// Interactive editor viewport camera state (supports 3D orbit/fly and 2D pan/zoom).
+#[derive(Clone, Debug)]
+pub struct ViewportCameraState {
+    pub pivot: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub fov_y_deg: f32,
+    pub near: f32,
+    pub far: f32,
+    pub ortho_center: Vec2,
+    pub ortho_size: f32,
+    pub mode_2d: bool,
+}
+
+impl Default for ViewportCameraState {
+    fn default() -> Self {
+        Self::hero_3d()
+    }
+}
+
+impl ViewportCameraState {
+    pub fn hero_3d() -> Self {
+        let eye = Vec3::new(-0.8, 5.1, 13.0);
+        let pivot = Vec3::new(0.0, 1.45, 0.0);
+        let offset = eye - pivot;
+        let distance = offset.length();
+        let yaw = offset.x.atan2(offset.z);
+        let pitch = (offset.y / distance).clamp(-0.99, 0.99).asin();
+        Self {
+            pivot,
+            yaw,
+            pitch,
+            distance,
+            fov_y_deg: 46.0,
+            near: 0.1,
+            far: 400.0,
+            ortho_center: Vec2::ZERO,
+            ortho_size: 10.5,
+            mode_2d: false,
+        }
+    }
+
+    pub fn default_2d() -> Self {
+        Self {
+            ortho_center: Vec2::ZERO,
+            ortho_size: 10.5,
+            mode_2d: true,
+            ..Self::hero_3d()
+        }
+    }
+
+    pub fn position_3d(&self) -> Vec3 {
+        let cp = self.pitch.cos();
+        let offset = Vec3::new(
+            self.yaw.sin() * cp,
+            self.pitch.sin(),
+            self.yaw.cos() * cp,
+        ) * self.distance.max(0.5);
+        self.pivot + offset
+    }
+
+    pub fn to_viewport_camera(&self) -> ViewportCamera {
+        if self.mode_2d {
+            ViewportCamera {
+                position: Vec3::new(self.ortho_center.x, self.ortho_center.y, 12.0),
+                rotation: Quat::IDENTITY,
+                fov_y_deg: 60.0,
+                near: self.near,
+                far: self.far.min(100.0).max(self.near + 10.0),
+                ortho: true,
+                ortho_size: self.ortho_size.max(0.5),
+            }
+        } else {
+            let mut cam = ViewportCamera::from_look_at(
+                self.position_3d(),
+                self.pivot,
+                Vec3::Y,
+                self.fov_y_deg,
+            );
+            cam.near = self.near;
+            cam.far = self.far;
+            cam
+        }
+    }
+
+    pub fn orbit(&mut self, delta_px: Vec2) {
+        self.yaw -= delta_px.x * 0.0075;
+        self.pitch = (self.pitch + delta_px.y * 0.0065).clamp(-1.48, 1.48);
+    }
+
+    pub fn pan(&mut self, delta_px: Vec2, viewport_h: f32) {
+        let vh = viewport_h.max(1.0);
+        if self.mode_2d {
+            let units_per_px = self.ortho_size / vh;
+            self.ortho_center.x -= delta_px.x * units_per_px;
+            self.ortho_center.y += delta_px.y * units_per_px;
+        } else {
+            let cam = self.to_viewport_camera();
+            let scale = self.distance * 0.0022;
+            self.pivot -= cam.right() * (delta_px.x * scale);
+            self.pivot += cam.up() * (delta_px.y * scale);
+        }
+    }
+
+    pub fn zoom(&mut self, scroll_y: f32) {
+        let factor = (1.0 - scroll_y * 0.08).clamp(0.7, 1.35);
+        if self.mode_2d {
+            self.ortho_size = (self.ortho_size * factor).clamp(1.0, 120.0);
+        } else {
+            self.distance = (self.distance * factor).clamp(1.2, 160.0);
+        }
+    }
+
+    pub fn fly(&mut self, forward: f32, right: f32, up: f32, speed: f32) {
+        if self.mode_2d {
+            self.ortho_center.x += right * speed;
+            self.ortho_center.y += up * speed;
+            return;
+        }
+        let cam = self.to_viewport_camera();
+        let move_vec = cam.forward() * forward + cam.right() * right + Vec3::Y * up;
+        self.pivot += move_vec * speed;
+    }
+
+    pub fn focus_on(&mut self, target: Vec3, radius: f32) {
+        if self.mode_2d {
+            self.ortho_center = target.truncate();
+            self.ortho_size = (radius * 4.5).clamp(4.0, 40.0);
+        } else {
+            self.pivot = target;
+            self.distance = (radius * 3.8).clamp(3.0, 40.0);
+        }
+    }
+}
+
+/// Visual Blueprint Editor state.
+pub struct BlueprintEditorState {
+    pub graph: BlueprintGraph,
+    pub path: Option<String>,
+    pub pan: egui::Vec2,
+    pub zoom: f32,
+    pub selected_node: Option<NodeId>,
+    pub dragging_wire_from: Option<(NodeId, PinId)>,
+    pub compiled_ok: Option<bool>,
+    pub diagnostics: Vec<CompileDiagnostic>,
+    pub status_msg: String,
+    pub search_add: String,
+    pub dirty: bool,
+}
+
+impl Default for BlueprintEditorState {
+    fn default() -> Self {
+        let graph = BlueprintGraph::demo_spin_and_bob();
+        let initial_compile = compile_blueprint(&graph);
+        let (compiled_ok, diagnostics, status_msg) = match initial_compile {
+            Ok(prog) => (
+                Some(true),
+                Vec::new(),
+                format!("Compiled OK · {} ops", prog.ops.len()),
+            ),
+            Err(errs) => (
+                Some(false),
+                errs.clone(),
+                format!("{} compile error(s)", errs.len()),
+            ),
+        };
+        Self {
+            graph,
+            path: Some("blueprints/spin_and_bob.bp.ron".to_string()),
+            pan: egui::vec2(30.0, 24.0),
+            zoom: 0.85,
+            selected_node: None,
+            dragging_wire_from: None,
+            compiled_ok,
+            diagnostics,
+            status_msg,
+            search_add: String::new(),
+            dirty: false,
+        }
+    }
+}
+
+/// Rhai Script Editor state.
+pub struct ScriptEditorState {
+    pub key: String,
+    pub code: String,
+    pub status_msg: String,
+    pub last_error: Option<String>,
+    pub dirty: bool,
+}
+
+impl Default for ScriptEditorState {
+    fn default() -> Self {
+        Self {
+            key: "scripts/orbit_light.rhai".to_string(),
+            code: RhaiScriptRuntime::demo_orbit_light_source().to_string(),
+            status_msg: "Ready".to_string(),
+            last_error: None,
+            dirty: false,
+        }
+    }
+}
+
+/// Outliner UI state.
+#[derive(Default)]
+pub struct OutlinerState {
+    pub search: String,
+    pub collapsed: HashSet<Entity>,
+}
+
+/// Content browser UI state.
+#[derive(Default)]
+pub struct ContentBrowserState {
+    pub search: String,
+    pub selected_folder: String,
+    pub kind_filter: Option<AssetKind>,
+}
+
+/// Console log filter state.
+pub struct ConsoleState {
+    pub show_info: bool,
+    pub show_warn: bool,
+    pub show_error: bool,
+    pub search: String,
+    pub auto_scroll: bool,
+}
+
+impl Default for ConsoleState {
+    fn default() -> Self {
+        Self {
+            show_info: true,
+            show_warn: true,
+            show_error: true,
+            search: String::new(),
+            auto_scroll: true,
+        }
+    }
+}
+
+/// Inspector edit snapshot for undo-safe continuous drags.
+#[derive(Clone, Debug)]
+pub struct TransformEditSnapshot {
+    pub entity_guid: EntityGuid,
+    pub before: Transform,
+}
+
+/// Complete editor application state (independent from GPU/window handles).
+pub struct EditorApp {
+    pub scene: Scene,
+    pub assets: AssetServer,
+    pub assets_root: PathBuf,
+    pub scene_path: Option<PathBuf>,
+    pub physics_3d: PhysicsWorld3D,
+    pub physics_2d: PhysicsWorld2D,
+    pub signals: SignalBus,
+    pub input: InputState,
+    pub time: EngineTime,
+    pub console: ConsoleLogBuffer,
+    pub profiler: FrameProfiler,
+    pub audio: AudioEngine,
+    pub history: CommandHistory,
+    pub rhai_runtime: RhaiScriptRuntime,
+    pub blueprint_vm: BlueprintVm,
+    pub blueprint_programs: HashMap<String, BlueprintProgram>,
+    pub blueprint_instances: HashMap<EntityGuid, BlueprintInstance>,
+    pub pie_snapshot: Option<SceneSnapshot>,
+    pub pie_selected_guid: Option<EntityGuid>,
+    pub play_state: PlayState,
+    pub pie_elapsed: f32,
+    pub pie_started_scripts: HashSet<EntityGuid>,
+
+    pub selected_entity: Option<Entity>,
+    pub gizmo_tool: GizmoTool,
+    pub gizmo_space: GizmoSpace,
+    pub gizmo_hovered_axis: Option<GizmoAxis>,
+    pub gizmo_drag: Option<GizmoDragState>,
+    pub transform_edit_snapshot: Option<TransformEditSnapshot>,
+
+    pub camera: ViewportCameraState,
+    pub mode_2d: bool,
+    pub shading_mode: ShadingMode,
+    pub show_grid: bool,
+
+    pub dock_state: egui_dock::DockState<EditorTab>,
+    pub current_preset: LayoutPreset,
+    pub blueprint_editor: BlueprintEditorState,
+    pub script_editor: ScriptEditorState,
+    pub outliner_state: OutlinerState,
+    pub content_state: ContentBrowserState,
+    pub console_state: ConsoleState,
+
+    // GPU bridge coordination fields
+    pub viewport_texture_id: Option<egui::TextureId>,
+    pub viewport_desired_size: (u32, u32),
+    pub viewport_rect_px: Option<egui::Rect>,
+    pub pending_pick_px: Option<(u32, u32)>,
+    pub last_render_stats: RenderStats,
+    pub adapter_name: String,
+    pub backend_name: String,
+    pub should_exit: bool,
+    pub status_toast: Option<(String, f32)>,
+}
+
+impl EditorApp {
+    /// Creates a new editor instance, optionally loading `scene_override` or canonical showcase assets.
+    pub fn new(scene_override: Option<PathBuf>, initial_width: u32, initial_height: u32) -> Self {
+        let assets_root = infer_assets_root(scene_override.as_deref());
+        let mut assets = AssetServer::new(&assets_root);
+        let _ = assets.scan();
+
+        let console = ConsoleLogBuffer::new();
+        let mut scene_path: Option<PathBuf> = None;
+
+        let candidate_scene = scene_override.or_else(|| {
+            let p = PathBuf::from("examples/showcase/assets/scenes/demo_3d.aether.ron");
+            p.exists().then_some(p)
+        });
+
+        let (scene, selected_entity, mode_2d) = if let Some(path) = candidate_scene {
+            match load_scene_ron(&path) {
+                Ok(mut loaded) => {
+                    loaded.propagate_transforms();
+                    let is_2d = detect_scene_2d(&loaded);
+                    let hero = pick_default_selected(&loaded);
+                    console.info("scene", format!("Loaded scene '{}'", path.display()));
+                    scene_path = Some(path);
+                    (loaded, hero, is_2d)
+                }
+                Err(err) => {
+                    console.warn(
+                        "scene",
+                        format!("Failed to load '{}': {err} — using fallback 3D showcase", path.display()),
+                    );
+                    let (s, hero) = build_default_3d_scene();
+                    (s, hero, false)
+                }
+            }
+        } else {
+            let (s, hero) = build_default_3d_scene();
+            (s, hero, false)
+        };
+
+        let camera = if mode_2d {
+            ViewportCameraState::default_2d()
+        } else {
+            ViewportCameraState::hero_3d()
+        };
+
+        let mut rhai_runtime = RhaiScriptRuntime::new();
+        let mut script_editor = ScriptEditorState::default();
+        let script_path = assets_root.join(&script_editor.key);
+        if script_path.exists() {
+            if let Ok(text) = std::fs::read_to_string(&script_path) {
+                script_editor.code = text;
+            }
+        }
+        match rhai_runtime.compile_source(script_editor.key.clone(), &script_editor.code) {
+            Ok(()) => {
+                script_editor.status_msg = "Compiled OK".to_string();
+                script_editor.last_error = None;
+            }
+            Err(d) => {
+                script_editor.status_msg = "Compile Error".to_string();
+                script_editor.last_error = Some(d.message);
+            }
+        }
+
+        let mut blueprint_editor = BlueprintEditorState::default();
+        if let Some(ref rel) = blueprint_editor.path {
+            let bp_path = assets_root.join(rel);
+            if bp_path.exists() {
+                if let Ok(graph) = BlueprintGraph::load_ron(&bp_path) {
+                    blueprint_editor.graph = graph;
+                    if let Ok(prog) = compile_blueprint(&blueprint_editor.graph) {
+                        blueprint_editor.compiled_ok = Some(true);
+                        blueprint_editor.diagnostics.clear();
+                        blueprint_editor.status_msg = format!("Compiled OK · {} ops", prog.ops.len());
+                    }
+                }
+            }
+        }
+
+        let mut blueprint_programs = HashMap::new();
+        if let Some(ref rel) = blueprint_editor.path {
+            if let Ok(prog) = compile_blueprint(&blueprint_editor.graph) {
+                blueprint_programs.insert(rel.clone(), prog);
+            }
+        }
+
+        let entity_count = scene.entity_count();
+        console.info("engine", "Aether Engine Studio v0.1.0 ready");
+        console.info(
+            "scene",
+            format!("Active scene '{}' ({} entities)", scene.name, entity_count),
+        );
+
+        let mut profiler = FrameProfiler::new();
+        profiler.entity_count = entity_count;
+        profiler.record_frame_ms(16.2);
+
+        Self {
+            scene,
+            assets,
+            assets_root,
+            scene_path,
+            physics_3d: PhysicsWorld3D::new(),
+            physics_2d: PhysicsWorld2D::new(),
+            signals: SignalBus::new(),
+            input: InputState::new(),
+            time: EngineTime::new(),
+            console,
+            profiler,
+            audio: AudioEngine::new_headless(),
+            history: CommandHistory::default(),
+            rhai_runtime,
+            blueprint_vm: BlueprintVm::default(),
+            blueprint_programs,
+            blueprint_instances: HashMap::new(),
+            pie_snapshot: None,
+            pie_selected_guid: None,
+            play_state: PlayState::Editing,
+            pie_elapsed: 0.0,
+            pie_started_scripts: HashSet::new(),
+
+            selected_entity,
+            gizmo_tool: GizmoTool::Move,
+            gizmo_space: GizmoSpace::World,
+            gizmo_hovered_axis: None,
+            gizmo_drag: None,
+            transform_edit_snapshot: None,
+
+            camera,
+            mode_2d,
+            shading_mode: ShadingMode::Lit,
+            show_grid: !mode_2d,
+
+            dock_state: LayoutPreset::DefaultStudio.build(),
+            current_preset: LayoutPreset::DefaultStudio,
+            blueprint_editor,
+            script_editor,
+            outliner_state: OutlinerState::default(),
+            content_state: ContentBrowserState::default(),
+            console_state: ConsoleState::default(),
+
+            viewport_texture_id: None,
+            viewport_desired_size: ((initial_width * 56 / 100).max(320), (initial_height * 60 / 100).max(240)),
+            viewport_rect_px: None,
+            pending_pick_px: None,
+            last_render_stats: RenderStats::default(),
+            adapter_name: "initializing...".to_string(),
+            backend_name: "wgpu".to_string(),
+            should_exit: false,
+            status_toast: None,
+        }
+    }
+
+    pub fn set_adapter_info(&mut self, name: String, backend: String) {
+        self.adapter_name = name.clone();
+        self.backend_name = backend.clone();
+        self.console.info("render", format!("GPU adapter: {name} ({backend})"));
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), 3.0));
+    }
+
+    pub fn render_options(&self) -> RenderOptions {
+        let clear_color = if self.mode_2d {
+            self.scene
+                .primary_camera()
+                .map(|(_, _, c)| c.clear_color)
+                .or(Some([0.08, 0.10, 0.16, 1.0]))
+        } else {
+            None
+        };
+        RenderOptions {
+            show_grid: self.show_grid && !self.mode_2d,
+            shading_mode: self.shading_mode,
+            selected_entity: self.selected_entity,
+            mode_2d: self.mode_2d,
+            clear_color,
+        }
+    }
+
+    /// Starts or resumes Play-in-Editor (PIE) simulation.
+    pub fn pie_play(&mut self) {
+        match self.play_state {
+            PlayState::Playing => {}
+            PlayState::Paused => {
+                self.play_state = PlayState::Playing;
+                self.console.info("pie", "Simulation resumed");
+            }
+            PlayState::Editing => {
+                self.pie_snapshot = Some(SceneSnapshot::capture(&self.scene));
+                self.pie_selected_guid = self.selected_entity.and_then(|e| self.scene.guid_of(e));
+                self.gizmo_drag = None;
+                self.pie_elapsed = 0.0;
+                self.pie_started_scripts.clear();
+                self.blueprint_instances.clear();
+                self.signals.clear();
+
+                // Compile/sync Blueprint editor graph if matching its path
+                self.sync_blueprint_program_from_editor();
+                self.ensure_all_attached_scripts_loaded();
+
+                self.physics_3d.reset();
+                self.physics_2d.reset();
+                self.physics_3d.sync_from_scene(&self.scene);
+                self.physics_2d.sync_from_scene(&self.scene);
+
+                self.play_state = PlayState::Playing;
+                self.console.info("pie", "Play-in-Editor started (snapshot captured)");
+                self.run_start_events();
+            }
+        }
+    }
+
+    pub fn pie_pause(&mut self) {
+        if self.play_state == PlayState::Playing {
+            self.play_state = PlayState::Paused;
+            self.console.info("pie", "Simulation paused");
+        }
+    }
+
+    pub fn pie_step(&mut self) {
+        if self.play_state == PlayState::Editing {
+            self.pie_play();
+            self.play_state = PlayState::Paused;
+        }
+        let dt = self.time.fixed_dt.max(1.0 / 120.0);
+        self.step_simulation(dt);
+    }
+
+    pub fn pie_stop(&mut self) {
+        if self.play_state == PlayState::Editing {
+            return;
+        }
+        if let Some(snap) = self.pie_snapshot.take() {
+            self.scene = snap.restore();
+            self.scene.propagate_transforms();
+            self.selected_entity = self
+                .pie_selected_guid
+                .take()
+                .and_then(|g| self.scene.entity_by_guid(g));
+        }
+        self.physics_3d.reset();
+        self.physics_2d.reset();
+        self.blueprint_instances.clear();
+        self.pie_started_scripts.clear();
+        self.signals.clear();
+        self.audio.stop_all();
+        self.pie_elapsed = 0.0;
+        self.play_state = PlayState::Editing;
+        self.console.info("pie", "Play-in-Editor stopped (scene restored)");
+    }
+
+    /// Advances active PIE simulation, profiler, and toast timers.
+    pub fn tick_frame(&mut self, raw_dt: f32) {
+        self.time.tick(raw_dt);
+        if let Some((_, ref mut rem)) = self.status_toast {
+            *rem -= self.time.delta_secs;
+            if *rem <= 0.0 {
+                self.status_toast = None;
+            }
+        }
+        if self.play_state == PlayState::Playing {
+            let mut steps = 0usize;
+            while self.time.consume_fixed_step() && steps < 4 {
+                self.step_simulation(self.time.fixed_dt);
+                steps += 1;
+            }
+        } else {
+            self.time.accumulator = 0.0;
+        }
+        self.profiler.record_frame_ms((raw_dt * 1000.0).clamp(0.1, 250.0));
+        self.profiler.entity_count = self.scene.entity_count();
+    }
+
+    fn step_simulation(&mut self, dt: f32) {
+        self.pie_elapsed += dt;
+        let t_phys = std::time::Instant::now();
+        self.physics_3d.step(dt, &mut self.scene, &mut self.signals);
+        self.physics_2d.step(dt, &mut self.scene, &mut self.signals);
+        self.profiler
+            .record_scope("Physics", t_phys.elapsed().as_secs_f32() * 1000.0);
+
+        let t_script = std::time::Instant::now();
+        let events = self.signals.drain();
+        let mut collided: HashSet<EntityGuid> = HashSet::new();
+        for ev in events {
+            if ev.name == "physics.collision_enter" {
+                if let Some(src) = ev.sender {
+                    collided.insert(src);
+                }
+            }
+        }
+
+        let bp_entities: Vec<(Entity, EntityGuid, String)> = self
+            .scene
+            .world
+            .query::<(Entity, &BlueprintRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, bp, active)| {
+                if !bp.enabled || bp.path.is_empty() || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                let guid = self.scene.guid_of(e)?;
+                Some((e, guid, bp.path.clone()))
+            })
+            .collect();
+
+        for (entity, guid, path) in bp_entities {
+            if let Some(program) = self.blueprint_programs.get(&path).cloned() {
+                let mut instance = self
+                    .blueprint_instances
+                    .remove(&guid)
+                    .unwrap_or_default();
+                let mut host = EditorScriptHost::new(
+                    &mut self.scene,
+                    entity,
+                    &mut self.physics_3d,
+                    &mut self.physics_2d,
+                    &mut self.signals,
+                    &self.input,
+                    &self.console,
+                    dt,
+                    self.pie_elapsed,
+                );
+                if let Err(err) =
+                    self.blueprint_vm
+                        .execute_event(&program, &mut instance, &BpEvent::OnUpdate, &mut host)
+                {
+                    self.console
+                        .error("blueprint", format!("{path}: {err}"));
+                }
+                if collided.contains(&guid) {
+                    let _ = self.blueprint_vm.execute_event(
+                        &program,
+                        &mut instance,
+                        &BpEvent::OnCollision,
+                        &mut host,
+                    );
+                }
+                self.blueprint_instances.insert(guid, instance);
+            }
+        }
+
+        let rhai_entities: Vec<(Entity, String)> = self
+            .scene
+            .world
+            .query::<(Entity, &RhaiScriptRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, sr, active)| {
+                if !sr.enabled || sr.path.is_empty() || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                Some((e, sr.path.clone()))
+            })
+            .collect();
+
+        for (entity, path) in rhai_entities {
+            if self.rhai_runtime.has_script(&path) {
+                let mut host = EditorScriptHost::new(
+                    &mut self.scene,
+                    entity,
+                    &mut self.physics_3d,
+                    &mut self.physics_2d,
+                    &mut self.signals,
+                    &self.input,
+                    &self.console,
+                    dt,
+                    self.pie_elapsed,
+                );
+                if let Err(err) = self.rhai_runtime.call_on_update(&path, &mut host) {
+                    self.console
+                        .error("rhai", format!("{path}: {}", err.message));
+                }
+            }
+        }
+
+        self.scene.propagate_transforms();
+        self.profiler
+            .record_scope("Scripts", t_script.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    fn run_start_events(&mut self) {
+        let bp_entities: Vec<(Entity, EntityGuid, String)> = self
+            .scene
+            .world
+            .query::<(Entity, &BlueprintRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, bp, active)| {
+                if !bp.enabled || bp.path.is_empty() || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                let guid = self.scene.guid_of(e)?;
+                Some((e, guid, bp.path.clone()))
+            })
+            .collect();
+
+        for (entity, guid, path) in bp_entities {
+            if let Some(program) = self.blueprint_programs.get(&path).cloned() {
+                let mut instance = self.blueprint_instances.remove(&guid).unwrap_or_default();
+                let mut host = EditorScriptHost::new(
+                    &mut self.scene,
+                    entity,
+                    &mut self.physics_3d,
+                    &mut self.physics_2d,
+                    &mut self.signals,
+                    &self.input,
+                    &self.console,
+                    self.time.fixed_dt,
+                    self.pie_elapsed,
+                );
+                if let Err(err) =
+                    self.blueprint_vm
+                        .execute_event(&program, &mut instance, &BpEvent::OnStart, &mut host)
+                {
+                    self.console.error("blueprint", format!("{path}: {err}"));
+                }
+                self.blueprint_instances.insert(guid, instance);
+            }
+        }
+
+        let rhai_entities: Vec<(Entity, EntityGuid, String)> = self
+            .scene
+            .world
+            .query::<(Entity, &RhaiScriptRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, sr, active)| {
+                if !sr.enabled || sr.path.is_empty() || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                let guid = self.scene.guid_of(e)?;
+                Some((e, guid, sr.path.clone()))
+            })
+            .collect();
+
+        for (entity, guid, path) in rhai_entities {
+            if self.pie_started_scripts.insert(guid) && self.rhai_runtime.has_script(&path) {
+                let mut host = EditorScriptHost::new(
+                    &mut self.scene,
+                    entity,
+                    &mut self.physics_3d,
+                    &mut self.physics_2d,
+                    &mut self.signals,
+                    &self.input,
+                    &self.console,
+                    self.time.fixed_dt,
+                    self.pie_elapsed,
+                );
+                if let Err(err) = self.rhai_runtime.call_on_start(&path, &mut host) {
+                    self.console
+                        .error("rhai", format!("{path}: {}", err.message));
+                }
+            }
+        }
+        self.scene.propagate_transforms();
+    }
+
+    fn ensure_all_attached_scripts_loaded(&mut self) {
+        let bp_paths: Vec<String> = self
+            .scene
+            .world
+            .query::<&BlueprintRef>()
+            .iter()
+            .map(|bp| bp.path.clone())
+            .filter(|p| !p.is_empty())
+            .collect();
+        for path in bp_paths {
+            if !self.blueprint_programs.contains_key(&path) {
+                let abs = self.assets.resolve_path(&path);
+                let graph = if abs.exists() {
+                    BlueprintGraph::load_ron(&abs).ok()
+                } else if path.contains("spin_and_bob") {
+                    Some(BlueprintGraph::demo_spin_and_bob())
+                } else {
+                    None
+                };
+                if let Some(g) = graph {
+                    if let Ok(prog) = compile_blueprint(&g) {
+                        self.blueprint_programs.insert(path, prog);
+                    }
+                }
+            }
+        }
+
+        let rhai_paths: Vec<String> = self
+            .scene
+            .world
+            .query::<&RhaiScriptRef>()
+            .iter()
+            .map(|sr| sr.path.clone())
+            .filter(|p| !p.is_empty())
+            .collect();
+        for path in rhai_paths {
+            if !self.rhai_runtime.has_script(&path) {
+                let abs = self.assets.resolve_path(&path);
+                if abs.exists() {
+                    if let Ok(src) = std::fs::read_to_string(&abs) {
+                        let _ = self.rhai_runtime.compile_source(path, &src);
+                    }
+                } else if path.contains("orbit_light") {
+                    let _ = self
+                        .rhai_runtime
+                        .compile_source(path, RhaiScriptRuntime::demo_orbit_light_source());
+                }
+            }
+        }
+    }
+
+    pub fn sync_blueprint_program_from_editor(&mut self) {
+        match compile_blueprint(&self.blueprint_editor.graph) {
+            Ok(prog) => {
+                if let Some(ref rel) = self.blueprint_editor.path {
+                    self.blueprint_programs.insert(rel.clone(), prog.clone());
+                }
+                self.blueprint_editor.compiled_ok = Some(true);
+                self.blueprint_editor.diagnostics.clear();
+                self.blueprint_editor.status_msg = format!("Compiled OK · {} ops", prog.ops.len());
+            }
+            Err(errs) => {
+                self.blueprint_editor.compiled_ok = Some(false);
+                self.blueprint_editor.status_msg = format!("{} compile error(s)", errs.len());
+                self.blueprint_editor.diagnostics = errs;
+            }
+        }
+    }
+
+    pub fn save_and_reload_script(&mut self) {
+        let key = self.script_editor.key.clone();
+        let abs = self.assets.resolve_path(&key);
+        if self.assets_root.exists() {
+            if let Some(parent) = abs.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::write(&abs, &self.script_editor.code) {
+                self.console.warn("rhai", format!("Could not write script to disk: {err}"));
+            }
+        }
+        match self.rhai_runtime.compile_source(key.clone(), &self.script_editor.code) {
+            Ok(()) => {
+                self.script_editor.last_error = None;
+                self.script_editor.status_msg = "Compiled & Hot-Reloaded".to_string();
+                self.script_editor.dirty = false;
+                self.console.info("rhai", format!("Hot-reloaded '{key}'"));
+                self.set_toast(format!("Reloaded {key}"));
+            }
+            Err(ScriptDiagnostic { message, .. }) => {
+                self.script_editor.last_error = Some(message.clone());
+                self.script_editor.status_msg = "Compile Error".to_string();
+                self.console.error("rhai", format!("{key}: {message}"));
+            }
+        }
+    }
+
+    pub fn open_blueprint(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() {
+            match BlueprintGraph::load_ron(&abs) {
+                Ok(graph) => {
+                    self.blueprint_editor.graph = graph;
+                    self.blueprint_editor.path = Some(rel_path.to_string());
+                    self.blueprint_editor.dirty = false;
+                    self.sync_blueprint_program_from_editor();
+                    self.console.info("blueprint", format!("Opened '{rel_path}'"));
+                }
+                Err(err) => {
+                    self.console.error("blueprint", format!("Load failed for '{rel_path}': {err}"));
+                }
+            }
+        } else if rel_path.contains("spin_and_bob") {
+            self.blueprint_editor.graph = BlueprintGraph::demo_spin_and_bob();
+            self.blueprint_editor.path = Some(rel_path.to_string());
+            self.sync_blueprint_program_from_editor();
+        }
+        focus_tab(&mut self.dock_state, EditorTab::Blueprint);
+    }
+
+    pub fn save_blueprint(&mut self) {
+        let rel = self
+            .blueprint_editor
+            .path
+            .clone()
+            .unwrap_or_else(|| format!("blueprints/{}.bp.ron", self.blueprint_editor.graph.name));
+        let abs = self.assets.resolve_path(&rel);
+        match self.blueprint_editor.graph.save_ron(&abs) {
+            Ok(()) => {
+                self.blueprint_editor.path = Some(rel.clone());
+                self.blueprint_editor.dirty = false;
+                let _ = self.assets.scan();
+                self.console.info("blueprint", format!("Saved '{rel}'"));
+                self.set_toast(format!("Saved {rel}"));
+            }
+            Err(err) => {
+                self.console.error("blueprint", format!("Save failed: {err}"));
+            }
+        }
+    }
+
+    pub fn open_script(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() {
+            match std::fs::read_to_string(&abs) {
+                Ok(code) => {
+                    self.script_editor.key = rel_path.to_string();
+                    self.script_editor.code = code;
+                    self.script_editor.dirty = false;
+                    match self.rhai_runtime.compile_source(rel_path.to_string(), &self.script_editor.code) {
+                        Ok(()) => {
+                            self.script_editor.last_error = None;
+                            self.script_editor.status_msg = "Compiled OK".to_string();
+                        }
+                        Err(d) => {
+                            self.script_editor.last_error = Some(d.message);
+                            self.script_editor.status_msg = "Compile Error".to_string();
+                        }
+                    }
+                    self.console.info("rhai", format!("Opened '{rel_path}'"));
+                }
+                Err(err) => {
+                    self.console.error("rhai", format!("Failed reading '{rel_path}': {err}"));
+                }
+            }
+        }
+        focus_tab(&mut self.dock_state, EditorTab::Script);
+    }
+
+    // Scene actions
+    pub fn new_scene(&mut self) {
+        self.pie_stop();
+        let before = SceneSnapshot::capture(&self.scene);
+        let mut s = Scene::new("Untitled Scene");
+        let cam = s.spawn_entity("MainCamera");
+        if let Ok(mut tf) = s.world.get::<&mut Transform>(cam) {
+            let vc = ViewportCamera::from_look_at(Vec3::new(0.0, 4.0, 10.0), Vec3::ZERO, Vec3::Y, 50.0);
+            tf.position = vc.position;
+            tf.rotation = vc.rotation;
+        }
+        let _ = s.world.insert_one(cam, CameraComponent::default());
+        let sun = s.spawn_entity("DirectionalSun");
+        if let Ok(mut tf) = s.world.get::<&mut Transform>(sun) {
+            tf.set_euler_degrees(Vec3::new(-45.0, 35.0, 0.0));
+        }
+        let _ = s.world.insert_one(sun, LightComponent::default());
+        s.propagate_transforms();
+        let after = SceneSnapshot::capture(&s);
+        self.history.push(EditorCommand::Snapshot {
+            label: "New Scene".to_string(),
+            before,
+            after,
+        });
+        self.scene = s;
+        self.scene_path = None;
+        self.selected_entity = None;
+        self.mode_2d = false;
+        self.camera = ViewportCameraState::hero_3d();
+        self.console.info("scene", "Created new empty scene");
+        self.set_toast("New scene created");
+    }
+
+    pub fn load_demo_3d(&mut self) {
+        self.pie_stop();
+        let p = PathBuf::from("examples/showcase/assets/scenes/demo_3d.aether.ron");
+        let (scene, selected, loaded_path) = if p.exists() {
+            match load_scene_ron(&p) {
+                Ok(mut s) => {
+                    s.propagate_transforms();
+                    let sel = pick_default_selected(&s);
+                    (s, sel, Some(p))
+                }
+                Err(_) => {
+                    let (s, sel) = build_default_3d_scene();
+                    (s, sel, None)
+                }
+            }
+        } else {
+            let (s, sel) = build_default_3d_scene();
+            (s, sel, None)
+        };
+        self.scene = scene;
+        self.scene_path = loaded_path;
+        self.selected_entity = selected;
+        self.mode_2d = false;
+        self.show_grid = true;
+        self.camera = ViewportCameraState::hero_3d();
+        self.history.clear();
+        self.console.info("scene", "Loaded 3D PBR showcase scene");
+        self.set_toast("Loaded 3D Demo");
+    }
+
+    pub fn load_demo_2d(&mut self) {
+        self.pie_stop();
+        let p = PathBuf::from("examples/showcase/assets/scenes/demo_2d.aether.ron");
+        let (scene, selected, loaded_path) = if p.exists() {
+            match load_scene_ron(&p) {
+                Ok(mut s) => {
+                    s.propagate_transforms();
+                    let sel = pick_default_selected(&s);
+                    (s, sel, Some(p))
+                }
+                Err(_) => {
+                    let (s, sel) = build_default_2d_scene();
+                    (s, sel, None)
+                }
+            }
+        } else {
+            let (s, sel) = build_default_2d_scene();
+            (s, sel, None)
+        };
+        self.scene = scene;
+        self.scene_path = loaded_path;
+        self.selected_entity = selected;
+        self.mode_2d = true;
+        self.show_grid = false;
+        self.camera = ViewportCameraState::default_2d();
+        self.history.clear();
+        self.console.info("scene", "Loaded 2D sprite showcase scene");
+        self.set_toast("Loaded 2D Demo");
+    }
+
+    pub fn load_scene_file(&mut self, path: &Path) {
+        self.pie_stop();
+        match load_scene_ron(path) {
+            Ok(mut s) => {
+                s.propagate_transforms();
+                let is_2d = detect_scene_2d(&s);
+                self.selected_entity = pick_default_selected(&s);
+                self.scene = s;
+                self.scene_path = Some(path.to_path_buf());
+                self.mode_2d = is_2d;
+                self.show_grid = !is_2d;
+                self.camera = if is_2d {
+                    ViewportCameraState::default_2d()
+                } else {
+                    ViewportCameraState::hero_3d()
+                };
+                self.history.clear();
+                self.console.info("scene", format!("Opened '{}'", path.display()));
+                self.set_toast(format!("Opened {}", path.file_name().unwrap_or_default().to_string_lossy()));
+            }
+            Err(err) => {
+                self.console.error("scene", format!("Failed to open '{}': {err}", path.display()));
+            }
+        }
+    }
+
+    pub fn save_scene(&mut self) {
+        let target = self.scene_path.clone().unwrap_or_else(|| {
+            let slug = self.scene.name.to_lowercase().replace(' ', "_");
+            self.assets_root.join("scenes").join(format!("{slug}.aether.ron"))
+        });
+        match save_scene_ron(&self.scene, &target) {
+            Ok(()) => {
+                self.scene_path = Some(target.clone());
+                let _ = self.assets.scan();
+                self.console.info("scene", format!("Saved scene to '{}'", target.display()));
+                self.set_toast(format!("Saved {}", target.file_name().unwrap_or_default().to_string_lossy()));
+            }
+            Err(err) => {
+                self.console.error("scene", format!("Save failed: {err}"));
+            }
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(label) = self.history.undo(&mut self.scene) {
+            if let Some(sel) = self.selected_entity {
+                if !self.scene.is_alive(sel) {
+                    self.selected_entity = None;
+                }
+            }
+            self.console.info("edit", format!("Undo: {label}"));
+            self.set_toast(format!("Undo: {label}"));
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(label) = self.history.redo(&mut self.scene) {
+            if let Some(sel) = self.selected_entity {
+                if !self.scene.is_alive(sel) {
+                    self.selected_entity = None;
+                }
+            }
+            self.console.info("edit", format!("Redo: {label}"));
+            self.set_toast(format!("Redo: {label}"));
+        }
+    }
+
+    pub fn apply_layout_preset(&mut self, preset: LayoutPreset) {
+        self.current_preset = preset;
+        self.dock_state = preset.build();
+        if preset == LayoutPreset::Mode2D {
+            self.mode_2d = true;
+            self.camera.mode_2d = true;
+            self.show_grid = false;
+        }
+        self.set_toast(format!("Layout: {}", preset.label()));
+    }
+
+    pub fn spawn_primitive(&mut self, kind: PrimitiveKind) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let name = format!("{kind:?}");
+        let e = self.scene.spawn_entity(name);
+        if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(e) {
+            tf.position = self.camera.pivot + Vec3::new(0.0, 0.5, 0.0);
+        }
+        let _ = self.scene.world.insert_one(
+            e,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(kind),
+                material: MaterialData {
+                    base_color: [0.45, 0.72, 0.96, 1.0],
+                    metallic: 0.25,
+                    roughness: 0.4,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+            },
+        );
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: format!("Add {kind:?}"),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        e
+    }
+
+    pub fn spawn_light(&mut self, kind: LightKind, name: &str) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity(name);
+        if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(e) {
+            tf.position = Vec3::new(0.0, 4.0, 2.0);
+            if matches!(kind, LightKind::Directional | LightKind::Spot { .. }) {
+                tf.set_euler_degrees(Vec3::new(-45.0, 35.0, 0.0));
+            }
+        }
+        let _ = self.scene.world.insert_one(
+            e,
+            LightComponent {
+                kind,
+                color: [1.0, 0.97, 0.90],
+                intensity: match kind {
+                    LightKind::Directional => 2.8,
+                    LightKind::Point { .. } => 10.0,
+                    LightKind::Spot { .. } => 12.0,
+                },
+                cast_shadows: matches!(kind, LightKind::Directional),
+            },
+        );
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: format!("Add {name}"),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        e
+    }
+
+    pub fn spawn_camera(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("Camera");
+        if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(e) {
+            let vc = self.camera.to_viewport_camera();
+            tf.position = vc.position;
+            tf.rotation = vc.rotation;
+        }
+        let _ = self.scene.world.insert_one(
+            e,
+            CameraComponent {
+                projection: if self.mode_2d {
+                    CameraProjection::Orthographic { size: 10.0 }
+                } else {
+                    CameraProjection::Perspective { fov_y_deg: 50.0 }
+                },
+                is_primary: false,
+                ..Default::default()
+            },
+        );
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add Camera".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        e
+    }
+
+    pub fn spawn_sprite_entity(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("Sprite2D");
+        let _ = self.scene.world.insert_one(
+            e,
+            Sprite2D {
+                color: [0.32, 0.80, 0.98, 1.0],
+                size: Vec2::splat(1.2),
+                ..Default::default()
+            },
+        );
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add Sprite2D".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        e
+    }
+
+    pub fn spawn_empty(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("Node");
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add Empty Node".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        e
+    }
+
+    pub fn duplicate_entity(&mut self, entity: Entity) {
+        if !self.scene.is_alive(entity) {
+            return;
+        }
+        let before = SceneSnapshot::capture(&self.scene);
+        match self.scene.duplicate_subtree(entity) {
+            Ok(new_e) => {
+                if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(new_e) {
+                    tf.position.x += 1.0;
+                }
+                self.scene.propagate_transforms();
+                let after = SceneSnapshot::capture(&self.scene);
+                self.history.push(EditorCommand::Snapshot {
+                    label: "Duplicate Entity".to_string(),
+                    before,
+                    after,
+                });
+                self.selected_entity = Some(new_e);
+                self.set_toast("Duplicated entity");
+            }
+            Err(err) => {
+                self.console.error("scene", format!("Duplicate failed: {err}"));
+            }
+        }
+    }
+
+    pub fn delete_entity(&mut self, entity: Entity) {
+        if !self.scene.is_alive(entity) {
+            return;
+        }
+        let before = SceneSnapshot::capture(&self.scene);
+        self.scene.despawn_recursive(entity);
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Delete Entity".to_string(),
+            before,
+            after,
+        });
+        if self.selected_entity == Some(entity) {
+            self.selected_entity = None;
+        }
+        self.set_toast("Deleted entity");
+    }
+
+    pub fn save_entity_as_prefab(&mut self, entity: Entity) {
+        let name = self.entity_name(entity);
+        let slug = name.to_lowercase().replace(' ', "_");
+        match PrefabData::from_subtree(&self.scene, entity, &name) {
+            Ok(prefab) => {
+                let path = self
+                    .assets_root
+                    .join("prefabs")
+                    .join(format!("{slug}.prefab.ron"));
+                match save_prefab_ron(&prefab, &path) {
+                    Ok(()) => {
+                        let _ = self.assets.scan();
+                        self.console.info("prefab", format!("Saved prefab '{}'", path.display()));
+                        self.set_toast(format!("Saved prefab {slug}"));
+                    }
+                    Err(err) => {
+                        self.console.error("prefab", format!("Failed saving prefab: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.console.error("prefab", format!("Failed building prefab: {err}"));
+            }
+        }
+    }
+
+    pub fn spawn_prefab_asset(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        match load_prefab_ron(&abs) {
+            Ok(prefab) => {
+                let before = SceneSnapshot::capture(&self.scene);
+                match instantiate_prefab(&mut self.scene, &prefab, &HashMap::new()) {
+                    Ok(e) => {
+                        self.scene.propagate_transforms();
+                        let after = SceneSnapshot::capture(&self.scene);
+                        self.history.push(EditorCommand::Snapshot {
+                            label: format!("Spawn {rel_path}"),
+                            before,
+                            after,
+                        });
+                        self.selected_entity = Some(e);
+                        self.set_toast(format!("Spawned {}", prefab.name));
+                    }
+                    Err(err) => self.console.error("prefab", format!("Instantiate failed: {err}")),
+                }
+            }
+            Err(err) => self.console.error("prefab", format!("Load failed: {err}")),
+        }
+    }
+
+    pub fn spawn_mesh_asset(&mut self, rel_path: &str) {
+        let before = SceneSnapshot::capture(&self.scene);
+        let name = Path::new(rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Mesh")
+            .to_string();
+        let e = self.scene.spawn_entity(name);
+        let _ = self.scene.world.insert_one(
+            e,
+            MeshRenderer {
+                mesh: MeshSource::Asset(rel_path.to_string()),
+                material: MaterialData::default(),
+                cast_shadows: true,
+                visible: true,
+            },
+        );
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: format!("Spawn Mesh {rel_path}"),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+    }
+
+    pub fn entity_name(&self, entity: Entity) -> String {
+        self.scene
+            .world
+            .get::<&Name>(entity)
+            .map(|n| n.0.clone())
+            .unwrap_or_else(|_| format!("Entity {:?}", entity.id()))
+    }
+
+    pub fn selected_world_pose(&self) -> Option<(EntityGuid, Transform, Vec3, Quat)> {
+        let e = self.selected_entity?;
+        if !self.scene.is_alive(e) {
+            return None;
+        }
+        let guid = self.scene.guid_of(e)?;
+        let tf = self.scene.world.get::<&Transform>(e).map(|t| *t).ok()?;
+        let gt = self
+            .scene
+            .world
+            .get::<&GlobalTransform>(e)
+            .map(|g| *g)
+            .unwrap_or_default();
+        let (_, wrot, wpos) = gt.0.to_scale_rotation_translation();
+        let rot = if wrot.length_squared() > 1e-8 {
+            wrot.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        Some((guid, tf, wpos, rot))
+    }
+
+    pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        // Sync engine InputState for scripts/blueprints during PIE.
+        sync_input_from_egui(ctx, &mut self.input);
+
+        let (ctrl, q, w, e, r, f, del, s, z, y, d, f5) = ctx.input(|i| {
+            let ctrl = i.modifiers.command || i.modifiers.ctrl;
+            (
+                ctrl,
+                i.key_pressed(egui::Key::Q),
+                i.key_pressed(egui::Key::W),
+                i.key_pressed(egui::Key::E),
+                i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::Z),
+                i.key_pressed(egui::Key::Y),
+                i.key_pressed(egui::Key::D),
+                i.key_pressed(egui::Key::F5),
+            )
+        });
+
+        // Allow WASD fly while RMB is held without hijacking tool switches.
+        let rmb_held = ctx.input(|i| i.pointer.secondary_down());
+
+        if f5 {
+            if self.play_state == PlayState::Editing {
+                self.pie_play();
+            } else {
+                self.pie_stop();
+            }
+            return;
+        }
+
+        if ctrl {
+            if s {
+                self.save_scene();
+            } else if z {
+                self.undo();
+            } else if y {
+                self.redo();
+            } else if d {
+                if let Some(sel) = self.selected_entity {
+                    self.duplicate_entity(sel);
+                }
+            }
+            return;
+        }
+
+        if !rmb_held {
+            if q {
+                self.gizmo_tool = GizmoTool::Select;
+            } else if w {
+                self.gizmo_tool = GizmoTool::Move;
+            } else if e {
+                self.gizmo_tool = GizmoTool::Rotate;
+            } else if r {
+                self.gizmo_tool = GizmoTool::Scale;
+            } else if f {
+                if let Some((_, _, pos, _)) = self.selected_world_pose() {
+                    self.camera.focus_on(pos, 1.5);
+                }
+            } else if del {
+                if let Some(sel) = self.selected_entity {
+                    self.delete_entity(sel);
+                }
+            }
+        }
+    }
+}
+
+fn infer_assets_root(scene_path: Option<&Path>) -> PathBuf {
+    if let Some(path) = scene_path {
+        if let Some(scenes_dir) = path.parent() {
+            if scenes_dir.file_name().and_then(|s| s.to_str()) == Some("scenes") {
+                if let Some(root) = scenes_dir.parent() {
+                    return root.to_path_buf();
+                }
+            }
+        }
+    }
+    let default = PathBuf::from("examples/showcase/assets");
+    if default.exists() {
+        default
+    } else {
+        PathBuf::from("assets")
+    }
+}
+
+fn detect_scene_2d(scene: &Scene) -> bool {
+    if let Some((_, _, cam)) = scene.primary_camera() {
+        if matches!(cam.projection, CameraProjection::Orthographic { .. }) {
+            return true;
+        }
+    }
+    let has_sprite = scene.world.query::<&Sprite2D>().iter().next().is_some();
+    let has_mesh = scene.world.query::<&MeshRenderer>().iter().next().is_some();
+    has_sprite && !has_mesh
+}
+
+fn pick_default_selected(scene: &Scene) -> Option<Entity> {
+    if let Some(e) = scene.find_by_name("CrystalMonolith") {
+        return Some(e);
+    }
+    scene
+        .world
+        .query::<(Entity, &Tag, &MeshRenderer)>()
+        .iter()
+        .find(|(_, tag, _)| tag.0 == "hero")
+        .map(|(e, _, _)| e)
+        .or_else(|| {
+            scene
+                .world
+                .query::<(Entity, &MeshRenderer)>()
+                .iter()
+                .find(|(e, _)| {
+                    scene
+                        .world
+                        .get::<&Name>(*e)
+                        .map(|n| !n.0.to_lowercase().contains("ground") && !n.0.to_lowercase().contains("floor"))
+                        .unwrap_or(true)
+                })
+                .map(|(e, _)| e)
+        })
+        .or_else(|| {
+            scene
+                .world
+                .query::<(Entity, &Sprite2D)>()
+                .iter()
+                .find(|(e, _)| {
+                    scene
+                        .world
+                        .get::<&Name>(*e)
+                        .map(|n| n.0.to_lowercase().contains("hero"))
+                        .unwrap_or(false)
+                })
+                .map(|(e, _)| e)
+        })
+        .or_else(|| scene.roots().first().copied())
+}
+
+fn sync_input_from_egui(ctx: &egui::Context, input: &mut InputState) {
+    input.begin_frame();
+    ctx.input(|i| {
+        let keys = [
+            (egui::Key::W, KeyCode::W),
+            (egui::Key::A, KeyCode::A),
+            (egui::Key::S, KeyCode::S),
+            (egui::Key::D, KeyCode::D),
+            (egui::Key::Space, KeyCode::Space),
+            (egui::Key::ArrowUp, KeyCode::Up),
+            (egui::Key::ArrowDown, KeyCode::Down),
+            (egui::Key::ArrowLeft, KeyCode::Left),
+            (egui::Key::ArrowRight, KeyCode::Right),
+        ];
+        for (ek, ak) in keys {
+            input.set_key(ak, i.key_down(ek));
+        }
+    });
+}

@@ -1,0 +1,15 @@
+[package]
+name = "aether-scripting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+rhai.workspace = true
+serde.workspace = true
+ron.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

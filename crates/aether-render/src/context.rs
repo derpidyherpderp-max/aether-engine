@@ -1,0 +1,82 @@
+//! Shared `wgpu` instance, adapter, device, and queue context.
+
+use std::sync::Arc;
+
+use crate::error::RenderError;
+
+/// Owns or shares the core `wgpu` handles used by viewports, editors, and headless renders.
+#[derive(Clone, Debug)]
+pub struct GpuContext {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: Arc<wgpu::Device>,
+    pub queue: Arc<wgpu::Queue>,
+    pub adapter_name: String,
+    pub backend: wgpu::Backend,
+}
+
+impl GpuContext {
+    /// Initializes a headless `wgpu` context across Vulkan and OpenGL, retrying with a
+    /// software fallback adapter (such as Mesa Lavapipe) when no hardware adapter is available.
+    pub fn new_headless() -> Result<Self, RenderError> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        let instance = wgpu::Instance::new(desc);
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: true,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            }))
+        })
+        .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
+
+        let mut required_features = wgpu::Features::empty();
+        if adapter.features().contains(wgpu::Features::POLYGON_MODE_LINE) {
+            required_features |= wgpu::Features::POLYGON_MODE_LINE;
+        }
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("aether-render headless device"),
+            required_features,
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))?;
+
+        Ok(Self::from_device_queue(
+            instance,
+            adapter,
+            Arc::new(device),
+            Arc::new(queue),
+        ))
+    }
+
+    /// Wraps an existing `wgpu` device and queue so the renderer can share GPU resources with
+    /// `egui-wgpu` or a windowed runtime surface.
+    pub fn from_device_queue(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+    ) -> Self {
+        let info = adapter.get_info();
+        Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            adapter_name: info.name,
+            backend: info.backend,
+        }
+    }
+}

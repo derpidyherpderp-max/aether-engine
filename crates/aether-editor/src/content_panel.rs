@@ -1,0 +1,256 @@
+//! Content Browser panel displaying indexed assets from `AssetServer` with color-coded cards.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use aether_assets::AssetKind;
+use egui::{Button, Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, TextEdit};
+
+use crate::state::EditorApp;
+use crate::theme;
+
+fn kind_badge(kind: AssetKind) -> (&'static str, Color32) {
+    match kind {
+        AssetKind::Scene => ("SCENE", theme::ACCENT_CYAN),
+        AssetKind::Prefab => ("PREFAB", theme::ACCENT_VIOLET),
+        AssetKind::Blueprint => ("BP", Color32::from_rgb(0x38, 0xBD, 0xF8)),
+        AssetKind::Script => ("RHAI", theme::ACCENT_GREEN),
+        AssetKind::Mesh => ("MESH", theme::ACCENT_AMBER),
+        AssetKind::Texture => ("TEX", theme::ACCENT_MAGENTA),
+        AssetKind::Material => ("MAT", theme::ACCENT_TEAL),
+        AssetKind::Audio => ("AUDIO", Color32::from_rgb(0xFB, 0x71, 0x85)),
+        AssetKind::Unknown => ("FILE", theme::TEXT_DIM),
+    }
+}
+
+/// Renders the Content Browser dock tab.
+pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
+    let mut open_scene: Option<PathBuf> = None;
+    let mut open_bp: Option<String> = None;
+    let mut open_script: Option<String> = None;
+    let mut spawn_prefab: Option<String> = None;
+    let mut spawn_mesh: Option<String> = None;
+    let mut rescan = false;
+
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            egui::vec2(180.0, 22.0),
+            TextEdit::singleline(&mut app.content_state.search).hint_text("Search assets..."),
+        );
+        if ui.button("↻ Rescan").clicked() {
+            rescan = true;
+        }
+        ui.separator();
+        for (filter, label) in [
+            (None, "All"),
+            (Some(AssetKind::Scene), "Scenes"),
+            (Some(AssetKind::Prefab), "Prefabs"),
+            (Some(AssetKind::Blueprint), "Blueprints"),
+            (Some(AssetKind::Script), "Scripts"),
+            (Some(AssetKind::Mesh), "Meshes"),
+        ] {
+            let active = app.content_state.kind_filter == filter;
+            if ui.selectable_label(active, label).clicked() {
+                app.content_state.kind_filter = filter;
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(app.assets_root.to_string_lossy().as_ref())
+                    .monospace()
+                    .size(10.0)
+                    .color(theme::TEXT_DIM),
+            );
+        });
+    });
+
+    if rescan {
+        match app.assets.scan() {
+            Ok(n) => app.console.info("assets", format!("Rescanned {n} asset(s)")),
+            Err(e) => app.console.warn("assets", format!("Scan error: {e}")),
+        }
+    }
+
+    ui.separator();
+
+    // Collect folder list from indexed entries
+    let mut folders: BTreeSet<String> = BTreeSet::new();
+    for entry in app.assets.entries() {
+        if let Some((folder, _)) = entry.rel_path.rsplit_once('/') {
+            folders.insert(folder.to_string());
+        }
+    }
+
+    let search_lower = app.content_state.search.trim().to_ascii_lowercase();
+    let entries: Vec<_> = app
+        .assets
+        .entries()
+        .iter()
+        .filter(|e| {
+            if let Some(k) = app.content_state.kind_filter {
+                if e.kind != k {
+                    return false;
+                }
+            }
+            if !app.content_state.selected_folder.is_empty()
+                && !e.rel_path.starts_with(&app.content_state.selected_folder)
+            {
+                return false;
+            }
+            search_lower.is_empty() || e.rel_path.to_ascii_lowercase().contains(&search_lower)
+        })
+        .cloned()
+        .collect();
+
+    ui.horizontal_top(|ui| {
+        // Left folder tree (explicit vertical stack)
+        egui::Frame::NONE
+            .fill(theme::BG_BASE)
+            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_width(136.0);
+                ui.set_min_height((ui.available_height() - 8.0).max(80.0));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if ui
+                        .selectable_label(app.content_state.selected_folder.is_empty(), "▾  assets/")
+                        .clicked()
+                    {
+                        app.content_state.selected_folder.clear();
+                    }
+                    for folder in &folders {
+                        let active = app.content_state.selected_folder == *folder;
+                        if ui
+                            .selectable_label(active, format!("   ▸ {folder}"))
+                            .clicked()
+                        {
+                            app.content_state.selected_folder = folder.clone();
+                        }
+                    }
+                });
+            });
+
+        // Right responsive card grid
+        ScrollArea::vertical()
+            .id_salt("content_grid_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if entries.is_empty() {
+                    ui.add_space(24.0);
+                    ui.label(
+                        RichText::new("No indexed assets match filter. Built-in demo scenes, Blueprints & Rhai scripts remain available.")
+                            .color(theme::TEXT_DIM)
+                            .size(11.5),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Open Blueprint Demo").clicked() {
+                            open_bp = Some("blueprints/spin_and_bob.bp.ron".to_string());
+                        }
+                        if ui.button("Open Rhai Demo").clicked() {
+                            open_script = Some("scripts/orbit_light.rhai".to_string());
+                        }
+                    });
+                    return;
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    for entry in &entries {
+                        let (tag, col) = kind_badge(entry.kind);
+                        let file_name = entry
+                            .rel_path
+                            .rsplit_once('/')
+                            .map(|(_, f)| f)
+                            .unwrap_or(&entry.rel_path);
+
+                        let card_resp = egui::Frame::NONE
+                            .fill(theme::BG_CARD)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(8, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(142.0);
+                                ui.set_max_height(78.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    // Top badge pill painted inline so it never stretches vertically.
+                                    let bfill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 0x28);
+                                    let bstroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 0xB0));
+                                    egui::Frame::NONE
+                                        .fill(bfill)
+                                        .stroke(bstroke)
+                                        .corner_radius(CornerRadius::same(3))
+                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(tag).color(col).size(10.0).strong());
+                                        });
+
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(file_name)
+                                                .size(11.0)
+                                                .color(theme::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+
+                                    match entry.kind {
+                                        AssetKind::Scene if ui.small_button("Open").clicked() => {
+                                            open_scene = Some(entry.abs_path.clone());
+                                        }
+                                        AssetKind::Blueprint if ui.small_button("Edit").clicked() => {
+                                            open_bp = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::Script if ui.small_button("Edit").clicked() => {
+                                            open_script = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::Prefab
+                                            if ui.add(Button::new(RichText::new("Spawn").size(10.5))).clicked() =>
+                                        {
+                                            spawn_prefab = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::Mesh
+                                            if ui.add(Button::new(RichText::new("Spawn").size(10.5))).clicked() =>
+                                        {
+                                            spawn_mesh = Some(entry.rel_path.clone());
+                                        }
+                                        _ => {}
+                                    }
+                                });
+                            })
+                            .response;
+
+                        if card_resp.double_clicked() {
+                            match entry.kind {
+                                AssetKind::Scene => open_scene = Some(entry.abs_path.clone()),
+                                AssetKind::Blueprint => open_bp = Some(entry.rel_path.clone()),
+                                AssetKind::Script => open_script = Some(entry.rel_path.clone()),
+                                AssetKind::Prefab => spawn_prefab = Some(entry.rel_path.clone()),
+                                AssetKind::Mesh => spawn_mesh = Some(entry.rel_path.clone()),
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            });
+    });
+
+    if let Some(p) = open_scene {
+        app.load_scene_file(&p);
+    }
+    if let Some(p) = open_bp {
+        app.open_blueprint(&p);
+    }
+    if let Some(p) = open_script {
+        app.open_script(&p);
+    }
+    if let Some(p) = spawn_prefab {
+        app.spawn_prefab_asset(&p);
+    }
+    if let Some(p) = spawn_mesh {
+        app.spawn_mesh_asset(&p);
+    }
+}

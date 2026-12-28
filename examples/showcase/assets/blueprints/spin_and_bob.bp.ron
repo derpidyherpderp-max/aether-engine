@@ -1,0 +1,424 @@
+(
+    name: "demo_spin_and_bob",
+    nodes: [
+        (
+            id: (1),
+            kind: EventOnStart,
+            position: (
+                60.0,
+                60.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (2), name: "Exec", pin_type: Exec, direction: Output),
+            ],
+        ),
+        (
+            id: (3),
+            kind: ConstString("Blueprint Crystal online!"),
+            position: (
+                60.0,
+                160.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (4), name: "Value", pin_type: String, direction: Output),
+            ],
+        ),
+        (
+            id: (5),
+            kind: PrintLog,
+            position: (
+                320.0,
+                80.0,
+            ),
+            inputs: [
+                (id: (6), name: "Exec", pin_type: Exec, direction: Input),
+                (id: (7), name: "Message", pin_type: String, direction: Input),
+            ],
+            outputs: [
+                (id: (8), name: "Exec", pin_type: Exec, direction: Output),
+            ],
+        ),
+        (
+            id: (11),
+            kind: EventOnUpdate,
+            position: (
+                60.0,
+                300.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (12), name: "Exec", pin_type: Exec, direction: Output),
+                (id: (13), name: "DeltaTime", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (14),
+            kind: ConstFloat(45.0),
+            position: (
+                60.0,
+                420.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (15), name: "Value", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (16),
+            kind: Mul,
+            position: (
+                280.0,
+                390.0,
+            ),
+            inputs: [
+                (id: (17), name: "A", pin_type: Float, direction: Input),
+                (id: (18), name: "B", pin_type: Float, direction: Input),
+            ],
+            outputs: [
+                (id: (19), name: "Result", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (20),
+            kind: Vec3Make,
+            position: (
+                480.0,
+                390.0,
+            ),
+            inputs: [
+                (id: (21), name: "X", pin_type: Float, direction: Input),
+                (id: (22), name: "Y", pin_type: Float, direction: Input),
+                (id: (23), name: "Z", pin_type: Float, direction: Input),
+            ],
+            outputs: [
+                (id: (24), name: "Vec", pin_type: Vec3, direction: Output),
+            ],
+        ),
+        (
+            id: (25),
+            kind: RotateEntity,
+            position: (
+                720.0,
+                300.0,
+            ),
+            inputs: [
+                (id: (26), name: "Exec", pin_type: Exec, direction: Input),
+                (id: (27), name: "EulerDeg", pin_type: Vec3, direction: Input),
+            ],
+            outputs: [
+                (id: (28), name: "Exec", pin_type: Exec, direction: Output),
+            ],
+        ),
+        (
+            id: (29),
+            kind: GetPosition,
+            position: (
+                60.0,
+                560.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (30), name: "Position", pin_type: Vec3, direction: Output),
+            ],
+        ),
+        (
+            id: (31),
+            kind: Vec3Break,
+            position: (
+                280.0,
+                560.0,
+            ),
+            inputs: [
+                (id: (32), name: "Vec", pin_type: Vec3, direction: Input),
+            ],
+            outputs: [
+                (id: (33), name: "X", pin_type: Float, direction: Output),
+                (id: (34), name: "Y", pin_type: Float, direction: Output),
+                (id: (35), name: "Z", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (36),
+            kind: GetElapsedTime,
+            position: (
+                60.0,
+                700.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (37), name: "Time", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (38),
+            kind: ConstFloat(2.0),
+            position: (
+                60.0,
+                790.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (39), name: "Value", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (40),
+            kind: Mul,
+            position: (
+                260.0,
+                710.0,
+            ),
+            inputs: [
+                (id: (41), name: "A", pin_type: Float, direction: Input),
+                (id: (42), name: "B", pin_type: Float, direction: Input),
+            ],
+            outputs: [
+                (id: (43), name: "Result", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (44),
+            kind: Sin,
+            position: (
+                440.0,
+                710.0,
+            ),
+            inputs: [
+                (id: (45), name: "X", pin_type: Float, direction: Input),
+            ],
+            outputs: [
+                (id: (46), name: "Result", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (47),
+            kind: ConstFloat(0.35),
+            position: (
+                440.0,
+                810.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (48), name: "Value", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (49),
+            kind: Mul,
+            position: (
+                620.0,
+                730.0,
+            ),
+            inputs: [
+                (id: (50), name: "A", pin_type: Float, direction: Input),
+                (id: (51), name: "B", pin_type: Float, direction: Input),
+            ],
+            outputs: [
+                (id: (52), name: "Result", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (53),
+            kind: ConstFloat(2.0),
+            position: (
+                620.0,
+                830.0,
+            ),
+            inputs: [],
+            outputs: [
+                (id: (54), name: "Value", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (55),
+            kind: Add,
+            position: (
+                800.0,
+                750.0,
+            ),
+            inputs: [
+                (id: (56), name: "A", pin_type: Float, direction: Input),
+                (id: (57), name: "B", pin_type: Float, direction: Input),
+            ],
+            outputs: [
+                (id: (58), name: "Result", pin_type: Float, direction: Output),
+            ],
+        ),
+        (
+            id: (59),
+            kind: Vec3Make,
+            position: (
+                980.0,
+                580.0,
+            ),
+            inputs: [
+                (id: (60), name: "X", pin_type: Float, direction: Input),
+                (id: (61), name: "Y", pin_type: Float, direction: Input),
+                (id: (62), name: "Z", pin_type: Float, direction: Input),
+            ],
+            outputs: [
+                (id: (63), name: "Vec", pin_type: Vec3, direction: Output),
+            ],
+        ),
+        (
+            id: (64),
+            kind: SetPosition,
+            position: (
+                1180.0,
+                300.0,
+            ),
+            inputs: [
+                (id: (65), name: "Exec", pin_type: Exec, direction: Input),
+                (id: (66), name: "Position", pin_type: Vec3, direction: Input),
+            ],
+            outputs: [
+                (id: (67), name: "Exec", pin_type: Exec, direction: Output),
+            ],
+        ),
+    ],
+    edges: [
+        (
+            id: (9),
+            from_node: (1),
+            from_pin: (2),
+            to_node: (5),
+            to_pin: (6),
+        ),
+        (
+            id: (10),
+            from_node: (3),
+            from_pin: (4),
+            to_node: (5),
+            to_pin: (7),
+        ),
+        (
+            id: (68),
+            from_node: (11),
+            from_pin: (12),
+            to_node: (25),
+            to_pin: (26),
+        ),
+        (
+            id: (69),
+            from_node: (25),
+            from_pin: (28),
+            to_node: (64),
+            to_pin: (65),
+        ),
+        (
+            id: (70),
+            from_node: (11),
+            from_pin: (13),
+            to_node: (16),
+            to_pin: (17),
+        ),
+        (
+            id: (71),
+            from_node: (14),
+            from_pin: (15),
+            to_node: (16),
+            to_pin: (18),
+        ),
+        (
+            id: (72),
+            from_node: (16),
+            from_pin: (19),
+            to_node: (20),
+            to_pin: (22),
+        ),
+        (
+            id: (73),
+            from_node: (20),
+            from_pin: (24),
+            to_node: (25),
+            to_pin: (27),
+        ),
+        (
+            id: (74),
+            from_node: (29),
+            from_pin: (30),
+            to_node: (31),
+            to_pin: (32),
+        ),
+        (
+            id: (75),
+            from_node: (31),
+            from_pin: (33),
+            to_node: (59),
+            to_pin: (60),
+        ),
+        (
+            id: (76),
+            from_node: (31),
+            from_pin: (35),
+            to_node: (59),
+            to_pin: (62),
+        ),
+        (
+            id: (77),
+            from_node: (36),
+            from_pin: (37),
+            to_node: (40),
+            to_pin: (41),
+        ),
+        (
+            id: (78),
+            from_node: (38),
+            from_pin: (39),
+            to_node: (40),
+            to_pin: (42),
+        ),
+        (
+            id: (79),
+            from_node: (40),
+            from_pin: (43),
+            to_node: (44),
+            to_pin: (45),
+        ),
+        (
+            id: (80),
+            from_node: (44),
+            from_pin: (46),
+            to_node: (49),
+            to_pin: (50),
+        ),
+        (
+            id: (81),
+            from_node: (47),
+            from_pin: (48),
+            to_node: (49),
+            to_pin: (51),
+        ),
+        (
+            id: (82),
+            from_node: (49),
+            from_pin: (52),
+            to_node: (55),
+            to_pin: (56),
+        ),
+        (
+            id: (83),
+            from_node: (53),
+            from_pin: (54),
+            to_node: (55),
+            to_pin: (57),
+        ),
+        (
+            id: (84),
+            from_node: (55),
+            from_pin: (58),
+            to_node: (59),
+            to_pin: (61),
+        ),
+        (
+            id: (85),
+            from_node: (59),
+            from_pin: (63),
+            to_node: (64),
+            to_pin: (66),
+        ),
+    ],
+    next_id: 86,
+)
