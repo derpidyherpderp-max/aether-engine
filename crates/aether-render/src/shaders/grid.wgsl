@@ -12,7 +12,11 @@ struct CameraUniform {
     sun_dir: vec4<f32>,
     features: vec4<f32>,
     post_params: vec4<f32>,
-    _pad: vec4<f32>,
+    m3_features: vec4<f32>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    grade_params: vec4<f32>,
+    viewport_info: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -53,7 +57,6 @@ fn fs_main(in: GridVsOut) -> GridFsOut {
     let t = -in.near_point.y / safe_denom;
     let world_pos = in.near_point + t * ray_dir;
 
-    // Compute screen-space derivatives in uniform control flow before discarding.
     let coord = world_pos.xz;
     let deriv_minor = max(fwidth(coord), vec2<f32>(1e-5));
     let deriv_major = max(fwidth(coord * 0.1), vec2<f32>(1e-5));
@@ -68,14 +71,12 @@ fn fs_main(in: GridVsOut) -> GridFsOut {
         discard;
     }
 
-    // Minor grid (1m spacing) and major grid (10m spacing).
     let g_minor = abs(fract(coord - 0.5) - 0.5) / deriv_minor;
     let minor_line = 1.0 - min(min(g_minor.x, g_minor.y), 1.0);
 
     let g_major = abs(fract(coord * 0.1 - 0.5) - 0.5) / deriv_major;
     let major_line = 1.0 - min(min(g_major.x, g_major.y), 1.0);
 
-    // Axis highlight lines: crisp red X axis (z == 0) and blue Z axis (x == 0).
     let axis_z_dist = abs(world_pos.z) / max(deriv_minor.y, 1e-5);
     let axis_x_dist = abs(world_pos.x) / max(deriv_minor.x, 1e-5);
     let x_axis = 1.0 - min(axis_z_dist * 0.65, 1.0);

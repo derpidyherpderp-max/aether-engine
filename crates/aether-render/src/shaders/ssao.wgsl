@@ -13,7 +13,11 @@ struct CameraUniform {
     sun_dir: vec4<f32>,
     features: vec4<f32>,
     post_params: vec4<f32>,
-    _pad: vec4<f32>,
+    m3_features: vec4<f32>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    grade_params: vec4<f32>,
+    viewport_info: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -80,7 +84,6 @@ fn fs_main(in: FullscreenOut) -> @location(0) f32 {
     let center_c = clamp(vec2<i32>(in.uv * dims_f), vec2<i32>(0), max_c);
     let center_d = load_depth_clamped(center_c, max_c);
 
-    // Skip sky pixels completely.
     if center_d >= 0.9999 {
         return 1.0;
     }
@@ -89,7 +92,6 @@ fn fs_main(in: FullscreenOut) -> @location(0) f32 {
     let center_w = reconstruct_world(center_uv, center_d);
     let center_z = -(camera.view * vec4<f32>(center_w, 1.0)).z;
 
-    // Reconstruct world-space normal using smaller-depth neighbor deltas to minimize halo artifacts.
     let d_r = load_depth_clamped(center_c + vec2<i32>(1, 0), max_c);
     let d_l = load_depth_clamped(center_c + vec2<i32>(-1, 0), max_c);
     let d_d = load_depth_clamped(center_c + vec2<i32>(0, 1), max_c);

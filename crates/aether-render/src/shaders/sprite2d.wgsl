@@ -14,17 +14,21 @@ struct CameraUniform {
     sun_dir: vec4<f32>,
     features: vec4<f32>,
     post_params: vec4<f32>,
-    _pad: vec4<f32>,
+    m3_features: vec4<f32>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    grade_params: vec4<f32>,
+    viewport_info: vec4<f32>,
 };
 
 struct GpuLight2D {
-    pos_kind: vec4<f32>,    // xy = world pos, z = kind (0=Point, 1=Spot, 2=Ambient), w = radius
-    color_int: vec4<f32>,   // rgb = linear color, w = intensity
-    params: vec4<f32>,      // x = falloff, y = dir_x, z = dir_y, w = cos_half_cone
+    pos_kind: vec4<f32>,
+    color_int: vec4<f32>,
+    params: vec4<f32>,
 };
 
 struct Light2DBuffer {
-    header: vec4<u32>,      // x = light2d_count
+    header: vec4<u32>,
     lights: array<GpuLight2D, 16>,
 };
 
@@ -44,9 +48,9 @@ struct InstanceIn {
     @location(2) model_col2: vec4<f32>,
     @location(3) model_col3: vec4<f32>,
     @location(4) color: vec4<f32>,
-    @location(5) uv_rect: vec4<f32>,     // u0, v0, u1, v1
-    @location(6) size_pivot: vec4<f32>,  // size.x, size.y, pivot.x, pivot.y
-    @location(7) flags: vec4<f32>,       // x = flip_x, y = flip_y, z = is_selected, w = 0 (sprite) or 1+mask (tile)
+    @location(5) uv_rect: vec4<f32>,
+    @location(6) size_pivot: vec4<f32>,
+    @location(7) flags: vec4<f32>,
 };
 
 struct SpriteVsOut {
@@ -106,34 +110,28 @@ fn fs_main(in: SpriteVsOut) -> @location(0) vec4<f32> {
     let texel = textureSample(sprite_tex, sprite_sampler, in.uv);
     var col = texel * in.color;
 
-    // Auto-tiled bevel highlights and shadows strictly on exposed outer edges (Y-up: N=1, E=2, S=4, W=8).
     if in.tile_mask >= 0.5 {
         let mask = u32(max(in.tile_mask - 0.5, 0.0));
         let edge_w = 0.13;
         let inner_w = 0.04;
         var rgb = col.rgb;
 
-        // Exposed North edge (top highlight).
         if (mask & 1u) == 0u && in.quad_uv.y > 1.0 - edge_w {
             let t = clamp((in.quad_uv.y - (1.0 - edge_w)) / edge_w, 0.0, 1.0);
             rgb = mix(rgb, min(rgb * 1.48 + vec3<f32>(0.10), vec3<f32>(1.0)), 0.45 + 0.45 * t);
         }
-        // Exposed West edge (soft left highlight).
         if (mask & 8u) == 0u && in.quad_uv.x < edge_w {
             let t = clamp((edge_w - in.quad_uv.x) / edge_w, 0.0, 1.0);
             rgb = mix(rgb, min(rgb * 1.28 + vec3<f32>(0.05), vec3<f32>(1.0)), 0.35 + 0.40 * t);
         }
-        // Exposed South edge (bottom shadow bevel).
         if (mask & 4u) == 0u && in.quad_uv.y < edge_w {
             let t = clamp((edge_w - in.quad_uv.y) / edge_w, 0.0, 1.0);
             rgb = mix(rgb, rgb * 0.46, 0.50 + 0.45 * t);
         }
-        // Exposed East edge (right shadow bevel).
         if (mask & 2u) == 0u && in.quad_uv.x > 1.0 - edge_w {
             let t = clamp((in.quad_uv.x - (1.0 - edge_w)) / edge_w, 0.0, 1.0);
             rgb = mix(rgb, rgb * 0.62, 0.40 + 0.45 * t);
         }
-        // Subtle crisp outline on exposed perimeter.
         let on_perimeter = ((mask & 1u) == 0u && in.quad_uv.y > 1.0 - inner_w)
                         || ((mask & 2u) == 0u && in.quad_uv.x > 1.0 - inner_w)
                         || ((mask & 4u) == 0u && in.quad_uv.y < inner_w)
@@ -144,7 +142,6 @@ fn fs_main(in: SpriteVsOut) -> @location(0) vec4<f32> {
         col = vec4<f32>(rgb, col.a);
     }
 
-    // Dynamic 2D lighting when at least one active Light2D exists; exact unlit pass-through when 0.
     let light_count = min(lights2d.header.x, MAX_LIGHTS_2D);
     if light_count > 0u {
         var total_light = vec3<f32>(0.0);

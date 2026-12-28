@@ -31,6 +31,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
         rigid_body_3d: Some((
             body_type: Dynamic,

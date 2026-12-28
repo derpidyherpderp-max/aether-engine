@@ -12,10 +12,16 @@ use aether_assets::{
     create_uv_sphere, white_1x1, AssetServer, MeshData, RiggedModelData, SkinVertexData,
     TextureData, Vertex3D, BUILTIN_RIGGED_BIPED,
 };
+use aether_fx::{init_particles_cpu, step_particles_cpu, FxBlendMode, FxSystemAsset, GpuEmitterParams};
 use aether_material::{compile_material_graph, MaterialGraph};
+use aether_meshlet::{
+    build_meshlet_mesh, extract_frustum_planes, select_lod_level, select_visible_meshlets,
+    MeshletBuildConfig,
+};
 use aether_scene::{
     Active, GlobalTransform, Light2D, Light2DKind, LightComponent, LightKind, MeshRenderer,
-    MeshSource, PrimitiveKind, Scene, SkinnedMesh, Sprite2D, Tilemap2D,
+    MeshSource, ParticleEmitterComponent, PrimitiveKind, ResolvedPostProcess, Scene, SkinnedMesh,
+    Sprite2D, Tilemap2D,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3, Vec4};
@@ -24,10 +30,22 @@ use wgpu::util::DeviceExt;
 use crate::camera::ViewportCamera;
 use crate::context::GpuContext;
 use crate::error::RenderError;
+use crate::graph::{AliasingPlan, RenderGraph};
 use crate::ibl::IblEnvironment;
+use crate::m3_gpu::{
+    count_active_light_clusters, create_compute_pipeline, create_gbuffer_pipeline,
+    create_hiz_dispatch_params, create_hiz_pyramid, create_meshlet_forward_pipeline,
+    create_particle_pipeline, ClusterParamsUniform, CullParamsUniform, GpuMeshletMesh,
+    GpuParticleEmitter, GpuSdfProxy, HiZPyramid, SdfProxyBuffer, CULL_PARAMS_STRIDE, HIZ_MIPS,
+    HIZ_PARAMS_STRIDE, INDIRECT_ARGS_STRIDE, MAX_LIGHTS, MAX_LIGHTS_PER_CLUSTER, MAX_SDF_PROXIES,
+    TOTAL_CLUSTERS,
+};
 use crate::shaders::{
-    splice_material_graph_wgsl, validate_wgsl, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, GRID_WGSL,
-    PBR_WGSL, PICKING_WGSL, SHADOW_WGSL, SKY_WGSL, SPRITE2D_WGSL, SSAO_WGSL, TONEMAP_WGSL,
+    splice_material_graph_wgsl, validate_wgsl, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL,
+    CLUSTERED_LIGHTS_WGSL, DEFERRED_LIGHTING_WGSL, GBUFFER_WGSL, GPU_CULL_WGSL, GRID_WGSL,
+    HIZ_BUILD_WGSL, MESHLET_WGSL, PARTICLES_RENDER_WGSL, PARTICLES_SIM_WGSL, PBR_WGSL,
+    PICKING_WGSL, SHADOW_WGSL, SKY_WGSL, SPRITE2D_WGSL, SSAO_WGSL, SSGI_SDFGI_WGSL, TONEMAP_WGSL,
+    VOLUMETRIC_FOG_WGSL,
 };
 
 /// Render target format exposed by [`ViewportRenderer`] (`Rgba8UnormSrgb`).
@@ -38,6 +56,10 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Screen-space ambient occlusion target format.
 const SSAO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Deferred G-Buffer MRT formats: 4 + 8 + 8 = 20 bytes/sample (<= 32 B WebGPU limit).
+const GBUFFER_ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const GBUFFER_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const GBUFFER_EMISSIVE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Picking buffer format storing `entity_slot + 1` (`0` = background).
 const PICKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
@@ -45,8 +67,6 @@ const PICKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 pub const SHADOW_CASCADES: u32 = 3;
 /// Resolution per layer of the directional light cascaded shadow map array (square).
 pub const SHADOW_MAP_SIZE: u32 = 1024;
-/// Maximum number of active 3D lights uploaded to the PBR shader per frame.
-const MAX_LIGHTS: usize = 16;
 /// Maximum number of active 2D lights uploaded to the sprite/tilemap shader per frame.
 const MAX_LIGHTS_2D: usize = 16;
 /// Maximum number of skeletal joints per bone palette (`aether_animation::MAX_JOINTS`).
@@ -60,6 +80,14 @@ const BLUR_PARAM_STRIDE: u64 = 256;
 /// Dynamic uniform stride for a 64-bone `mat4x4<f32>` palette (4096 bytes).
 const BONE_PALETTE_STRIDE: u64 = (MAX_BONES * std::mem::size_of::<[[f32; 4]; 4]>()) as u64;
 
+/// Rendering pipeline path selector for 3D geometry.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RenderPath {
+    #[default]
+    ForwardPlus,
+    Deferred,
+}
+
 /// Shading mode selector for 3D viewport rendering.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ShadingMode {
@@ -68,15 +96,20 @@ pub enum ShadingMode {
     Wireframe,
     Unlit,
     Normals,
+    Meshlets,
+    GlobalIllumination,
 }
 
 impl ShadingMode {
-    fn as_u32(self) -> u32 {
+    /// Returns the numeric discriminant matching WGSL `shading_mode` values (`0..=5`).
+    pub fn as_u32(self) -> u32 {
         match self {
             Self::Lit => 0,
             Self::Wireframe => 1,
             Self::Unlit => 2,
             Self::Normals => 3,
+            Self::Meshlets => 4,
+            Self::GlobalIllumination => 5,
         }
     }
 }
@@ -97,6 +130,14 @@ pub struct RenderOptions {
     pub ssao_strength: f32,
     pub elapsed_time: f32,
     pub debug_cascades: bool,
+    pub render_path: RenderPath,
+    pub enable_gi: bool,
+    pub gi_intensity: f32,
+    pub enable_volumetric_fog: bool,
+    pub enable_particles: bool,
+    pub enable_gpu_culling: bool,
+    pub post_process: ResolvedPostProcess,
+    pub delta_time: f32,
 }
 
 impl Default for RenderOptions {
@@ -115,6 +156,14 @@ impl Default for RenderOptions {
             ssao_strength: 0.55,
             elapsed_time: 0.0,
             debug_cascades: false,
+            render_path: RenderPath::ForwardPlus,
+            enable_gi: true,
+            gi_intensity: 0.45,
+            enable_volumetric_fog: true,
+            enable_particles: true,
+            enable_gpu_culling: true,
+            post_process: ResolvedPostProcess::default(),
+            delta_time: 1.0 / 60.0,
         }
     }
 }
@@ -131,6 +180,13 @@ pub struct RenderStats {
     pub lights_2d: u32,
     pub skinned_meshes: u32,
     pub custom_material_pipelines: u32,
+    pub meshlets_total: u32,
+    pub meshlets_visible: u32,
+    pub gpu_culled_instances: u32,
+    pub active_particles: u32,
+    pub active_light_clusters: u32,
+    pub logical_transient_resources: u32,
+    pub aliased_transient_slots: u32,
 }
 
 #[repr(C)]
@@ -147,7 +203,11 @@ struct CameraUniform {
     sun_dir: [f32; 4],
     features: [f32; 4],
     post_params: [f32; 4],
-    _pad: [f32; 4],
+    m3_features: [f32; 4],
+    fog_color_density: [f32; 4],
+    fog_params: [f32; 4],
+    grade_params: [f32; 4],
+    viewport_info: [f32; 4],
 }
 
 #[repr(C)]
@@ -237,11 +297,11 @@ struct SpriteInstance {
 const _: () = {
     assert!(std::mem::size_of::<Vertex3D>() == 64);
     assert!(std::mem::size_of::<SkinVertexData>() == 32);
-    assert!(std::mem::size_of::<CameraUniform>() == 512);
+    assert!(std::mem::size_of::<CameraUniform>() == 576);
     assert!(std::mem::size_of::<ShadowCascadeUniform>() == SHADOW_CASCADE_STRIDE as usize);
     assert!(std::mem::size_of::<BloomBlurUniform>() == BLUR_PARAM_STRIDE as usize);
     assert!(std::mem::size_of::<GpuLight>() == 64);
-    assert!(std::mem::size_of::<LightUniform>() == 1040);
+    assert!(std::mem::size_of::<LightUniform>() == 4112);
     assert!(std::mem::size_of::<GpuLight2D>() == 48);
     assert!(std::mem::size_of::<Light2DBuffer>() == 784);
     assert!(std::mem::size_of::<ObjectUniform>() == OBJECT_STRIDE as usize);
@@ -278,6 +338,7 @@ struct CachedAssetTexture {
     gpu: GpuTexture,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MeshKey {
     Primitive(PrimitiveKind),
     Asset(String),
@@ -300,7 +361,31 @@ struct DrawMeshItem {
     material_graph_key: Option<String>,
     bone_slot: u32,
     is_skinned: bool,
+    use_meshlets: bool,
     index_count: u32,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+struct MeshletDrawBatch {
+    regular_slot: usize,
+    mesh_key: MeshKey,
+    model: Mat4,
+    normal_matrix: Mat4,
+    base_color: [f32; 4],
+    emissive: [f32; 3],
+    emissive_strength: f32,
+    metallic: f32,
+    roughness: f32,
+    is_selected: bool,
+    texture_path: Option<String>,
+    meshlet_start: u32,
+    meshlet_count: u32,
+    lod_level: u32,
+    indirect_offset: u32,
+    object_slot_base: u32,
+    cluster_ids: Vec<u32>,
+    triangles: u32,
 }
 
 struct DrawSpriteItem {
@@ -336,8 +421,10 @@ struct DrawLists {
     max_unskinned_vertices: u32,
 }
 
-/// Offscreen `wgpu` viewport renderer implementing CSM Shadows, Procedural Sky + Cubemap IBL,
-/// Cook-Torrance GGX PBR, Dynamic Shader Graphs, GPU Skeletal Skinning, SSAO, Infinite Grid,
+/// Offscreen `wgpu` viewport renderer implementing Forward+ & Deferred PBR, Clustered 64 Lights,
+/// Virtualized Meshlets + GPU Frustum/Cone/Hi-Z Culling, SSGI + SDFGI, Rayleigh/Mie Atmosphere,
+/// CSM Volumetric Fog, Aether FX GPU Compute Particles, Post-Process Volume Grading, CSM Shadows,
+/// Procedural Cubemap IBL, Dynamic Shader Graphs, GPU Skeletal Skinning, SSAO, Infinite Grid,
 /// Instanced 2D Sprites / Auto-Tiled `Tilemap2D` / `Light2D`, Multi-Pass HDR Bloom, ACES Tonemap,
 /// and `R32Uint` Entity Picking.
 pub struct ViewportRenderer {
@@ -352,8 +439,18 @@ pub struct ViewportRenderer {
     hdr_view: wgpu::TextureView,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    gbuf_albedo_texture: wgpu::Texture,
+    gbuf_albedo_view: wgpu::TextureView,
+    gbuf_normal_texture: wgpu::Texture,
+    gbuf_normal_view: wgpu::TextureView,
+    gbuf_emissive_texture: wgpu::Texture,
+    gbuf_emissive_view: wgpu::TextureView,
     ssao_texture: wgpu::Texture,
     ssao_view: wgpu::TextureView,
+    ssgi_texture: wgpu::Texture,
+    ssgi_view: wgpu::TextureView,
+    fog_texture: wgpu::Texture,
+    fog_view: wgpu::TextureView,
     bloom_a_texture: wgpu::Texture,
     bloom_a_view: wgpu::TextureView,
     bloom_b_texture: wgpu::Texture,
@@ -367,6 +464,7 @@ pub struct ViewportRenderer {
     _shadow_texture: wgpu::Texture,
     _shadow_array_view: wgpu::TextureView,
     shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADES as usize],
+    hiz: HiZPyramid,
 
     // Procedural IBL cubemaps
     _ibl: IblEnvironment,
@@ -374,15 +472,25 @@ pub struct ViewportRenderer {
     // Samplers & fallback buffers/textures
     linear_sampler: wgpu::Sampler,
     clamp_sampler: wgpu::Sampler,
+    shadow_sampler: wgpu::Sampler,
     white_texture: GpuTexture,
     fallback_skin_buffer: wgpu::Buffer,
     fallback_skin_capacity: u32,
 
-    // Uniform & instance buffers
+    // Uniform, storage & instance buffers
     camera_buffer: wgpu::Buffer,
     shadow_cascade_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
     light2d_buffer: wgpu::Buffer,
+    cluster_params_buffer: wgpu::Buffer,
+    _cluster_counts_buffer: wgpu::Buffer,
+    _cluster_indices_buffer: wgpu::Buffer,
+    sdf_proxy_buffer: wgpu::Buffer,
+    hiz_params_buffer: wgpu::Buffer,
+    cull_params_buffer: wgpu::Buffer,
+    cull_params_capacity: usize,
+    meshlet_indirect_buffer: wgpu::Buffer,
+    meshlet_indirect_capacity: usize,
     bloom_blur_buffer: wgpu::Buffer,
     object_buffer: wgpu::Buffer,
     object_capacity: usize,
@@ -395,34 +503,65 @@ pub struct ViewportRenderer {
     texture_bgl: wgpu::BindGroupLayout,
     object_bgl: wgpu::BindGroupLayout,
     bone_bgl: wgpu::BindGroupLayout,
+    gbuffer_read_bgl: wgpu::BindGroupLayout,
+    hiz_from_depth_bgl: wgpu::BindGroupLayout,
+    hiz_downsample_bgl: wgpu::BindGroupLayout,
+    cull_frame_bgl: wgpu::BindGroupLayout,
+    meshlet_data_bgl: wgpu::BindGroupLayout,
+    cull_indirect_bgl: wgpu::BindGroupLayout,
     ssao_bgl: wgpu::BindGroupLayout,
+    ssgi_bgl: wgpu::BindGroupLayout,
+    fog_bgl: wgpu::BindGroupLayout,
     bloom_extract_bgl: wgpu::BindGroupLayout,
     bloom_blur_bgl: wgpu::BindGroupLayout,
     tonemap_bgl: wgpu::BindGroupLayout,
+    particles_sim_bgl: wgpu::BindGroupLayout,
+    particles_render_bgl: wgpu::BindGroupLayout,
     camera_bg: wgpu::BindGroup,
     shadow_cascade_bg: wgpu::BindGroup,
     sprite_frame_bg: wgpu::BindGroup,
     pbr_frame_bg: wgpu::BindGroup,
+    cluster_bg: wgpu::BindGroup,
+    gbuffer_read_bg: wgpu::BindGroup,
+    cull_frame_bg: wgpu::BindGroup,
+    cull_indirect_bg: wgpu::BindGroup,
     object_bg: wgpu::BindGroup,
     bone_bg: wgpu::BindGroup,
     ssao_bg: wgpu::BindGroup,
+    ssgi_bg: wgpu::BindGroup,
+    fog_bg: wgpu::BindGroup,
     bloom_extract_bg: wgpu::BindGroup,
     bloom_h_bg: wgpu::BindGroup,
     bloom_v_bg: wgpu::BindGroup,
     tonemap_bg: wgpu::BindGroup,
 
-    // Shared pipeline layout & vertex layouts for dynamic material graphs
+    // Shared pipeline layout for dynamic material graphs
     pbr_pl: wgpu::PipelineLayout,
 
     // Pipelines
     shadow_pipeline: wgpu::RenderPipeline,
+    cluster_lights_pipeline: wgpu::ComputePipeline,
+    hiz_from_depth_pipeline: wgpu::ComputePipeline,
+    hiz_downsample_pipeline: wgpu::ComputePipeline,
+    gpu_cull_pipeline: wgpu::ComputePipeline,
     sky_pipeline: wgpu::RenderPipeline,
+    sky_no_depth_pipeline: wgpu::RenderPipeline,
     pbr_lit_pipeline: wgpu::RenderPipeline,
     pbr_wireframe_pipeline: wgpu::RenderPipeline,
+    gbuffer_pipeline: wgpu::RenderPipeline,
+    gbuffer_wireframe_pipeline: wgpu::RenderPipeline,
+    deferred_lighting_pipeline: wgpu::RenderPipeline,
+    meshlet_lit_pipeline: wgpu::RenderPipeline,
+    meshlet_gbuffer_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
+    ssgi_pipeline: wgpu::RenderPipeline,
+    fog_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     sprite_pipeline: wgpu::RenderPipeline,
     sprite_2d_pipeline: wgpu::RenderPipeline,
+    particles_sim_pipeline: wgpu::ComputePipeline,
+    particles_additive_pipeline: wgpu::RenderPipeline,
+    particles_alpha_pipeline: wgpu::RenderPipeline,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
     tonemap_pipeline: wgpu::RenderPipeline,
@@ -430,16 +569,25 @@ pub struct ViewportRenderer {
     picking_double_sided_pipeline: wgpu::RenderPipeline,
 
     // Resource caches
+    primitive_cpu_meshes: HashMap<PrimitiveKind, MeshData>,
     primitive_meshes: HashMap<PrimitiveKind, GpuMesh>,
     asset_meshes: HashMap<String, CachedAssetMesh>,
     rigged_models: HashMap<String, CachedRiggedModel>,
+    meshlet_meshes: HashMap<MeshKey, GpuMeshletMesh>,
     asset_textures: HashMap<String, CachedAssetTexture>,
     material_graph_hashes: HashMap<String, u64>,
     material_graph_pipelines: HashMap<(String, u64), wgpu::RenderPipeline>,
+    fx_systems: HashMap<String, FxSystemAsset>,
+    particle_emitters: HashMap<u64, GpuParticleEmitter>,
     failed_mesh_paths: HashSet<String>,
     failed_rigged_paths: HashSet<String>,
     failed_texture_paths: HashSet<String>,
     failed_material_graphs: HashSet<String>,
+    failed_fx_paths: HashSet<String>,
+
+    // Precomputed transient resource aliasing plans
+    forward_aliasing_plan: AliasingPlan,
+    deferred_aliasing_plan: AliasingPlan,
 }
 
 impl ViewportRenderer {
@@ -505,6 +653,30 @@ impl ViewportRenderer {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             "aether depth",
         );
+        let (gbuf_albedo_texture, gbuf_albedo_view) = create_color_target(
+            &device,
+            width,
+            height,
+            GBUFFER_ALBEDO_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether gbuf albedo_metal",
+        );
+        let (gbuf_normal_texture, gbuf_normal_view) = create_color_target(
+            &device,
+            width,
+            height,
+            GBUFFER_NORMAL_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether gbuf normal_rough",
+        );
+        let (gbuf_emissive_texture, gbuf_emissive_view) = create_color_target(
+            &device,
+            width,
+            height,
+            GBUFFER_EMISSIVE_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether gbuf emissive_flags",
+        );
         let (ssao_texture, ssao_view) = create_color_target(
             &device,
             half_w,
@@ -512,6 +684,22 @@ impl ViewportRenderer {
             SSAO_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             "aether ssao target",
+        );
+        let (ssgi_texture, ssgi_view) = create_color_target(
+            &device,
+            half_w,
+            half_h,
+            HDR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether ssgi_sdfgi target",
+        );
+        let (fog_texture, fog_view) = create_color_target(
+            &device,
+            half_w,
+            half_h,
+            HDR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether volumetric fog target",
         );
         let (bloom_a_texture, bloom_a_view) = create_color_target(
             &device,
@@ -695,7 +883,263 @@ impl ViewportRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
+        });
+
+        let cluster_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether cluster lights bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<ClusterParamsUniform>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<LightUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let gbuffer_read_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether gbuffer read bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let hiz_from_depth_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("aether hiz from depth bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: NonZeroU64::new(HIZ_PARAMS_STRIDE),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let hiz_downsample_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("aether hiz downsample bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: NonZeroU64::new(HIZ_PARAMS_STRIDE),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let cull_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether cull frame bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(CULL_PARAMS_STRIDE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let meshlet_data_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether meshlet data bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let cull_indirect_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether cull indirect bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
         });
 
         let object_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -776,6 +1220,116 @@ impl ViewportRenderer {
             ],
         });
 
+        let ssgi_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether ssgi_sdfgi bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<CameraUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let fog_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether volumetric fog bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<CameraUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<LightUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         let bloom_extract_bgl =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("aether bloom extract bgl"),
@@ -794,6 +1348,18 @@ impl ViewportRenderer {
                         binding: 1,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                std::mem::size_of::<CameraUniform>() as u64,
+                            ),
+                        },
                         count: None,
                     },
                 ],
@@ -882,10 +1448,87 @@ impl ViewportRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        // Uniform, bone, blur, and fallback skin buffers
+        let particles_sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether particles sim bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<GpuEmitterParams>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let particles_render_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("aether particles render bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                std::mem::size_of::<GpuEmitterParams>() as u64,
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        // Uniform, storage, bone, blur, and fallback skin buffers
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("aether camera uniform"),
             size: std::mem::size_of::<CameraUniform>() as u64,
@@ -910,6 +1553,67 @@ impl ViewportRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let cluster_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether cluster params uniform"),
+            size: std::mem::size_of::<ClusterParamsUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cluster_counts_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether cluster light counts"),
+            size: (TOTAL_CLUSTERS * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cluster_indices_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether cluster light indices"),
+            size: (TOTAL_CLUSTERS * MAX_LIGHTS_PER_CLUSTER * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sdf_proxy_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether sdfgi proxies"),
+            size: std::mem::size_of::<SdfProxyBuffer>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hiz_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether hiz params uniform"),
+            size: HIZ_MIPS as u64 * HIZ_PARAMS_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cull_params_capacity = 64usize;
+        let cull_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether cull params ring"),
+            size: cull_params_capacity as u64 * CULL_PARAMS_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let meshlet_indirect_capacity = 512usize;
+        let meshlet_indirect_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether meshlet indirect args"),
+            size: meshlet_indirect_capacity as u64 * INDIRECT_ARGS_STRIDE,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | if cfg!(test) {
+                    wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
+            mapped_at_creation: false,
+        });
+
+        let hiz = create_hiz_pyramid(
+            &device,
+            width,
+            height,
+            &depth_view,
+            &hiz_params_buffer,
+            &hiz_from_depth_bgl,
+            &hiz_downsample_bgl,
+        );
 
         let blur_params = [
             BloomBlurUniform {
@@ -927,7 +1631,7 @@ impl ViewportRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let object_capacity = 256usize;
+        let object_capacity = 512usize;
         let object_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("aether object uniform ring"),
             size: object_capacity as u64 * OBJECT_STRIDE,
@@ -1028,17 +1732,87 @@ impl ViewportRenderer {
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(&ibl.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: cluster_counts_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: cluster_indices_buffer.as_entire_binding(),
+                },
             ],
         });
+
+        let cluster_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aether cluster lights bg"),
+            layout: &cluster_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cluster_params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: light_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: cluster_counts_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: cluster_indices_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let gbuffer_read_bg = create_gbuffer_read_bind_group(
+            &device,
+            &gbuffer_read_bgl,
+            &gbuf_albedo_view,
+            &gbuf_normal_view,
+            &gbuf_emissive_view,
+            &depth_view,
+        );
+        let cull_frame_bg = create_cull_frame_bind_group(
+            &device,
+            &cull_frame_bgl,
+            &cull_params_buffer,
+            &hiz.full_view,
+        );
+        let cull_indirect_bg = create_cull_indirect_bind_group(
+            &device,
+            &cull_indirect_bgl,
+            &meshlet_indirect_buffer,
+        );
 
         let object_bg = create_object_bind_group(&device, &object_bgl, &object_buffer);
         let bone_bg = create_bone_bind_group(&device, &bone_bgl, &bone_buffer);
         let ssao_bg = create_ssao_bind_group(&device, &ssao_bgl, &camera_buffer, &depth_view);
+        let ssgi_bg = create_ssgi_bind_group(
+            &device,
+            &ssgi_bgl,
+            &camera_buffer,
+            &hdr_view,
+            &clamp_sampler,
+            &depth_view,
+            &sdf_proxy_buffer,
+        );
+        let fog_bg = create_fog_bind_group(
+            &device,
+            &fog_bgl,
+            &camera_buffer,
+            &light_buffer,
+            &shadow_array_view,
+            &shadow_sampler,
+            &depth_view,
+        );
         let bloom_extract_bg = create_bloom_extract_bind_group(
             &device,
             &bloom_extract_bgl,
             &hdr_view,
             &clamp_sampler,
+            &camera_buffer,
         );
         let bloom_h_bg = create_bloom_blur_bind_group(
             &device,
@@ -1064,6 +1838,8 @@ impl ViewportRenderer {
             &clamp_sampler,
             &ssao_view,
             &bloom_a_view,
+            &ssgi_view,
+            &fog_view,
         );
 
         let white_texture = upload_gpu_texture(
@@ -1086,6 +1862,20 @@ impl ViewportRenderer {
         let bloom_blur_shader = create_shader(&device, "bloom_blur.wgsl", BLOOM_BLUR_WGSL);
         let tonemap_shader = create_shader(&device, "tonemap.wgsl", TONEMAP_WGSL);
         let picking_shader = create_shader(&device, "picking.wgsl", PICKING_WGSL);
+        let clustered_lights_shader =
+            create_shader(&device, "clustered_lights.wgsl", CLUSTERED_LIGHTS_WGSL);
+        let gbuffer_shader = create_shader(&device, "gbuffer.wgsl", GBUFFER_WGSL);
+        let deferred_lighting_shader =
+            create_shader(&device, "deferred_lighting.wgsl", DEFERRED_LIGHTING_WGSL);
+        let hiz_build_shader = create_shader(&device, "hiz_build.wgsl", HIZ_BUILD_WGSL);
+        let gpu_cull_shader = create_shader(&device, "gpu_cull.wgsl", GPU_CULL_WGSL);
+        let meshlet_shader = create_shader(&device, "meshlet.wgsl", MESHLET_WGSL);
+        let ssgi_shader = create_shader(&device, "ssgi_sdfgi.wgsl", SSGI_SDFGI_WGSL);
+        let fog_shader = create_shader(&device, "volumetric_fog.wgsl", VOLUMETRIC_FOG_WGSL);
+        let particles_sim_shader =
+            create_shader(&device, "particles_sim.wgsl", PARTICLES_SIM_WGSL);
+        let particles_render_shader =
+            create_shader(&device, "particles_render.wgsl", PARTICLES_RENDER_WGSL);
 
         let pos_only_attrs = [wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x3,
@@ -1207,6 +1997,15 @@ impl ViewportRenderer {
             }),
             None,
             "aether sky pipeline",
+        );
+        let sky_no_depth_pipeline = create_fullscreen_pipeline(
+            &device,
+            &sky_pl,
+            &sky_shader,
+            HDR_FORMAT,
+            None,
+            None,
+            "aether sky no-depth pipeline",
         );
 
         // PBR pipelines (Lit + Wireframe)
@@ -1368,7 +2167,209 @@ impl ViewportRenderer {
             "aether picking double-sided pipeline",
         );
 
-        // Pre-upload all 7 built-in procedural primitives
+        let meshlet_vertex_layout = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &pbr_attrs,
+        })];
+
+        // M3 Compute & Render Pipelines
+        let cluster_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether cluster lights pl"),
+            bind_group_layouts: &[Some(&cluster_bgl)],
+            immediate_size: 0,
+        });
+        let cluster_lights_pipeline = create_compute_pipeline(
+            &device,
+            &cluster_pl,
+            &clustered_lights_shader,
+            "cs_main",
+            "aether cluster lights pipeline",
+        );
+
+        let hiz_from_depth_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether hiz from depth pl"),
+            bind_group_layouts: &[Some(&hiz_from_depth_bgl)],
+            immediate_size: 0,
+        });
+        let hiz_from_depth_pipeline = create_compute_pipeline(
+            &device,
+            &hiz_from_depth_pl,
+            &hiz_build_shader,
+            "cs_from_depth",
+            "aether hiz from depth pipeline",
+        );
+
+        let hiz_downsample_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether hiz downsample pl"),
+            bind_group_layouts: &[Some(&hiz_downsample_bgl)],
+            immediate_size: 0,
+        });
+        let hiz_downsample_pipeline = create_compute_pipeline(
+            &device,
+            &hiz_downsample_pl,
+            &hiz_build_shader,
+            "cs_downsample",
+            "aether hiz downsample pipeline",
+        );
+
+        let gpu_cull_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether gpu cull pl"),
+            bind_group_layouts: &[
+                Some(&cull_frame_bgl),
+                Some(&meshlet_data_bgl),
+                Some(&cull_indirect_bgl),
+            ],
+            immediate_size: 0,
+        });
+        let gpu_cull_pipeline = create_compute_pipeline(
+            &device,
+            &gpu_cull_pl,
+            &gpu_cull_shader,
+            "cs_main",
+            "aether gpu cull pipeline",
+        );
+
+        let gbuffer_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether gbuffer pl"),
+            bind_group_layouts: &[
+                Some(&camera_bgl),
+                Some(&object_bgl),
+                Some(&texture_bgl),
+                Some(&bone_bgl),
+            ],
+            immediate_size: 0,
+        });
+        let gbuffer_pipeline = create_gbuffer_pipeline(
+            &device,
+            &gbuffer_pl,
+            &gbuffer_shader,
+            "fs_main",
+            &pbr_vertex_layout,
+            false,
+            "aether gbuffer pipeline",
+        );
+        let gbuffer_wireframe_pipeline = create_gbuffer_pipeline(
+            &device,
+            &gbuffer_pl,
+            &gbuffer_shader,
+            "fs_main",
+            &pbr_vertex_layout,
+            supports_polygon_line,
+            "aether gbuffer wireframe pipeline",
+        );
+
+        let deferred_lighting_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether deferred lighting pl"),
+            bind_group_layouts: &[Some(&pbr_frame_bgl), Some(&gbuffer_read_bgl)],
+            immediate_size: 0,
+        });
+        let deferred_lighting_pipeline = create_fullscreen_pipeline(
+            &device,
+            &deferred_lighting_pl,
+            &deferred_lighting_shader,
+            HDR_FORMAT,
+            None,
+            None,
+            "aether deferred lighting pipeline",
+        );
+
+        let meshlet_lit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether meshlet lit pl"),
+            bind_group_layouts: &[Some(&pbr_frame_bgl), Some(&object_bgl), Some(&texture_bgl)],
+            immediate_size: 0,
+        });
+        let meshlet_lit_pipeline = create_meshlet_forward_pipeline(
+            &device,
+            &meshlet_lit_pl,
+            &meshlet_shader,
+            &meshlet_vertex_layout,
+            HDR_FORMAT,
+            "aether meshlet lit pipeline",
+        );
+
+        let meshlet_gbuffer_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether meshlet gbuffer pl"),
+            bind_group_layouts: &[Some(&camera_bgl), Some(&object_bgl), Some(&texture_bgl)],
+            immediate_size: 0,
+        });
+        let meshlet_gbuffer_pipeline = create_gbuffer_pipeline(
+            &device,
+            &meshlet_gbuffer_pl,
+            &meshlet_shader,
+            "fs_gbuffer",
+            &meshlet_vertex_layout,
+            false,
+            "aether meshlet gbuffer pipeline",
+        );
+
+        let ssgi_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether ssgi_sdfgi pl"),
+            bind_group_layouts: &[Some(&ssgi_bgl)],
+            immediate_size: 0,
+        });
+        let ssgi_pipeline = create_fullscreen_pipeline(
+            &device,
+            &ssgi_pl,
+            &ssgi_shader,
+            HDR_FORMAT,
+            None,
+            None,
+            "aether ssgi_sdfgi pipeline",
+        );
+
+        let fog_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether volumetric fog pl"),
+            bind_group_layouts: &[Some(&fog_bgl)],
+            immediate_size: 0,
+        });
+        let fog_pipeline = create_fullscreen_pipeline(
+            &device,
+            &fog_pl,
+            &fog_shader,
+            HDR_FORMAT,
+            None,
+            None,
+            "aether volumetric fog pipeline",
+        );
+
+        let particles_sim_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether particles sim pl"),
+            bind_group_layouts: &[Some(&particles_sim_bgl)],
+            immediate_size: 0,
+        });
+        let particles_sim_pipeline = create_compute_pipeline(
+            &device,
+            &particles_sim_pl,
+            &particles_sim_shader,
+            "cs_main",
+            "aether particles sim pipeline",
+        );
+
+        let particles_render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether particles render pl"),
+            bind_group_layouts: &[Some(&camera_bgl), Some(&particles_render_bgl)],
+            immediate_size: 0,
+        });
+        let particles_additive_pipeline = create_particle_pipeline(
+            &device,
+            &particles_render_pl,
+            &particles_render_shader,
+            HDR_FORMAT,
+            true,
+            "aether particles additive pipeline",
+        );
+        let particles_alpha_pipeline = create_particle_pipeline(
+            &device,
+            &particles_render_pl,
+            &particles_render_shader,
+            HDR_FORMAT,
+            false,
+            "aether particles alpha pipeline",
+        );
+
+        // Pre-upload all 7 built-in procedural primitives (keeping CPU copies for lazy meshletization)
+        let mut primitive_cpu_meshes = HashMap::new();
         let mut primitive_meshes = HashMap::new();
         for kind in [
             PrimitiveKind::Cube,
@@ -1381,7 +2382,13 @@ impl ViewportRenderer {
         ] {
             let cpu = build_primitive(kind);
             primitive_meshes.insert(kind, upload_gpu_mesh(&device, &cpu, &format!("{kind:?}")));
+            primitive_cpu_meshes.insert(kind, cpu);
         }
+
+        let forward_aliasing_plan = RenderGraph::default_frame_graph()
+            .compile_aliasing_plan(&RenderGraph::default_transient_specs())?;
+        let deferred_aliasing_plan = RenderGraph::deferred_frame_graph()
+            .compile_aliasing_plan(&RenderGraph::deferred_transient_specs())?;
 
         Ok(Self {
             device,
@@ -1393,8 +2400,18 @@ impl ViewportRenderer {
             hdr_view,
             depth_texture,
             depth_view,
+            gbuf_albedo_texture,
+            gbuf_albedo_view,
+            gbuf_normal_texture,
+            gbuf_normal_view,
+            gbuf_emissive_texture,
+            gbuf_emissive_view,
             ssao_texture,
             ssao_view,
+            ssgi_texture,
+            ssgi_view,
+            fog_texture,
+            fog_view,
             bloom_a_texture,
             bloom_a_view,
             bloom_b_texture,
@@ -1408,9 +2425,11 @@ impl ViewportRenderer {
             _shadow_texture: shadow_texture,
             _shadow_array_view: shadow_array_view,
             shadow_cascade_views,
+            hiz,
             _ibl: ibl,
             linear_sampler,
             clamp_sampler,
+            shadow_sampler,
             white_texture,
             fallback_skin_buffer,
             fallback_skin_capacity,
@@ -1418,6 +2437,15 @@ impl ViewportRenderer {
             shadow_cascade_buffer,
             light_buffer,
             light2d_buffer,
+            cluster_params_buffer,
+            _cluster_counts_buffer: cluster_counts_buffer,
+            _cluster_indices_buffer: cluster_indices_buffer,
+            sdf_proxy_buffer,
+            hiz_params_buffer,
+            cull_params_buffer,
+            cull_params_capacity,
+            meshlet_indirect_buffer,
+            meshlet_indirect_capacity,
             bloom_blur_buffer,
             object_buffer,
             object_capacity,
@@ -1428,45 +2456,83 @@ impl ViewportRenderer {
             texture_bgl,
             object_bgl,
             bone_bgl,
+            gbuffer_read_bgl,
+            hiz_from_depth_bgl,
+            hiz_downsample_bgl,
+            cull_frame_bgl,
+            meshlet_data_bgl,
+            cull_indirect_bgl,
             ssao_bgl,
+            ssgi_bgl,
+            fog_bgl,
             bloom_extract_bgl,
             bloom_blur_bgl,
             tonemap_bgl,
+            particles_sim_bgl,
+            particles_render_bgl,
             camera_bg,
             shadow_cascade_bg,
             sprite_frame_bg,
             pbr_frame_bg,
+            cluster_bg,
+            gbuffer_read_bg,
+            cull_frame_bg,
+            cull_indirect_bg,
             object_bg,
             bone_bg,
             ssao_bg,
+            ssgi_bg,
+            fog_bg,
             bloom_extract_bg,
             bloom_h_bg,
             bloom_v_bg,
             tonemap_bg,
             pbr_pl,
             shadow_pipeline,
+            cluster_lights_pipeline,
+            hiz_from_depth_pipeline,
+            hiz_downsample_pipeline,
+            gpu_cull_pipeline,
             sky_pipeline,
+            sky_no_depth_pipeline,
             pbr_lit_pipeline,
             pbr_wireframe_pipeline,
+            gbuffer_pipeline,
+            gbuffer_wireframe_pipeline,
+            deferred_lighting_pipeline,
+            meshlet_lit_pipeline,
+            meshlet_gbuffer_pipeline,
             ssao_pipeline,
+            ssgi_pipeline,
+            fog_pipeline,
             grid_pipeline,
             sprite_pipeline,
             sprite_2d_pipeline,
+            particles_sim_pipeline,
+            particles_additive_pipeline,
+            particles_alpha_pipeline,
             bloom_extract_pipeline,
             bloom_blur_pipeline,
             tonemap_pipeline,
             picking_pipeline,
             picking_double_sided_pipeline,
+            primitive_cpu_meshes,
             primitive_meshes,
             asset_meshes: HashMap::new(),
             rigged_models: HashMap::new(),
+            meshlet_meshes: HashMap::new(),
             asset_textures: HashMap::new(),
             material_graph_hashes: HashMap::new(),
             material_graph_pipelines: HashMap::new(),
+            fx_systems: HashMap::new(),
+            particle_emitters: HashMap::new(),
             failed_mesh_paths: HashSet::new(),
             failed_rigged_paths: HashSet::new(),
             failed_texture_paths: HashSet::new(),
             failed_material_graphs: HashSet::new(),
+            failed_fx_paths: HashSet::new(),
+            forward_aliasing_plan,
+            deferred_aliasing_plan,
         })
     }
 
@@ -1478,6 +2544,12 @@ impl ViewportRenderer {
     /// Current viewport target dimensions `(width, height)`.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Registers an authored [`FxSystemAsset`] under `key` for GPU compute particle simulation.
+    pub fn register_fx_system(&mut self, key: &str, asset: &FxSystemAsset) {
+        self.fx_systems.insert(key.to_string(), asset.clone());
+        self.failed_fx_paths.remove(key);
     }
 
     /// Compiles, validates with `naga`, and caches a dynamic [`MaterialGraph`] PBR pipeline under `key`.
@@ -1590,6 +2662,30 @@ impl ViewportRenderer {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             "aether depth",
         );
+        let (gbuf_albedo_texture, gbuf_albedo_view) = create_color_target(
+            &self.device,
+            width,
+            height,
+            GBUFFER_ALBEDO_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether gbuf albedo_metal",
+        );
+        let (gbuf_normal_texture, gbuf_normal_view) = create_color_target(
+            &self.device,
+            width,
+            height,
+            GBUFFER_NORMAL_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether gbuf normal_rough",
+        );
+        let (gbuf_emissive_texture, gbuf_emissive_view) = create_color_target(
+            &self.device,
+            width,
+            height,
+            GBUFFER_EMISSIVE_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether gbuf emissive_flags",
+        );
         let (ssao_texture, ssao_view) = create_color_target(
             &self.device,
             half_w,
@@ -1597,6 +2693,22 @@ impl ViewportRenderer {
             SSAO_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             "aether ssao target",
+        );
+        let (ssgi_texture, ssgi_view) = create_color_target(
+            &self.device,
+            half_w,
+            half_h,
+            HDR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether ssgi_sdfgi target",
+        );
+        let (fog_texture, fog_view) = create_color_target(
+            &self.device,
+            half_w,
+            half_h,
+            HDR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            "aether volumetric fog target",
         );
         let (bloom_a_texture, bloom_a_view) = create_color_target(
             &self.device,
@@ -1639,14 +2751,56 @@ impl ViewportRenderer {
             wgpu::TextureUsages::RENDER_ATTACHMENT,
             "aether picking depth",
         );
+        let hiz = create_hiz_pyramid(
+            &self.device,
+            width,
+            height,
+            &depth_view,
+            &self.hiz_params_buffer,
+            &self.hiz_from_depth_bgl,
+            &self.hiz_downsample_bgl,
+        );
 
+        self.gbuffer_read_bg = create_gbuffer_read_bind_group(
+            &self.device,
+            &self.gbuffer_read_bgl,
+            &gbuf_albedo_view,
+            &gbuf_normal_view,
+            &gbuf_emissive_view,
+            &depth_view,
+        );
+        self.cull_frame_bg = create_cull_frame_bind_group(
+            &self.device,
+            &self.cull_frame_bgl,
+            &self.cull_params_buffer,
+            &hiz.full_view,
+        );
         self.ssao_bg =
             create_ssao_bind_group(&self.device, &self.ssao_bgl, &self.camera_buffer, &depth_view);
+        self.ssgi_bg = create_ssgi_bind_group(
+            &self.device,
+            &self.ssgi_bgl,
+            &self.camera_buffer,
+            &hdr_view,
+            &self.clamp_sampler,
+            &depth_view,
+            &self.sdf_proxy_buffer,
+        );
+        self.fog_bg = create_fog_bind_group(
+            &self.device,
+            &self.fog_bgl,
+            &self.camera_buffer,
+            &self.light_buffer,
+            &self._shadow_array_view,
+            &self.shadow_sampler,
+            &depth_view,
+        );
         self.bloom_extract_bg = create_bloom_extract_bind_group(
             &self.device,
             &self.bloom_extract_bgl,
             &hdr_view,
             &self.clamp_sampler,
+            &self.camera_buffer,
         );
         self.bloom_h_bg = create_bloom_blur_bind_group(
             &self.device,
@@ -1672,14 +2826,26 @@ impl ViewportRenderer {
             &self.clamp_sampler,
             &ssao_view,
             &bloom_a_view,
+            &ssgi_view,
+            &fog_view,
         );
 
         self.hdr_texture = hdr_texture;
         self.hdr_view = hdr_view;
         self.depth_texture = depth_texture;
         self.depth_view = depth_view;
+        self.gbuf_albedo_texture = gbuf_albedo_texture;
+        self.gbuf_albedo_view = gbuf_albedo_view;
+        self.gbuf_normal_texture = gbuf_normal_texture;
+        self.gbuf_normal_view = gbuf_normal_view;
+        self.gbuf_emissive_texture = gbuf_emissive_texture;
+        self.gbuf_emissive_view = gbuf_emissive_view;
         self.ssao_texture = ssao_texture;
         self.ssao_view = ssao_view;
+        self.ssgi_texture = ssgi_texture;
+        self.ssgi_view = ssgi_view;
+        self.fog_texture = fog_texture;
+        self.fog_view = fog_view;
         self.bloom_a_texture = bloom_a_texture;
         self.bloom_a_view = bloom_a_view;
         self.bloom_b_texture = bloom_b_texture;
@@ -1690,6 +2856,7 @@ impl ViewportRenderer {
         self.picking_view = picking_view;
         self.picking_depth_texture = picking_depth_texture;
         self.picking_depth_view = picking_depth_view;
+        self.hiz = hiz;
     }
 
     /// Texture format of [`Self::output_texture`] (`Rgba8UnormSrgb`).
@@ -1707,7 +2874,8 @@ impl ViewportRenderer {
         &self.output_view
     }
 
-    /// Executes the full Milestone 2 frame render graph for `scene` and returns per-frame telemetry.
+    /// Executes the full Milestone 3 Forward+ or Deferred frame render graph for `scene`
+    /// and returns per-frame telemetry.
     pub fn render_scene(
         &mut self,
         scene: &Scene,
@@ -1722,12 +2890,43 @@ impl ViewportRenderer {
 
         let aspect = self.width as f32 / self.height.max(1) as f32;
         let view = camera.view_matrix();
-        let view_proj = camera.proj_matrix(aspect) * view;
+        let proj = camera.proj_matrix(aspect);
+        let view_proj = proj * view;
         let inv_view_proj = view_proj.inverse();
+        let inv_proj = proj.inverse();
+        let frustum_planes = extract_frustum_planes(view_proj);
 
+        let pp_default = ResolvedPostProcess::default();
+        let eff_bloom_intensity = if (opts.post_process.bloom_intensity - pp_default.bloom_intensity).abs() > 1e-4 {
+            opts.post_process.bloom_intensity.max(0.0)
+        } else {
+            opts.bloom_intensity.max(0.0)
+        };
+        let eff_ssao_strength = if (opts.post_process.ssao_strength - pp_default.ssao_strength).abs() > 1e-4 {
+            opts.post_process.ssao_strength.clamp(0.0, 2.0)
+        } else {
+            opts.ssao_strength.clamp(0.0, 2.0)
+        };
+        let eff_gi_intensity = if !opts.enable_gi {
+            0.0
+        } else if (opts.post_process.ssgi_intensity - pp_default.ssgi_intensity).abs() > 1e-4 {
+            opts.post_process.ssgi_intensity.max(0.0)
+        } else {
+            opts.gi_intensity.max(0.0)
+        };
         let do_csm = !opts.mode_2d && has_shadow && opts.enable_csm;
-        let do_ssao = !opts.mode_2d && opts.enable_ssao && opts.ssao_strength > 0.0;
-        let do_bloom = !opts.mode_2d && opts.enable_bloom && opts.bloom_intensity > 0.0;
+        let do_ssao = !opts.mode_2d && opts.enable_ssao && eff_ssao_strength > 0.0;
+        let do_gi = !opts.mode_2d
+            && ((opts.enable_gi && eff_gi_intensity > 0.0)
+                || opts.shading_mode == ShadingMode::GlobalIllumination);
+        let do_fog = !opts.mode_2d
+            && opts.enable_volumetric_fog
+            && opts.post_process.fog_enabled
+            && opts.post_process.fog_density > 0.0;
+        let do_bloom = !opts.mode_2d && opts.enable_bloom && eff_bloom_intensity > 0.0;
+        let do_particles = !opts.mode_2d
+            && opts.enable_particles
+            && matches!(opts.shading_mode, ShadingMode::Lit | ShadingMode::Unlit);
 
         let (cascade_mats, cascade_splits) = if do_csm {
             compute_csm_matrices(camera, aspect, sun_dir)
@@ -1772,12 +2971,41 @@ impl ViewportRenderer {
                 opts.elapsed_time,
             ],
             post_params: [
-                opts.bloom_intensity.max(0.0),
-                opts.ssao_strength.clamp(0.0, 1.0),
+                eff_bloom_intensity,
+                eff_ssao_strength.clamp(0.0, 1.0),
                 if opts.debug_cascades { 1.0 } else { 0.0 },
                 if do_csm { 1.0 } else { 0.0 },
             ],
-            _pad: [0.0; 4],
+            m3_features: [
+                eff_gi_intensity,
+                if do_fog { 1.0 } else { 0.0 },
+                opts.post_process.bloom_threshold.max(0.05),
+                opts.post_process.exposure.max(0.01),
+            ],
+            fog_color_density: [
+                opts.post_process.fog_color[0],
+                opts.post_process.fog_color[1],
+                opts.post_process.fog_color[2],
+                opts.post_process.fog_density.max(0.0),
+            ],
+            fog_params: [
+                opts.post_process.fog_height_falloff.max(0.01),
+                opts.post_process.fog_scattering.clamp(0.0, 1.5),
+                opts.post_process.vignette_intensity.clamp(0.0, 1.0),
+                opts.post_process.chromatic_aberration.clamp(0.0, 0.05),
+            ],
+            grade_params: [
+                opts.post_process.saturation.max(0.0),
+                opts.post_process.contrast.max(0.0),
+                opts.post_process.temperature.clamp(-1.0, 1.0),
+                opts.post_process.tint.clamp(-1.0, 1.0),
+            ],
+            viewport_info: [
+                self.width as f32,
+                self.height as f32,
+                opts.shading_mode.as_u32() as f32,
+                opts.delta_time.clamp(0.0, 0.25),
+            ],
         };
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
@@ -1785,6 +3013,53 @@ impl ViewportRenderer {
             .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light_uniform));
         self.queue
             .write_buffer(&self.light2d_buffer, 0, bytemuck::bytes_of(&light2d_uniform));
+
+        // Upload clustered light assignment params.
+        let cluster_params = ClusterParamsUniform {
+            inv_proj: inv_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            near_far_dims: [
+                camera.near.max(0.01),
+                camera.far.max(camera.near.max(0.01) + 0.1),
+                16.0,
+                9.0,
+            ],
+            z_info: [24.0, light_uniform.header[0] as f32, 0.0, 0.0],
+        };
+        self.queue.write_buffer(
+            &self.cluster_params_buffer,
+            0,
+            bytemuck::bytes_of(&cluster_params),
+        );
+
+        let active_light_clusters = if opts.mode_2d {
+            0
+        } else {
+            let pos_types: Vec<[f32; 4]> = light_uniform.lights
+                [..light_uniform.header[0] as usize]
+                .iter()
+                .map(|l| l.pos_type)
+                .collect();
+            let dir_ranges: Vec<[f32; 4]> = light_uniform.lights
+                [..light_uniform.header[0] as usize]
+                .iter()
+                .map(|l| l.dir_range)
+                .collect();
+            count_active_light_clusters(
+                light_uniform.header[0] as usize,
+                &pos_types,
+                &dir_ranges,
+                view,
+                proj,
+                camera.near,
+                camera.far,
+            )
+        };
+
+        // Upload SDF proxy buffer for analytical SDFGI bounce.
+        let sdf_buf = build_sdf_proxies(&lists.meshes);
+        self.queue
+            .write_buffer(&self.sdf_proxy_buffer, 0, bytemuck::bytes_of(&sdf_buf));
 
         if do_csm {
             for (c_idx, mat) in cascade_mats.iter().enumerate() {
@@ -1813,7 +3088,6 @@ impl ViewportRenderer {
         // Ensure fallback rigid skin buffer covers the largest unskinned mesh vertex count.
         self.ensure_fallback_skin_capacity(lists.max_unskinned_vertices);
 
-        // Upload per-mesh dynamic uniform data.
         let line_flag = if opts.shading_mode == ShadingMode::Wireframe && self.supports_polygon_line
         {
             1u32
@@ -1825,7 +3099,118 @@ impl ViewportRenderer {
         } else {
             &lists.meshes[..]
         };
-        self.ensure_object_capacity(draw_meshes.len().max(1));
+
+        // Prepare virtualized meshlet batches for meshes requesting `use_meshlets == true`.
+        let mut meshlet_batches: Vec<MeshletDrawBatch> = Vec::new();
+        let mut meshlet_handled: HashSet<usize> = HashSet::new();
+        let mut meshlets_total = 0u32;
+        let mut meshlets_visible = 0u32;
+        let mut gpu_culled_instances = 0u32;
+        let mut total_indirect_args = 0usize;
+        let mut total_meshlet_obj_slots = 0usize;
+
+        if !opts.mode_2d {
+            let fov_y_rad = camera.fov_y_deg.clamp(1.0, 170.0).to_radians();
+            for (slot, item) in draw_meshes.iter().enumerate() {
+                if !item.use_meshlets || item.is_skinned || item.material_graph_key.is_some() {
+                    continue;
+                }
+                if !self.ensure_meshlet_mesh(&item.mesh_key) {
+                    continue;
+                }
+                let Some(gm) = self.meshlet_meshes.get(&item.mesh_key) else {
+                    continue;
+                };
+                if gm.cpu.lod_levels.is_empty() {
+                    continue;
+                }
+
+                let world_pos = item.model.w_axis.truncate();
+                let dist = (world_pos - camera.position).length();
+                let max_scale = item
+                    .model
+                    .x_axis
+                    .truncate()
+                    .length()
+                    .max(item.model.y_axis.truncate().length())
+                    .max(item.model.z_axis.truncate().length());
+                let lod_level = select_lod_level(
+                    &gm.cpu,
+                    max_scale,
+                    dist,
+                    fov_y_rad,
+                    self.height as f32,
+                    1.5,
+                );
+                let Some(lod_meta) = gm
+                    .cpu
+                    .lod_levels
+                    .iter()
+                    .find(|l| l.level == lod_level)
+                    .or_else(|| gm.cpu.lod_levels.last())
+                else {
+                    continue;
+                };
+
+                let lod_count = lod_meta.meshlet_range.len() as u32;
+                let visible = if opts.enable_gpu_culling {
+                    select_visible_meshlets(
+                        &gm.cpu,
+                        lod_meta.level,
+                        &frustum_planes,
+                        item.model,
+                        camera.position,
+                    )
+                } else {
+                    lod_meta.meshlet_range.clone().collect()
+                };
+
+                let vis_count = visible.len() as u32;
+                let culled = lod_count.saturating_sub(vis_count);
+                meshlets_total += lod_count;
+                meshlets_visible += vis_count;
+                gpu_culled_instances += culled;
+
+                let cluster_ids: Vec<u32> = gm.cpu.meshlets[lod_meta.meshlet_range.clone()]
+                    .iter()
+                    .map(|m| m.cluster_id)
+                    .collect();
+
+                let indirect_offset = total_indirect_args as u32;
+                let object_slot_base = (draw_meshes.len() + total_meshlet_obj_slots) as u32;
+                total_indirect_args += lod_count as usize;
+                total_meshlet_obj_slots += lod_count as usize;
+
+                meshlet_handled.insert(slot);
+                meshlet_batches.push(MeshletDrawBatch {
+                    regular_slot: slot,
+                    mesh_key: item.mesh_key.clone(),
+                    model: item.model,
+                    normal_matrix: item.normal_matrix,
+                    base_color: item.base_color,
+                    emissive: item.emissive,
+                    emissive_strength: item.emissive_strength,
+                    metallic: item.metallic,
+                    roughness: item.roughness,
+                    is_selected: item.is_selected,
+                    texture_path: item.texture_path.clone(),
+                    meshlet_start: lod_meta.meshlet_range.start as u32,
+                    meshlet_count: lod_count,
+                    lod_level: lod_meta.level,
+                    indirect_offset,
+                    object_slot_base,
+                    cluster_ids,
+                    triangles: lod_meta.triangle_count,
+                });
+            }
+        }
+
+        // Resize object, cull params, and indirect arg buffers as needed.
+        self.ensure_object_capacity((draw_meshes.len() + total_meshlet_obj_slots).max(1));
+        self.ensure_cull_capacity(meshlet_batches.len().max(1));
+        self.ensure_indirect_capacity(total_indirect_args.max(1));
+
+        // Upload regular per-mesh dynamic uniforms.
         for (slot, item) in draw_meshes.iter().enumerate() {
             let uniform = ObjectUniform {
                 model: item.model.to_cols_array_2d(),
@@ -1857,6 +3242,70 @@ impl ViewportRenderer {
                 bytemuck::bytes_of(&uniform),
             );
         }
+
+        // Upload per-meshlet uniforms and GPU cull parameters.
+        let use_prev_hiz =
+            self.hiz.valid && (camera.position - self.hiz.prev_cam_pos).length_squared() < 0.25;
+        let frustum_arr: [[f32; 4]; 6] = std::array::from_fn(|i| frustum_planes[i].to_array());
+        for (batch_idx, batch) in meshlet_batches.iter().enumerate() {
+            let cull_u = CullParamsUniform {
+                model: batch.model.to_cols_array_2d(),
+                normal_matrix: batch.normal_matrix.to_cols_array_2d(),
+                view_proj: view_proj.to_cols_array_2d(),
+                frustum_planes: frustum_arr,
+                camera_pos_hiz: [
+                    camera.position.x,
+                    camera.position.y,
+                    camera.position.z,
+                    if use_prev_hiz { 1.0 } else { 0.0 },
+                ],
+                counts: [
+                    batch.meshlet_start,
+                    batch.meshlet_count,
+                    batch.indirect_offset,
+                    if opts.enable_gpu_culling { 1 } else { 0 },
+                ],
+                hiz_info: [self.hiz.width as f32, self.hiz.height as f32, HIZ_MIPS as f32, 0.0],
+                _pad: [[0.0; 4]; 11],
+            };
+            self.queue.write_buffer(
+                &self.cull_params_buffer,
+                batch_idx as u64 * CULL_PARAMS_STRIDE,
+                bytemuck::bytes_of(&cull_u),
+            );
+
+            for (k, &cluster_id) in batch.cluster_ids.iter().enumerate() {
+                let obj_slot = batch.object_slot_base + k as u32;
+                let uniform = ObjectUniform {
+                    model: batch.model.to_cols_array_2d(),
+                    normal_matrix: batch.normal_matrix.to_cols_array_2d(),
+                    base_color: batch.base_color,
+                    emissive_strength: [
+                        batch.emissive[0],
+                        batch.emissive[1],
+                        batch.emissive[2],
+                        batch.emissive_strength,
+                    ],
+                    mat_params: [
+                        batch.metallic,
+                        batch.roughness,
+                        if batch.is_selected { 1.0 } else { 0.0 },
+                        batch.lod_level as f32 + 1.0,
+                    ],
+                    pick_info: [(batch.regular_slot as u32) + 1, line_flag, 0, cluster_id],
+                    _pad: [[0.0; 4]; 4],
+                };
+                self.queue.write_buffer(
+                    &self.object_buffer,
+                    obj_slot as u64 * OBJECT_STRIDE,
+                    bytemuck::bytes_of(&uniform),
+                );
+            }
+        }
+
+        // Prepare & step GPU compute particle emitters.
+        let (particle_keys, particle_sim_keys, active_particles) =
+            self.prepare_particles(scene, assets, opts.delta_time, do_particles);
 
         // Upload instanced sprite & tilemap quad data grouped into texture-contiguous batches.
         self.ensure_sprite_capacity(lists.sprites.len().max(1));
@@ -1901,6 +3350,11 @@ impl ViewportRenderer {
             );
         }
 
+        let aliasing_plan = match opts.render_path {
+            RenderPath::ForwardPlus => &self.forward_aliasing_plan,
+            RenderPath::Deferred => &self.deferred_aliasing_plan,
+        };
+
         let gpu_mesh_count = self.primitive_meshes.len()
             + self.asset_meshes.len()
             + self
@@ -1919,6 +3373,13 @@ impl ViewportRenderer {
             lights_2d: active_lights_2d,
             skinned_meshes: lists.skinned_entity_count,
             custom_material_pipelines: self.material_graph_pipelines.len() as u32,
+            meshlets_total,
+            meshlets_visible,
+            gpu_culled_instances,
+            active_particles,
+            active_light_clusters,
+            logical_transient_resources: aliasing_plan.logical_count as u32,
+            aliased_transient_slots: aliasing_plan.physical_slot_count as u32,
         };
 
         let mut encoder = self
@@ -1927,7 +3388,53 @@ impl ViewportRenderer {
                 label: Some("aether frame encoder"),
             });
 
-        // 1. 3-Cascade Shadow Map (CSM) pass.
+        // 1. Compute passes: Clustered Lights (64 lights -> 16x9x24), GPU Cull (meshlets), Particle Sim.
+        // Note: when !self.hiz.valid (frame 0 / post-resize), `use_prev_hiz` is false so gpu_cull skips
+        // Hi-Z sampling and step 9 builds the initial pyramid without racing over `hiz_params_buffer`.
+        if !opts.mode_2d {
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("aether clustered lights compute"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.cluster_lights_pipeline);
+                cpass.set_bind_group(0, &self.cluster_bg, &[]);
+                cpass.dispatch_workgroups(4, 3, 6);
+            }
+
+            if !meshlet_batches.is_empty() {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("aether gpu cull compute"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.gpu_cull_pipeline);
+                cpass.set_bind_group(2, &self.cull_indirect_bg, &[]);
+                for (batch_idx, batch) in meshlet_batches.iter().enumerate() {
+                    if let Some(gm) = self.meshlet_meshes.get(&batch.mesh_key) {
+                        let cull_offset = (batch_idx as u32) * (CULL_PARAMS_STRIDE as u32);
+                        cpass.set_bind_group(0, &self.cull_frame_bg, &[cull_offset]);
+                        cpass.set_bind_group(1, &gm.meshlet_data_bg, &[]);
+                        cpass.dispatch_workgroups(batch.meshlet_count.div_ceil(64), 1, 1);
+                    }
+                }
+            }
+
+            if !particle_sim_keys.is_empty() {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("aether particles sim compute"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.particles_sim_pipeline);
+                for key in &particle_sim_keys {
+                    if let Some(emitter) = self.particle_emitters.get(key) {
+                        cpass.set_bind_group(0, &emitter.sim_bg, &[]);
+                        cpass.dispatch_workgroups(emitter.max_particles.div_ceil(64), 1, 1);
+                    }
+                }
+            }
+        }
+
+        // 2. 3-Cascade Shadow Map (CSM) pass.
         if do_csm {
             for c_idx in 0..(SHADOW_CASCADES as usize) {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1974,10 +3481,10 @@ impl ViewportRenderer {
             }
         }
 
-        // 2-5. Sky -> PBR 3D (default + dynamic MaterialGraph pipelines) -> EditorGrid -> Sprite2D/Tilemap2D.
-        {
+        // 3. Geometry & Lighting (Forward+ OR Deferred PBR MRT -> Lighting -> Custom Shader Graphs).
+        if opts.mode_2d || opts.render_path == RenderPath::ForwardPlus {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("aether main hdr pass"),
+                label: Some("aether main forward+ hdr pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.hdr_view,
                     depth_slice: None,
@@ -2000,16 +3507,17 @@ impl ViewportRenderer {
                 multiview_mask: None,
             });
 
-            // 2. Sky / background pass.
             pass.set_pipeline(&self.sky_pipeline);
             pass.set_bind_group(0, &self.camera_bg, &[]);
             pass.draw(0..3, 0..1);
 
-            // 3. PBR 3D pass.
             if !opts.mode_2d && !draw_meshes.is_empty() {
                 let mut current_pipeline: Option<*const wgpu::RenderPipeline> = None;
                 pass.set_bind_group(0, &self.pbr_frame_bg, &[]);
                 for (slot, item) in draw_meshes.iter().enumerate() {
+                    if meshlet_handled.contains(&slot) {
+                        continue;
+                    }
                     let Some(gpu_mesh) = self.resolve_gpu_mesh(&item.mesh_key) else {
                         continue;
                     };
@@ -2053,17 +3561,47 @@ impl ViewportRenderer {
                     stats.draw_calls += 1;
                     stats.triangles += item.index_count / 3;
                 }
+
+                // Draw virtualized meshlet clusters via core WebGPU draw_indexed_indirect.
+                if !meshlet_batches.is_empty() {
+                    pass.set_pipeline(&self.meshlet_lit_pipeline);
+                    pass.set_bind_group(0, &self.pbr_frame_bg, &[]);
+                    for batch in &meshlet_batches {
+                        let Some(gm) = self.meshlet_meshes.get(&batch.mesh_key) else {
+                            continue;
+                        };
+                        let tex_bg = self.resolve_texture_bind_group(batch.texture_path.as_deref());
+                        pass.set_bind_group(2, tex_bg, &[]);
+                        pass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                        pass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        for k in 0..batch.meshlet_count {
+                            let dyn_offset = (batch.object_slot_base + k) * (OBJECT_STRIDE as u32);
+                            let ind_offset =
+                                (batch.indirect_offset + k) as u64 * INDIRECT_ARGS_STRIDE;
+                            pass.set_bind_group(1, &self.object_bg, &[dyn_offset]);
+                            pass.draw_indexed_indirect(&self.meshlet_indirect_buffer, ind_offset);
+                            stats.draw_calls += 1;
+                        }
+                        stats.triangles += batch.triangles;
+                    }
+                }
             }
 
-            // 4. Infinite editor ground grid (3D mode only).
-            if !opts.mode_2d && opts.show_grid {
+            // Aether FX HDR particle billboards (depth-tested, no depth write).
+            if do_particles && !particle_keys.is_empty() {
+                self.encode_particle_draws(&mut pass, &particle_keys, &mut stats);
+            }
+
+            // Infinite editor ground grid.
+            if !opts.mode_2d && opts.show_grid && opts.shading_mode != ShadingMode::GlobalIllumination
+            {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.set_bind_group(0, &self.camera_bg, &[]);
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
             }
 
-            // 5. Instanced Sprite2D & auto-tiled Tilemap2D pass.
+            // Instanced Sprite2D & auto-tiled Tilemap2D pass.
             if !sprite_batches.is_empty() {
                 let pipeline = if opts.mode_2d {
                     &self.sprite_2d_pipeline
@@ -2081,9 +3619,237 @@ impl ViewportRenderer {
                     stats.triangles += batch.count * 2;
                 }
             }
+        } else {
+            // DEFERRED PBR PATH:
+            // 3a. MRT G-Buffer pass (opaque non-matgraph meshes + meshlet indirect draws).
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("aether deferred gbuffer pass"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.gbuf_albedo_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.gbuf_normal_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.gbuf_emissive_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                let gb_pipe = if opts.shading_mode == ShadingMode::Wireframe {
+                    &self.gbuffer_wireframe_pipeline
+                } else {
+                    &self.gbuffer_pipeline
+                };
+                pass.set_pipeline(gb_pipe);
+                pass.set_bind_group(0, &self.camera_bg, &[]);
+                for (slot, item) in draw_meshes.iter().enumerate() {
+                    if meshlet_handled.contains(&slot) || item.material_graph_key.is_some() {
+                        continue;
+                    }
+                    let Some(gpu_mesh) = self.resolve_gpu_mesh(&item.mesh_key) else {
+                        continue;
+                    };
+                    let tex_bg = self.resolve_texture_bind_group(item.texture_path.as_deref());
+                    let dyn_offset = (slot as u32) * (OBJECT_STRIDE as u32);
+                    let bone_offset = item.bone_slot * (BONE_PALETTE_STRIDE as u32);
+                    let skin_buf = gpu_mesh
+                        .skin_buffer
+                        .as_ref()
+                        .unwrap_or(&self.fallback_skin_buffer);
+                    pass.set_bind_group(1, &self.object_bg, &[dyn_offset]);
+                    pass.set_bind_group(2, tex_bg, &[]);
+                    pass.set_bind_group(3, &self.bone_bg, &[bone_offset]);
+                    pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, skin_buf.slice(..));
+                    pass.set_index_buffer(
+                        gpu_mesh.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
+                    stats.draw_calls += 1;
+                    stats.triangles += item.index_count / 3;
+                }
+
+                if !meshlet_batches.is_empty() {
+                    pass.set_pipeline(&self.meshlet_gbuffer_pipeline);
+                    pass.set_bind_group(0, &self.camera_bg, &[]);
+                    for batch in &meshlet_batches {
+                        let Some(gm) = self.meshlet_meshes.get(&batch.mesh_key) else {
+                            continue;
+                        };
+                        let tex_bg = self.resolve_texture_bind_group(batch.texture_path.as_deref());
+                        pass.set_bind_group(2, tex_bg, &[]);
+                        pass.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                        pass.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        for k in 0..batch.meshlet_count {
+                            let dyn_offset = (batch.object_slot_base + k) * (OBJECT_STRIDE as u32);
+                            let ind_offset =
+                                (batch.indirect_offset + k) as u64 * INDIRECT_ARGS_STRIDE;
+                            pass.set_bind_group(1, &self.object_bg, &[dyn_offset]);
+                            pass.draw_indexed_indirect(&self.meshlet_indirect_buffer, ind_offset);
+                            stats.draw_calls += 1;
+                        }
+                        stats.triangles += batch.triangles;
+                    }
+                }
+            }
+
+            // 3b. Sky + Fullscreen Deferred Lighting pass (no depth attachment so depth_tex can be read).
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("aether deferred sky and lighting pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.sky_no_depth_pipeline);
+                pass.set_bind_group(0, &self.camera_bg, &[]);
+                pass.draw(0..3, 0..1);
+
+                pass.set_pipeline(&self.deferred_lighting_pipeline);
+                pass.set_bind_group(0, &self.pbr_frame_bg, &[]);
+                pass.set_bind_group(1, &self.gbuffer_read_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // 3c. Forward overlay: custom .matgraph.ron meshes + particles + grid + sprites.
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("aether deferred forward overlay pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                let mut current_pipeline: Option<*const wgpu::RenderPipeline> = None;
+                for (slot, item) in draw_meshes.iter().enumerate() {
+                    let Some(key) = &item.material_graph_key else {
+                        continue;
+                    };
+                    let Some(gpu_mesh) = self.resolve_gpu_mesh(&item.mesh_key) else {
+                        continue;
+                    };
+                    let pipeline = self
+                        .material_graph_hashes
+                        .get(key)
+                        .and_then(|hash| {
+                            self.material_graph_pipelines
+                                .get(&(key.clone(), *hash))
+                        })
+                        .unwrap_or(&self.pbr_lit_pipeline);
+                    let p_ptr = pipeline as *const wgpu::RenderPipeline;
+                    if current_pipeline != Some(p_ptr) {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &self.pbr_frame_bg, &[]);
+                        current_pipeline = Some(p_ptr);
+                    }
+                    let tex_bg = self.resolve_texture_bind_group(item.texture_path.as_deref());
+                    let dyn_offset = (slot as u32) * (OBJECT_STRIDE as u32);
+                    let bone_offset = item.bone_slot * (BONE_PALETTE_STRIDE as u32);
+                    let skin_buf = gpu_mesh
+                        .skin_buffer
+                        .as_ref()
+                        .unwrap_or(&self.fallback_skin_buffer);
+                    pass.set_bind_group(1, &self.object_bg, &[dyn_offset]);
+                    pass.set_bind_group(2, tex_bg, &[]);
+                    pass.set_bind_group(3, &self.bone_bg, &[bone_offset]);
+                    pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, skin_buf.slice(..));
+                    pass.set_index_buffer(
+                        gpu_mesh.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
+                    stats.draw_calls += 1;
+                    stats.triangles += item.index_count / 3;
+                }
+
+                if do_particles && !particle_keys.is_empty() {
+                    self.encode_particle_draws(&mut pass, &particle_keys, &mut stats);
+                }
+
+                if opts.show_grid && opts.shading_mode != ShadingMode::GlobalIllumination {
+                    pass.set_pipeline(&self.grid_pipeline);
+                    pass.set_bind_group(0, &self.camera_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                    stats.draw_calls += 1;
+                }
+
+                if !sprite_batches.is_empty() {
+                    pass.set_pipeline(&self.sprite_pipeline);
+                    pass.set_bind_group(0, &self.sprite_frame_bg, &[]);
+                    pass.set_vertex_buffer(0, self.sprite_buffer.slice(..));
+                    for batch in &sprite_batches {
+                        let tex_bg = self.resolve_texture_bind_group(batch.texture_path.as_deref());
+                        pass.set_bind_group(1, tex_bg, &[]);
+                        pass.draw(0..6, batch.start..(batch.start + batch.count));
+                        stats.draw_calls += 1;
+                        stats.triangles += batch.count * 2;
+                    }
+                }
+            }
         }
 
-        // 6. Depth-based half-res SSAO pass (3D mode only).
+        // 4. Depth-based half-res SSAO pass (3D mode only).
         if do_ssao {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aether ssao pass"),
@@ -2103,6 +3869,57 @@ impl ViewportRenderer {
             });
             pass.set_pipeline(&self.ssao_pipeline);
             pass.set_bind_group(0, &self.ssao_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 5. Half-res SSGI + Analytical SDFGI pass.
+        if do_gi {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aether ssgi_sdfgi pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.ssgi_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ssgi_pipeline);
+            pass.set_bind_group(0, &self.ssgi_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 6. Half-res 24-step CSM Volumetric Fog pass.
+        if do_fog {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aether volumetric fog pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.fog_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.fog_pipeline);
+            pass.set_bind_group(0, &self.fog_bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
@@ -2173,7 +3990,7 @@ impl ViewportRenderer {
             }
         }
 
-        // 8. Post-process tonemap pass (SSAO + Bloom + ACES -> Rgba8UnormSrgb).
+        // 8. Post-process tonemap pass (SSAO + GI + Fog + Bloom + Volume Grading + ACES -> Rgba8UnormSrgb).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aether tonemap pass"),
@@ -2194,6 +4011,13 @@ impl ViewportRenderer {
             pass.set_pipeline(&self.tonemap_pipeline);
             pass.set_bind_group(0, &self.tonemap_bg, &[]);
             pass.draw(0..3, 0..1);
+        }
+
+        // 9. Update 5-mip Hi-Z pyramid from scene depth for the next frame's occlusion culling.
+        if !opts.mode_2d {
+            self.encode_hiz_build(&mut encoder, false);
+            self.hiz.valid = true;
+            self.hiz.prev_cam_pos = camera.position;
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -2242,7 +4066,11 @@ impl ViewportRenderer {
             sun_dir: [0.0, 1.0, 0.0, 0.0],
             features: [0.0; 4],
             post_params: [0.0; 4],
-            _pad: [0.0; 4],
+            m3_features: [0.0; 4],
+            fog_color_density: [0.0; 4],
+            fog_params: [0.0; 4],
+            grade_params: [1.0, 1.0, 0.0, 0.0],
+            viewport_info: [self.width as f32, self.height as f32, 0.0, 0.0],
         };
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
@@ -2613,6 +4441,13 @@ impl ViewportRenderer {
                                     )
                                 };
 
+                            let (aabb_min, aabb_max) = self
+                                .rigged_models
+                                .get(path)
+                                .and_then(|r| r.cpu.meshes.get(part_idx))
+                                .map(|(_, m)| (m.aabb.min, m.aabb.max))
+                                .unwrap_or((Vec3::splat(-0.5), Vec3::splat(0.5)));
+
                             meshes.push(DrawMeshItem {
                                 entity,
                                 mesh_key: MeshKey::RiggedPart {
@@ -2632,30 +4467,44 @@ impl ViewportRenderer {
                                 material_graph_key: material_graph_key.clone(),
                                 bone_slot,
                                 is_skinned: has_bones && has_skin,
+                                use_meshlets: mr.use_meshlets,
                                 index_count,
+                                aabb_min,
+                                aabb_max,
                             });
                         }
                         continue;
                     }
                 }
 
-                let (mesh_key, index_count, vertex_count, has_skin) = match &mr.mesh {
-                    MeshSource::Primitive(kind) => {
-                        let (ic, vc) = self
-                            .primitive_meshes
-                            .get(kind)
-                            .map(|m| (m.index_count, m.vertex_count))
-                            .unwrap_or((0, 0));
-                        (MeshKey::Primitive(*kind), ic, vc, false)
-                    }
-                    MeshSource::Asset(path) => {
-                        if let Some((ic, vc, skin)) = self.ensure_asset_mesh(path, assets) {
-                            (MeshKey::Asset(path.clone()), ic, vc, skin)
-                        } else {
-                            continue;
+                let (mesh_key, index_count, vertex_count, has_skin, aabb_min, aabb_max) =
+                    match &mr.mesh {
+                        MeshSource::Primitive(kind) => {
+                            let (ic, vc) = self
+                                .primitive_meshes
+                                .get(kind)
+                                .map(|m| (m.index_count, m.vertex_count))
+                                .unwrap_or((0, 0));
+                            let (min_b, max_b) = self
+                                .primitive_cpu_meshes
+                                .get(kind)
+                                .map(|m| (m.aabb.min, m.aabb.max))
+                                .unwrap_or((Vec3::splat(-0.5), Vec3::splat(0.5)));
+                            (MeshKey::Primitive(*kind), ic, vc, false, min_b, max_b)
                         }
-                    }
-                };
+                        MeshSource::Asset(path) => {
+                            if let Some((ic, vc, skin)) = self.ensure_asset_mesh(path, assets) {
+                                let (min_b, max_b) = self
+                                    .asset_meshes
+                                    .get(path)
+                                    .map(|e| (e.cpu.aabb.min, e.cpu.aabb.max))
+                                    .unwrap_or((Vec3::splat(-0.5), Vec3::splat(0.5)));
+                                (MeshKey::Asset(path.clone()), ic, vc, skin, min_b, max_b)
+                            } else {
+                                continue;
+                            }
+                        }
+                    };
                 if index_count == 0 {
                     continue;
                 }
@@ -2682,7 +4531,10 @@ impl ViewportRenderer {
                     material_graph_key,
                     bone_slot,
                     is_skinned: has_bones && has_skin,
+                    use_meshlets: mr.use_meshlets,
                     index_count,
+                    aabb_min,
+                    aabb_max,
                 });
             }
         }
@@ -3039,6 +4891,421 @@ impl ViewportRenderer {
             mapped_at_creation: false,
         });
         self.sprite_capacity = next_cap;
+    }
+
+    fn ensure_cull_capacity(&mut self, needed: usize) {
+        if needed <= self.cull_params_capacity {
+            return;
+        }
+        let next_cap = needed.next_power_of_two().max(self.cull_params_capacity * 2);
+        self.cull_params_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether cull params ring"),
+            size: next_cap as u64 * CULL_PARAMS_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.cull_frame_bg = create_cull_frame_bind_group(
+            &self.device,
+            &self.cull_frame_bgl,
+            &self.cull_params_buffer,
+            &self.hiz.full_view,
+        );
+        self.cull_params_capacity = next_cap;
+    }
+
+    fn ensure_indirect_capacity(&mut self, needed: usize) {
+        if needed <= self.meshlet_indirect_capacity {
+            return;
+        }
+        let next_cap = needed
+            .next_power_of_two()
+            .max(self.meshlet_indirect_capacity * 2);
+        self.meshlet_indirect_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether meshlet indirect args"),
+            size: next_cap as u64 * INDIRECT_ARGS_STRIDE,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | if cfg!(test) {
+                    wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
+            mapped_at_creation: false,
+        });
+        self.cull_indirect_bg = create_cull_indirect_bind_group(
+            &self.device,
+            &self.cull_indirect_bgl,
+            &self.meshlet_indirect_buffer,
+        );
+        self.meshlet_indirect_capacity = next_cap;
+    }
+
+    fn ensure_meshlet_mesh(&mut self, key: &MeshKey) -> bool {
+        if self.meshlet_meshes.contains_key(key) {
+            return true;
+        }
+        let cpu_src: Option<MeshData> = match key {
+            MeshKey::Primitive(kind) => self.primitive_cpu_meshes.get(kind).cloned(),
+            MeshKey::Asset(path) => self.asset_meshes.get(path).map(|e| (*e.cpu).clone()),
+            MeshKey::RiggedPart { path, part_index } => self
+                .rigged_models
+                .get(path)
+                .and_then(|r| r.cpu.meshes.get(*part_index))
+                .map(|(_, m)| m.clone()),
+        };
+        let Some(mesh_data) = cpu_src else {
+            return false;
+        };
+        let meshlet_mesh = match build_meshlet_mesh(&mesh_data, &MeshletBuildConfig::default()) {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!("Failed to build meshlets for {key:?}: {err}");
+                return false;
+            }
+        };
+
+        let vertex_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("aether meshlet vb"),
+                contents: bytemuck::cast_slice(&meshlet_mesh.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let index_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("aether meshlet ib"),
+                contents: bytemuck::cast_slice(&meshlet_mesh.meshlet_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+        let meshlets_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("aether meshlet descriptors"),
+                contents: bytemuck::cast_slice(&meshlet_mesh.meshlets),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let bounds_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("aether meshlet bounds"),
+                contents: bytemuck::cast_slice(&meshlet_mesh.bounds),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let meshlet_data_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aether meshlet data bg"),
+            layout: &self.meshlet_data_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: meshlets_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bounds_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        self.meshlet_meshes.insert(
+            key.clone(),
+            GpuMeshletMesh {
+                cpu: meshlet_mesh,
+                vertex_buffer,
+                index_buffer,
+                _meshlets_buffer: meshlets_buffer,
+                _bounds_buffer: bounds_buffer,
+                meshlet_data_bg,
+            },
+        );
+        true
+    }
+
+    fn resolve_fx_asset(
+        &mut self,
+        emitter: &ParticleEmitterComponent,
+        assets: &AssetServer,
+    ) -> Option<(String, FxSystemAsset)> {
+        if !emitter.asset_path.is_empty() {
+            if let Some(asset) = self.fx_systems.get(&emitter.asset_path) {
+                return Some((emitter.asset_path.clone(), asset.clone()));
+            }
+            if !self.failed_fx_paths.contains(&emitter.asset_path) {
+                let resolved = assets.resolve_path(&emitter.asset_path);
+                match FxSystemAsset::load_ron(&resolved) {
+                    Ok(asset) => {
+                        self.fx_systems
+                            .insert(emitter.asset_path.clone(), asset.clone());
+                        return Some((emitter.asset_path.clone(), asset));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to load FX asset '{}' ({}): {err}",
+                            emitter.asset_path,
+                            resolved.display()
+                        );
+                        self.failed_fx_paths.insert(emitter.asset_path.clone());
+                    }
+                }
+            }
+        }
+        if let Some(preset_name) = &emitter.preset_fallback {
+            if let Some(preset) = FxSystemAsset::preset_by_name(preset_name) {
+                let key = format!("preset::{preset_name}");
+                return Some((key, preset));
+            }
+        }
+        None
+    }
+
+    fn prepare_particles(
+        &mut self,
+        scene: &Scene,
+        assets: &AssetServer,
+        delta_time: f32,
+        enabled: bool,
+    ) -> (Vec<u64>, Vec<u64>, u32) {
+        if !enabled {
+            return (Vec::new(), Vec::new(), 0);
+        }
+
+        let dt = delta_time.clamp(0.0, 0.25);
+        let mut draw_keys = Vec::new();
+        let mut sim_keys = Vec::new();
+        let mut seen = HashSet::new();
+        let mut total_active = 0u32;
+
+        // Collect emitter metadata first so we can mutably borrow self for caching.
+        let mut entries = Vec::new();
+        for (entity, gt, em, active) in scene
+            .world
+            .query::<(
+                hecs::Entity,
+                &GlobalTransform,
+                &ParticleEmitterComponent,
+                Option<&Active>,
+            )>()
+            .iter()
+        {
+            if active.is_some_and(|a| !a.0) {
+                continue;
+            }
+            entries.push((entity.to_bits().get(), gt.0.w_axis.truncate(), em.clone()));
+        }
+
+        for (key, pos, em) in entries {
+            let Some((asset_key, asset)) = self.resolve_fx_asset(&em, assets) else {
+                continue;
+            };
+            let max_particles = asset.max_particles.clamp(1, aether_fx::MAX_PARTICLES_PER_EMITTER);
+            seen.insert(key);
+
+            let needs_init = match self.particle_emitters.get(&key) {
+                Some(existing) => {
+                    existing.asset_key != asset_key
+                        || existing.max_particles != max_particles
+                        || existing.seed != em.seed
+                }
+                None => true,
+            };
+            if needs_init {
+                let initial = init_particles_cpu(max_particles, em.seed);
+                let particle_buffer =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("aether fx particle buffer"),
+                            contents: bytemuck::cast_slice(&initial),
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        });
+                let params_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("aether fx emitter params"),
+                    size: std::mem::size_of::<GpuEmitterParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let sim_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("aether fx sim bg"),
+                    layout: &self.particles_sim_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: params_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: particle_buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+                let render_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("aether fx render bg"),
+                    layout: &self.particles_render_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: params_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: particle_buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+                self.particle_emitters.insert(
+                    key,
+                    GpuParticleEmitter {
+                        asset_key,
+                        max_particles,
+                        blend_mode: asset.blend_mode,
+                        elapsed: 0.0,
+                        seed: em.seed,
+                        cpu_mirror: initial,
+                        _particle_buffer: particle_buffer,
+                        params_buffer,
+                        sim_bg,
+                        render_bg,
+                        active_count: 0,
+                    },
+                );
+            }
+
+            if let Some(state) = self.particle_emitters.get_mut(&key) {
+                state.blend_mode = asset.blend_mode;
+                let step_dt = if em.playing { dt } else { 0.0 };
+                if em.playing && step_dt > 0.0 {
+                    state.elapsed += step_dt;
+                    let params = asset.compile_gpu_params(
+                        pos,
+                        step_dt,
+                        state.elapsed,
+                        em.seed,
+                        em.intensity_scale,
+                    );
+                    self.queue
+                        .write_buffer(&state.params_buffer, 0, bytemuck::bytes_of(&params));
+                    step_particles_cpu(&mut state.cpu_mirror, &params);
+                    state.active_count = state
+                        .cpu_mirror
+                        .iter()
+                        .filter(|p| p.is_alive())
+                        .count() as u32;
+                    sim_keys.push(key);
+                } else {
+                    let params = asset.compile_gpu_params(
+                        pos,
+                        0.0,
+                        state.elapsed,
+                        em.seed,
+                        em.intensity_scale,
+                    );
+                    self.queue
+                        .write_buffer(&state.params_buffer, 0, bytemuck::bytes_of(&params));
+                }
+                total_active += state.active_count;
+                draw_keys.push(key);
+            }
+        }
+
+        // Remove stale emitters no longer present in the active scene.
+        self.particle_emitters.retain(|k, _| seen.contains(k));
+        (draw_keys, sim_keys, total_active)
+    }
+
+    fn encode_particle_draws<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        keys: &[u64],
+        stats: &mut RenderStats,
+    ) {
+        pass.set_bind_group(0, &self.camera_bg, &[]);
+        for &key in keys {
+            let Some(emitter) = self.particle_emitters.get(&key) else {
+                continue;
+            };
+            let pipeline = match emitter.blend_mode {
+                FxBlendMode::Additive => &self.particles_additive_pipeline,
+                FxBlendMode::AlphaBlend => &self.particles_alpha_pipeline,
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, &emitter.render_bg, &[]);
+            pass.draw(0..(emitter.max_particles * 6), 0..1);
+            stats.draw_calls += 1;
+            stats.triangles += emitter.active_count * 2;
+        }
+    }
+
+    fn encode_hiz_build(&self, encoder: &mut wgpu::CommandEncoder, clear: bool) {
+        let params =
+            create_hiz_dispatch_params(self.hiz.width, self.hiz.height, self.width, self.height, clear);
+        for (mip, p) in params.iter().enumerate() {
+            self.queue.write_buffer(
+                &self.hiz_params_buffer,
+                mip as u64 * HIZ_PARAMS_STRIDE,
+                bytemuck::bytes_of(p),
+            );
+        }
+
+        // Separate compute pass per mip guarantees no intra-pass storage/sampled resource aliasing.
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("aether hiz mip0"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.hiz_from_depth_pipeline);
+            cpass.set_bind_group(0, &self.hiz.from_depth_bgs, &[0]);
+            cpass.dispatch_workgroups(params[0].info[0].div_ceil(8), params[0].info[1].div_ceil(8), 1);
+        }
+        for mip in 1..HIZ_MIPS as usize {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("aether hiz downsample"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.hiz_downsample_pipeline);
+            cpass.set_bind_group(
+                0,
+                &self.hiz.downsample_bgs[mip - 1],
+                &[(mip as u32) * (HIZ_PARAMS_STRIDE as u32)],
+            );
+            cpass.dispatch_workgroups(
+                params[mip].info[0].div_ceil(8),
+                params[mip].info[1].div_ceil(8),
+                1,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_readback_indirect_args(&self, count: usize) -> Vec<[u32; 5]> {
+        let size = (count as u64) * INDIRECT_ARGS_STRIDE;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("diag indirect staging"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(&self.meshlet_indirect_buffer, 0, &staging, 0, size);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let out: Vec<[u32; 5]> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        staging.unmap();
+        out
     }
 }
 
@@ -3554,11 +5821,224 @@ fn create_ssao_bind_group(
     })
 }
 
+fn build_sdf_proxies(meshes: &[DrawMeshItem]) -> SdfProxyBuffer {
+    let mut candidates: Vec<(f32, GpuSdfProxy)> = Vec::with_capacity(meshes.len());
+    for item in meshes {
+        let em_mag = item.emissive[0].max(item.emissive[1]).max(item.emissive[2])
+            * item.emissive_strength.max(0.0);
+        let center_local = (item.aabb_min + item.aabb_max) * 0.5;
+        let half_local = (item.aabb_max - item.aabb_min) * 0.5;
+        let scale = Vec3::new(
+            item.model.x_axis.truncate().length(),
+            item.model.y_axis.truncate().length(),
+            item.model.z_axis.truncate().length(),
+        )
+        .abs();
+        let half_world = (half_local * scale).max(Vec3::splat(0.05));
+        let max_extent = half_world.x.max(half_world.y).max(half_world.z);
+        // Skip very flat huge floors unless emissive so SDFGI concentrates bounce on hero props.
+        if em_mag < 0.05 && max_extent > 8.0 && half_world.y < 0.25 {
+            continue;
+        }
+        let world_center = item.model.transform_point3(center_local);
+        let radius = half_world.length().max(0.1);
+        let is_box = matches!(item.mesh_key, MeshKey::Primitive(PrimitiveKind::Cube));
+        let bounce_rgb = [
+            (item.base_color[0] * 0.55 + item.emissive[0] * item.emissive_strength).min(8.0),
+            (item.base_color[1] * 0.55 + item.emissive[1] * item.emissive_strength).min(8.0),
+            (item.base_color[2] * 0.55 + item.emissive[2] * item.emissive_strength).min(8.0),
+        ];
+        let color_sat = (bounce_rgb[0].max(bounce_rgb[1]).max(bounce_rgb[2])
+            - bounce_rgb[0].min(bounce_rgb[1]).min(bounce_rgb[2]))
+        .max(0.0);
+        let priority = em_mag * 10.0 + color_sat * 2.0 + (1.0 / (1.0 + max_extent * 0.2));
+        let intensity = (0.35 + em_mag * 0.35).clamp(0.1, 3.0);
+
+        candidates.push((
+            priority,
+            GpuSdfProxy {
+                center_radius: [world_center.x, world_center.y, world_center.z, radius],
+                extents_kind: [
+                    half_world.x,
+                    half_world.y,
+                    half_world.z,
+                    if is_box { 1.0 } else { 0.0 },
+                ],
+                color_emissive: [bounce_rgb[0], bounce_rgb[1], bounce_rgb[2], intensity],
+            },
+        ));
+    }
+
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut buf = SdfProxyBuffer {
+        header: [0; 4],
+        proxies: [GpuSdfProxy {
+            center_radius: [0.0; 4],
+            extents_kind: [0.0; 4],
+            color_emissive: [0.0; 4],
+        }; MAX_SDF_PROXIES],
+    };
+    let count = candidates.len().min(MAX_SDF_PROXIES);
+    for (i, (_, proxy)) in candidates.into_iter().take(count).enumerate() {
+        buf.proxies[i] = proxy;
+    }
+    buf.header[0] = count as u32;
+    buf
+}
+
+fn create_gbuffer_read_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    albedo_view: &wgpu::TextureView,
+    normal_view: &wgpu::TextureView,
+    emissive_view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aether gbuffer read bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(albedo_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(normal_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(emissive_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+        ],
+    })
+}
+
+fn create_cull_frame_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    cull_params_buffer: &wgpu::Buffer,
+    hiz_full_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aether cull frame bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: cull_params_buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(CULL_PARAMS_STRIDE),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(hiz_full_view),
+            },
+        ],
+    })
+}
+
+fn create_cull_indirect_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    indirect_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aether cull indirect bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: indirect_buffer.as_entire_binding(),
+        }],
+    })
+}
+
+fn create_ssgi_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    camera_buffer: &wgpu::Buffer,
+    hdr_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    depth_view: &wgpu::TextureView,
+    sdf_proxy_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aether ssgi_sdfgi bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: sdf_proxy_buffer.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn create_fog_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    camera_buffer: &wgpu::Buffer,
+    light_buffer: &wgpu::Buffer,
+    shadow_array_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    depth_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aether volumetric fog bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: light_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(shadow_array_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+        ],
+    })
+}
+
 fn create_bloom_extract_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     hdr_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    camera_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("aether bloom extract bg"),
@@ -3571,6 +6051,10 @@ fn create_bloom_extract_bind_group(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: camera_buffer.as_entire_binding(),
             },
         ],
     })
@@ -3608,6 +6092,7 @@ fn create_bloom_blur_bind_group(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_tonemap_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -3616,6 +6101,8 @@ fn create_tonemap_bind_group(
     sampler: &wgpu::Sampler,
     ssao_view: &wgpu::TextureView,
     bloom_view: &wgpu::TextureView,
+    ssgi_view: &wgpu::TextureView,
+    fog_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("aether tonemap bg"),
@@ -3640,6 +6127,14 @@ fn create_tonemap_bind_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(bloom_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(ssgi_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(fog_view),
             },
         ],
     })

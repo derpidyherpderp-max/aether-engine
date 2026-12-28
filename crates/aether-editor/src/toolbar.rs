@@ -1,6 +1,6 @@
 //! Top menu bar and centered PIE transport + viewport tool toolbar.
 
-use aether_render::ShadingMode;
+use aether_render::{RenderPath, ShadingMode};
 use egui::{Button, Color32, ComboBox, CornerRadius, MenuBar, RichText, Stroke};
 
 use crate::dock::LayoutPreset;
@@ -140,6 +140,19 @@ pub fn show_menu_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
                 app.spawn_skinned_biped();
                 ui.close();
             }
+            ui.separator();
+            if ui.button("Post-Process Volume").clicked() {
+                app.spawn_post_process_volume();
+                ui.close();
+            }
+            if ui.button("Virtual Camera").clicked() {
+                app.spawn_virtual_camera();
+                ui.close();
+            }
+            if ui.button("FX Emitter").clicked() {
+                app.spawn_fx_emitter();
+                ui.close();
+            }
         });
 
         // Right-aligned scene name & status toast
@@ -248,7 +261,7 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
         // Centered PIE Transport Controls
         let avail = ui.available_width();
         let transport_w = 228.0;
-        let pad_left = ((avail - transport_w) * 0.5 - 120.0).max(16.0);
+        let pad_left = ((avail - transport_w) * 0.5 - 180.0).max(8.0);
         ui.add_space(pad_left);
 
         let is_playing = app.play_state == PlayState::Playing;
@@ -336,7 +349,7 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.pie_stop();
         }
 
-        // Right group: FX popover + Shading mode + Grid toggle
+        // Right group: FX popover + Render Path toggle + Shading mode + Grid toggle
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let grid_btn = Button::new(
                 RichText::new("Grid")
@@ -357,9 +370,11 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
                 ShadingMode::Wireframe => "Wireframe",
                 ShadingMode::Unlit => "Unlit",
                 ShadingMode::Normals => "Normals",
+                ShadingMode::Meshlets => "Meshlets",
+                ShadingMode::GlobalIllumination => "GI",
             };
             ComboBox::from_id_salt("shading_mode_combo")
-                .width(88.0)
+                .width(92.0)
                 .selected_text(shading_label)
                 .show_ui(ui, |ui| {
                     for (mode, label) in [
@@ -367,21 +382,67 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
                         (ShadingMode::Wireframe, "Wireframe"),
                         (ShadingMode::Unlit, "Unlit"),
                         (ShadingMode::Normals, "Normals"),
+                        (ShadingMode::Meshlets, "Meshlets"),
+                        (ShadingMode::GlobalIllumination, "GI"),
                     ] {
                         ui.selectable_value(&mut app.shading_mode, mode, label);
                     }
                 });
 
-            let any_fx = app.enable_csm || app.enable_ibl || app.enable_ssao || app.enable_bloom;
+            // Segmented Render Path toggle (rendered right-to-left so visual order is Fwd+ | Deferred).
+            for (path, label, accent, dim) in [
+                (
+                    RenderPath::Deferred,
+                    "Deferred",
+                    theme::ACCENT_VIOLET,
+                    Color32::from_rgb(0x2E, 0x22, 0x4E),
+                ),
+                (
+                    RenderPath::ForwardPlus,
+                    "Fwd+",
+                    theme::ACCENT_CYAN,
+                    theme::ACCENT_CYAN_DIM,
+                ),
+            ] {
+                let active = app.render_path == path;
+                let btn = Button::new(
+                    RichText::new(label)
+                        .size(10.5)
+                        .strong()
+                        .color(if active { Color32::WHITE } else { theme::TEXT_MUTED }),
+                )
+                .fill(if active { dim } else { theme::BG_CARD })
+                .stroke(Stroke::new(
+                    1.0,
+                    if active { accent } else { theme::BORDER_SUBTLE },
+                ))
+                .min_size(egui::vec2(if path == RenderPath::Deferred { 58.0 } else { 42.0 }, 21.0));
+                if ui
+                    .add(btn)
+                    .on_hover_text("Switch between Clustered Forward+ and Deferred G-Buffer PBR paths")
+                    .clicked()
+                {
+                    app.render_path = path;
+                }
+            }
+
+            let any_fx = app.enable_csm
+                || app.enable_ibl
+                || app.enable_ssao
+                || app.enable_bloom
+                || app.enable_gi
+                || app.enable_volumetric_fog
+                || app.enable_particles
+                || app.enable_gpu_culling;
             ui.menu_button(
                 RichText::new("FX")
                     .size(11.0)
                     .strong()
                     .color(if any_fx { theme::ACCENT_CYAN } else { theme::TEXT_MUTED }),
                 |ui| {
-                    ui.set_min_width(210.0);
+                    ui.set_min_width(236.0);
                     ui.label(
-                        RichText::new("Rendering Features")
+                        RichText::new("AAA Rendering Features")
                             .size(11.0)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
@@ -390,6 +451,10 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
                     ui.checkbox(&mut app.enable_csm, "CSM Shadows (3-Cascade)");
                     ui.checkbox(&mut app.enable_ibl, "IBL Environment");
                     ui.checkbox(&mut app.enable_ssao, "SSAO Ambient Occlusion");
+                    ui.checkbox(&mut app.enable_gi, "GI (SSGI + SDFGI)");
+                    ui.checkbox(&mut app.enable_volumetric_fog, "Volumetric Fog");
+                    ui.checkbox(&mut app.enable_particles, "GPU Particles");
+                    ui.checkbox(&mut app.enable_gpu_culling, "GPU Culling (Hi-Z/Cone)");
                     ui.checkbox(&mut app.enable_bloom, "HDR Bloom");
                     ui.checkbox(&mut app.debug_cascades, "Debug Cascades");
                     ui.separator();
@@ -406,6 +471,53 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
                             egui::Slider::new(&mut app.ssao_strength, 0.0..=1.5)
                                 .fixed_decimals(2),
                         );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("GI Int.").size(10.5).color(theme::TEXT_MUTED));
+                        ui.add(
+                            egui::Slider::new(&mut app.gi_intensity, 0.0..=2.0)
+                                .fixed_decimals(2),
+                        );
+                    });
+                    let vol_fog_density = app.resolved_post_process().fog_density;
+                    let mut fog_val = if app.override_fog_density {
+                        app.fog_density
+                    } else {
+                        vol_fog_density
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if app.override_fog_density {
+                                "Fog*"
+                            } else {
+                                "Fog"
+                            })
+                            .size(10.5)
+                            .color(if app.override_fog_density {
+                                theme::ACCENT_CYAN
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
+                        );
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut fog_val, 0.0..=0.08)
+                                    .fixed_decimals(3),
+                            )
+                            .changed()
+                        {
+                            app.fog_density = fog_val;
+                            app.override_fog_density = true;
+                        }
+                        if app.override_fog_density
+                            && ui
+                                .small_button("↺")
+                                .on_hover_text("Reset fog density to active PostProcessVolume")
+                                .clicked()
+                        {
+                            app.override_fog_density = false;
+                            app.fog_density = vol_fog_density;
+                        }
                     });
                 },
             );

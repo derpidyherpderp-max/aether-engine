@@ -300,6 +300,36 @@ f 1/1 2/2 3/3
     }
 
     #[test]
+    fn m3_asset_kind_classifies_particle_fx_suffix() {
+        assert_eq!(
+            AssetKind::from_path(std::path::Path::new("fx/sparks.fx.ron")),
+            AssetKind::ParticleFx
+        );
+        assert_eq!(
+            AssetKind::from_path(std::path::Path::new("fx/FIRE.FX.RON")),
+            AssetKind::ParticleFx
+        );
+        assert_eq!(
+            AssetKind::from_path(std::path::Path::new("fx/plain.ron")),
+            AssetKind::Unknown
+        );
+
+        let tmp = TempDir::new("aether_m3_fx");
+        fs::write(tmp.0.join("sparks.fx.ron"), "()").expect("write fx");
+
+        let mut server = AssetServer::new(&tmp.0);
+        assert_eq!(server.scan().expect("scan"), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::ParticleFx).len(), 1);
+        assert_eq!(
+            server
+                .find_by_rel_path("sparks.fx.ron")
+                .expect("find fx")
+                .kind,
+            AssetKind::ParticleFx
+        );
+    }
+
+    #[test]
     fn skin_vertex_data_layout_and_normalization() {
         assert_eq!(std::mem::size_of::<SkinVertexData>(), 32);
         assert_eq!(std::mem::align_of::<SkinVertexData>(), 4);

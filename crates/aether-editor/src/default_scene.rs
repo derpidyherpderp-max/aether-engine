@@ -34,6 +34,7 @@ fn spawn_mesh(
             material,
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
     e

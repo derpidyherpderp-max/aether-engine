@@ -5,14 +5,16 @@ pub mod prefab_diff;
 pub mod scene;
 pub mod serialization;
 pub mod undo;
+pub mod virtual_camera;
 
 pub use components::{
-    Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType, CameraComponent,
-    CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc, Collider3DShape,
-    GlobalTransform, Hierarchy, LayerMask, Light2D, Light2DKind, LightComponent, LightKind,
-    MaterialData, MeshRenderer, MeshSource, Name, PrefabInstance, PrimitiveKind, RhaiScriptRef,
+    resolve_post_process, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType,
+    CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
+    Collider3DShape, GlobalTransform, Hierarchy, LayerMask, Light2D, Light2DKind, LightComponent,
+    LightKind, MaterialData, MeshRenderer, MeshSource, Name, ParticleEmitterComponent,
+    PostProcessVolume, PrefabInstance, PrimitiveKind, ResolvedPostProcess, RhaiScriptRef,
     RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, TileDef,
-    Tilemap2D, Transform,
+    Tilemap2D, Transform, VirtualCamera,
 };
 pub use prefab_diff::{
     apply_all_overrides_to_prefab, apply_override_to_prefab, compute_prefab_diff,
@@ -24,3 +26,4 @@ pub use serialization::{
     save_scene_ron, to_ron_string, PrefabData, SceneSnapshot, SerializedEntity, SerializedScene,
 };
 pub use undo::{CommandHistory, EditorCommand};
+pub use virtual_camera::{ResolvedCameraPose, VirtualCameraBrain};

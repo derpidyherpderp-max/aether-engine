@@ -7,22 +7,27 @@ pub mod context;
 pub mod error;
 pub mod graph;
 pub mod ibl;
+mod m3_gpu;
 pub mod shaders;
 pub mod viewport;
 
 pub use camera::ViewportCamera;
 pub use context::GpuContext;
 pub use error::RenderError;
-pub use graph::{RenderGraph, RenderPassId, RenderPassNode};
+pub use graph::{
+    AliasedSlot, AliasingPlan, RenderGraph, RenderPassId, RenderPassNode, TransientResourceSpec,
+};
 pub use ibl::{f32_to_f16, IblEnvironment, IBL_ENV_MIPS, IBL_ENV_SIZE, IBL_IRRADIANCE_SIZE};
 pub use shaders::{
     splice_material_graph_wgsl, validate_wgsl, ALL_SHADERS, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL,
-    GRID_WGSL, PBR_WGSL, PICKING_WGSL, SHADOW_WGSL, SKY_WGSL, SPRITE2D_WGSL, SSAO_WGSL,
-    TONEMAP_WGSL,
+    CLUSTERED_LIGHTS_WGSL, DEFERRED_LIGHTING_WGSL, GBUFFER_WGSL, GPU_CULL_WGSL, GRID_WGSL,
+    HIZ_BUILD_WGSL, MESHLET_WGSL, PARTICLES_RENDER_WGSL, PARTICLES_SIM_WGSL, PBR_WGSL,
+    PICKING_WGSL, SHADOW_WGSL, SKY_WGSL, SPRITE2D_WGSL, SSAO_WGSL, SSGI_SDFGI_WGSL, TONEMAP_WGSL,
+    VOLUMETRIC_FOG_WGSL,
 };
 pub use viewport::{
-    RenderOptions, RenderStats, ShadingMode, ViewportRenderer, OUTPUT_FORMAT, SHADOW_CASCADES,
-    SHADOW_MAP_SIZE,
+    RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportRenderer, OUTPUT_FORMAT,
+    SHADOW_CASCADES, SHADOW_MAP_SIZE,
 };
 
 #[cfg(test)]
@@ -101,7 +106,7 @@ mod tests {
 
     #[test]
     fn all_wgsl_shaders_and_material_graph_splices_validate_with_naga() {
-        assert_eq!(ALL_SHADERS.len(), 10);
+        assert_eq!(ALL_SHADERS.len(), 20);
         for &(name, src) in ALL_SHADERS {
             validate_wgsl(name, src)
                 .unwrap_or_else(|e| panic!("Shader {name} failed naga validation: {e}"));
@@ -195,6 +200,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -217,6 +223,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -239,6 +246,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -260,6 +268,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -492,6 +501,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -511,6 +521,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -591,6 +602,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
         let _ = scene.world.insert_one(
@@ -666,6 +678,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -688,6 +701,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -710,6 +724,7 @@ mod tests {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
 
@@ -874,5 +889,713 @@ mod tests {
             renderer.pick_entity_at(&scene, &mut assets, &camera, &opts, 50, h / 2),
             Some(tm_entity)
         );
+    }
+
+    #[test]
+    fn render_graph_aliasing_plan_reduces_physical_slots() {
+        let fg = RenderGraph::default_frame_graph();
+        let fg_plan = fg
+            .compile_aliasing_plan(&RenderGraph::default_transient_specs())
+            .expect("compile default aliasing plan");
+        assert!(
+            fg_plan.physical_slot_count < fg_plan.logical_count,
+            "expected Forward+ aliasing to reduce physical slots: {} vs {}",
+            fg_plan.physical_slot_count,
+            fg_plan.logical_count
+        );
+
+        let dg = RenderGraph::deferred_frame_graph();
+        let order = dg.execution_order().expect("deferred graph must be acyclic");
+        let pos = |id: RenderPassId| order.iter().position(|&x| x == id).unwrap();
+        assert!(pos(RenderPassId::HiZBuild) < pos(RenderPassId::GpuCull));
+        assert!(pos(RenderPassId::GpuCull) < pos(RenderPassId::GBuffer));
+        assert!(pos(RenderPassId::ClusterLights) < pos(RenderPassId::DeferredLighting));
+        assert!(pos(RenderPassId::GBuffer) < pos(RenderPassId::DeferredLighting));
+        assert!(pos(RenderPassId::DeferredLighting) < pos(RenderPassId::SsgiSdfgi));
+        assert!(pos(RenderPassId::ParticleSim) < pos(RenderPassId::ParticleRender));
+        assert!(pos(RenderPassId::Bloom) < pos(RenderPassId::PostProcess));
+
+        let dg_plan = dg
+            .compile_aliasing_plan(&RenderGraph::deferred_transient_specs())
+            .expect("compile deferred aliasing plan");
+        assert!(
+            dg_plan.physical_slot_count < dg_plan.logical_count,
+            "expected Deferred aliasing to reduce physical slots: {} vs {}",
+            dg_plan.physical_slot_count,
+            dg_plan.logical_count
+        );
+        // Verify at least one physical slot actually aliases multiple resources.
+        assert!(dg_plan.slots.iter().any(|s| s.resources.len() >= 2));
+    }
+
+    #[test]
+    fn forward_plus_and_deferred_render_parity_and_matgraph_overlay() {
+        let ctx = GpuContext::new_headless().expect("headless gpu context");
+        let (w, h) = (256u32, 192u32);
+        let mut renderer = ViewportRenderer::new_headless(&ctx, w, h).expect("viewport renderer");
+        let mut assets = AssetServer::new(PathBuf::from("."));
+        renderer
+            .register_material_graph("plasma_overlay", &MaterialGraph::preset_plasma_energy())
+            .expect("register plasma graph");
+
+        let mut scene = Scene::new("parity_test");
+        let floor = scene.spawn_entity("Floor");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(floor).unwrap();
+            tf.scale = Vec3::new(18.0, 1.0, 18.0);
+        }
+        let _ = scene.world.insert_one(
+            floor,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Plane),
+                material: MaterialData {
+                    base_color: [0.22, 0.22, 0.24, 1.0],
+                    roughness: 0.85,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+
+        let hero = scene.spawn_entity("RedCube");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(hero).unwrap();
+            tf.position = Vec3::new(-0.8, 0.75, 0.0);
+            tf.scale = Vec3::splat(1.5);
+        }
+        let _ = scene.world.insert_one(
+            hero,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Cube),
+                material: MaterialData {
+                    base_color: [0.92, 0.16, 0.14, 1.0],
+                    metallic: 0.1,
+                    roughness: 0.35,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+
+        let plasma = scene.spawn_entity("PlasmaSphere");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(plasma).unwrap();
+            tf.position = Vec3::new(1.3, 0.85, 0.0);
+            tf.scale = Vec3::splat(1.3);
+        }
+        let _ = scene.world.insert_one(
+            plasma,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Sphere),
+                material: MaterialData {
+                    shader_graph: Some("plasma_overlay".to_string()),
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+
+        spawn_sun(&mut scene);
+        scene.propagate_transforms();
+
+        let camera = ViewportCamera::from_look_at(
+            Vec3::new(0.0, 2.0, 5.4),
+            Vec3::new(0.0, 0.75, 0.0),
+            Vec3::Y,
+            52.0,
+        );
+
+        let fwd_opts = RenderOptions {
+            render_path: RenderPath::ForwardPlus,
+            show_grid: false,
+            enable_particles: false,
+            ..Default::default()
+        };
+        let fwd_stats = renderer.render_scene(&scene, &mut assets, &camera, &fwd_opts);
+        let fwd_rgba = renderer.readback_rgba().expect("forward+ readback");
+        assert!(fwd_stats.aliased_transient_slots < fwd_stats.logical_transient_resources);
+        assert!(fwd_stats.active_light_clusters > 0);
+
+        let def_opts = RenderOptions {
+            render_path: RenderPath::Deferred,
+            ..fwd_opts
+        };
+        let def_stats = renderer.render_scene(&scene, &mut assets, &camera, &def_opts);
+        let def_rgba = renderer.readback_rgba().expect("deferred readback");
+        assert!(def_stats.aliased_transient_slots < def_stats.logical_transient_resources);
+        assert!(def_stats.active_light_clusters > 0);
+
+        let diff = image_mean_abs_diff(&fwd_rgba, &def_rgba);
+        assert!(
+            diff < 8.0,
+            "Forward+ and Deferred paths should match closely, mean abs diff = {diff}"
+        );
+        let sky_def = avg_region(&def_rgba, w, 10, 8, 50, 26);
+        assert!(
+            sky_def[2] > sky_def[0],
+            "Deferred sky should maintain Rayleigh blue dominance, got {sky_def:?}"
+        );
+    }
+
+    #[test]
+    fn meshlets_and_gpu_culling_render_multi_color_clusters() {
+        let ctx = GpuContext::new_headless().expect("headless gpu context");
+        let (w, h) = (256u32, 192u32);
+        let mut renderer = ViewportRenderer::new_headless(&ctx, w, h).expect("viewport renderer");
+        let mut assets = AssetServer::new(PathBuf::from("."));
+
+        let mut scene = Scene::new("meshlet_test");
+        let hero = scene.spawn_entity("MeshletSphere");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(hero).unwrap();
+            tf.position = Vec3::new(0.0, 0.0, 0.0);
+            tf.scale = Vec3::splat(2.4);
+        }
+        let _ = scene.world.insert_one(
+            hero,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Sphere),
+                material: MaterialData {
+                    base_color: [0.85, 0.85, 0.9, 1.0],
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: true,
+            },
+        );
+
+        let behind = scene.spawn_entity("OffscreenSphere");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(behind).unwrap();
+            tf.position = Vec3::new(0.0, 0.0, 25.0);
+            tf.scale = Vec3::splat(2.0);
+        }
+        let _ = scene.world.insert_one(
+            behind,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Torus),
+                material: MaterialData::default(),
+                cast_shadows: false,
+                visible: true,
+                use_meshlets: true,
+            },
+        );
+
+        spawn_sun(&mut scene);
+        scene.propagate_transforms();
+
+        let camera = ViewportCamera::from_look_at(
+            Vec3::new(0.0, 0.4, 3.6),
+            Vec3::ZERO,
+            Vec3::Y,
+            50.0,
+        );
+        let opts = RenderOptions {
+            shading_mode: ShadingMode::Meshlets,
+            show_grid: false,
+            enable_gpu_culling: true,
+            clear_color: Some([0.02, 0.02, 0.03, 1.0]),
+            ..Default::default()
+        };
+
+        // Frame 1 (Hi-Z cleared to 1.0) and Frame 2 (Hi-Z populated from frame 1 depth).
+        let stats1 = renderer.render_scene(&scene, &mut assets, &camera, &opts);
+        assert!(stats1.meshlets_total > 0, "expected meshlets_total > 0");
+        assert!(stats1.meshlets_visible > 0, "expected meshlets_visible > 0");
+        assert!(
+            stats1.gpu_culled_instances > 0,
+            "expected offscreen/backface meshlets to be culled"
+        );
+
+        let _stats2 = renderer.render_scene(&scene, &mut assets, &camera, &opts);
+        let rgba = renderer.readback_rgba().expect("meshlets readback");
+
+        // Confirm center sphere renders varied vibrant pastel cluster colors (not a flat color).
+        let mut min_r = 255u8;
+        let mut max_r = 0u8;
+        let mut min_g = 255u8;
+        let mut max_g = 0u8;
+        for y in (h / 2 - 24)..(h / 2 + 24) {
+            for x in (w / 2 - 24)..(w / 2 + 24) {
+                let idx = ((y * w + x) * 4) as usize;
+                min_r = min_r.min(rgba[idx]);
+                max_r = max_r.max(rgba[idx]);
+                min_g = min_g.min(rgba[idx + 1]);
+                max_g = max_g.max(rgba[idx + 1]);
+            }
+        }
+        assert!(
+            (max_r - min_r) > 40 || (max_g - min_g) > 40,
+            "expected multi-color clusters across meshlet sphere, R=[{min_r},{max_r}] G=[{min_g},{max_g}]"
+        );
+    }
+
+    #[test]
+    fn gpu_compute_particles_emit_and_render_bright_hdr_sparks() {
+        let ctx = GpuContext::new_headless().expect("headless gpu context");
+        let (w, h) = (256u32, 192u32);
+        let mut renderer = ViewportRenderer::new_headless(&ctx, w, h).expect("viewport renderer");
+        let mut assets = AssetServer::new(PathBuf::from("."));
+        renderer.register_fx_system("plasma_sparks", &aether_fx::FxSystemAsset::preset_plasma_sparks());
+
+        let mut scene = Scene::new("fx_test");
+        let emitter = scene.spawn_entity("PlasmaEmitter");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(emitter).unwrap();
+            tf.position = Vec3::new(0.0, 0.2, 0.0);
+        }
+        let _ = scene.world.insert_one(
+            emitter,
+            aether_scene::ParticleEmitterComponent {
+                asset_path: "plasma_sparks".to_string(),
+                playing: true,
+                seed: 7,
+                intensity_scale: 1.5,
+                preset_fallback: Some("plasma_sparks".to_string()),
+            },
+        );
+        scene.propagate_transforms();
+
+        let camera = ViewportCamera::from_look_at(
+            Vec3::new(0.0, 1.0, 3.8),
+            Vec3::new(0.0, 0.9, 0.0),
+            Vec3::Y,
+            50.0,
+        );
+        let base_opts = RenderOptions {
+            show_grid: false,
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            enable_gi: false,
+            enable_volumetric_fog: false,
+            enable_particles: true,
+            delta_time: 1.0 / 30.0,
+            ..Default::default()
+        };
+
+        let mut stats = RenderStats::default();
+        for frame in 1..=10 {
+            let opts = RenderOptions {
+                elapsed_time: frame as f32 * (1.0 / 30.0),
+                ..base_opts.clone()
+            };
+            stats = renderer.render_scene(&scene, &mut assets, &camera, &opts);
+        }
+        assert!(stats.active_particles > 0, "expected live simulated particles");
+        let with_fx = renderer.readback_rgba().expect("with fx readback");
+
+        let no_fx_opts = RenderOptions {
+            enable_particles: false,
+            ..base_opts
+        };
+        let no_fx_stats = renderer.render_scene(&scene, &mut assets, &camera, &no_fx_opts);
+        assert_eq!(no_fx_stats.active_particles, 0);
+        let without_fx = renderer.readback_rgba().expect("without fx readback");
+
+        let diff = image_mean_abs_diff(&with_fx, &without_fx);
+        assert!(
+            diff > 0.35,
+            "expected bright HDR particles to visibly alter rendered frame, mean abs diff = {diff}"
+        );
+    }
+
+    #[test]
+    fn gi_volumetric_fog_and_post_process_volume_deltas() {
+        let ctx = GpuContext::new_headless().expect("headless gpu context");
+        let (w, h) = (256u32, 192u32);
+        let mut renderer = ViewportRenderer::new_headless(&ctx, w, h).expect("viewport renderer");
+        let mut assets = AssetServer::new(PathBuf::from("."));
+
+        let mut scene = Scene::new("m3_post_test");
+        let floor = scene.spawn_entity("Floor");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(floor).unwrap();
+            tf.scale = Vec3::new(20.0, 1.0, 20.0);
+        }
+        let _ = scene.world.insert_one(
+            floor,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Plane),
+                material: MaterialData {
+                    base_color: [0.45, 0.45, 0.48, 1.0],
+                    roughness: 0.8,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+        let glow = scene.spawn_entity("EmissiveBeacon");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(glow).unwrap();
+            tf.position = Vec3::new(-1.1, 0.75, 0.0);
+            tf.scale = Vec3::splat(1.1);
+        }
+        let _ = scene.world.insert_one(
+            glow,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Cube),
+                material: MaterialData {
+                    base_color: [0.9, 0.2, 0.1, 1.0],
+                    emissive: [1.0, 0.25, 0.05],
+                    emissive_strength: 5.0,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+        let wall = scene.spawn_entity("NeutralWall");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(wall).unwrap();
+            tf.position = Vec3::new(0.8, 1.0, -0.4);
+            tf.scale = Vec3::new(1.5, 2.0, 1.2);
+        }
+        let _ = scene.world.insert_one(
+            wall,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Cube),
+                material: MaterialData {
+                    base_color: [0.7, 0.7, 0.72, 1.0],
+                    roughness: 0.75,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+        spawn_sun(&mut scene);
+        scene.propagate_transforms();
+
+        let camera = ViewportCamera::from_look_at(
+            Vec3::new(0.0, 1.8, 5.2),
+            Vec3::new(0.0, 0.85, 0.0),
+            Vec3::Y,
+            52.0,
+        );
+
+        let base_opts = RenderOptions {
+            show_grid: false,
+            enable_gi: true,
+            gi_intensity: 0.9,
+            enable_volumetric_fog: true,
+            enable_particles: false,
+            post_process: aether_scene::ResolvedPostProcess {
+                fog_density: 0.06,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = renderer.render_scene(&scene, &mut assets, &camera, &base_opts);
+        let full = renderer.readback_rgba().expect("full readback");
+
+        // GI delta
+        let no_gi = RenderOptions {
+            enable_gi: false,
+            ..base_opts.clone()
+        };
+        let _ = renderer.render_scene(&scene, &mut assets, &camera, &no_gi);
+        let no_gi_rgba = renderer.readback_rgba().expect("no gi readback");
+        assert!(
+            image_mean_abs_diff(&full, &no_gi_rgba) > 1.0,
+            "toggling enable_gi should produce visible indirect bounce delta"
+        );
+
+        // GlobalIllumination debug mode
+        let gi_dbg = RenderOptions {
+            shading_mode: ShadingMode::GlobalIllumination,
+            ..base_opts.clone()
+        };
+        let _ = renderer.render_scene(&scene, &mut assets, &camera, &gi_dbg);
+        let gi_dbg_rgba = renderer.readback_rgba().expect("gi debug readback");
+        assert!(image_mean_abs_diff(&full, &gi_dbg_rgba) > 5.0);
+
+        // Volumetric fog delta
+        let no_fog = RenderOptions {
+            enable_volumetric_fog: false,
+            ..base_opts.clone()
+        };
+        let _ = renderer.render_scene(&scene, &mut assets, &camera, &no_fog);
+        let no_fog_rgba = renderer.readback_rgba().expect("no fog readback");
+        assert!(
+            image_mean_abs_diff(&full, &no_fog_rgba) > 1.0,
+            "toggling enable_volumetric_fog should produce visible scattering delta"
+        );
+
+        // PostProcessVolume exposure & vignette delta
+        let graded_opts = RenderOptions {
+            post_process: aether_scene::ResolvedPostProcess {
+                exposure: 2.2,
+                vignette_intensity: 0.85,
+                fog_density: 0.06,
+                ..Default::default()
+            },
+            ..base_opts
+        };
+        let _ = renderer.render_scene(&scene, &mut assets, &camera, &graded_opts);
+        let graded = renderer.readback_rgba().expect("graded readback");
+        assert!(
+            image_mean_abs_diff(&full, &graded) > 5.0,
+            "PostProcessVolume exposure/vignette should visibly change final image"
+        );
+    }
+
+    #[test]
+    fn clustered_64_lights_render_correctly() {
+        let ctx = GpuContext::new_headless().expect("headless gpu context");
+        let (w, h) = (192u32, 144u32);
+        let mut renderer = ViewportRenderer::new_headless(&ctx, w, h).expect("viewport renderer");
+        let mut assets = AssetServer::new(PathBuf::from("."));
+
+        let mut scene = Scene::new("clustered_lights_test");
+        let floor = scene.spawn_entity("Floor");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(floor).unwrap();
+            tf.scale = Vec3::new(24.0, 1.0, 24.0);
+        }
+        let _ = scene.world.insert_one(
+            floor,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Plane),
+                material: MaterialData {
+                    base_color: [0.55, 0.55, 0.55, 1.0],
+                    roughness: 0.65,
+                    ..Default::default()
+                },
+                cast_shadows: false,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+
+        // Spawn 32 colorful point lights (> old MAX_LIGHTS=16 limit).
+        for i in 0..32u32 {
+            let angle = (i as f32 / 32.0) * std::f32::consts::TAU;
+            let r = 2.0 + (i % 3) as f32 * 1.4;
+            let l = scene.spawn_entity(format!("PtLight_{i}"));
+            {
+                let mut tf = scene.world.get::<&mut Transform>(l).unwrap();
+                tf.position = Vec3::new(angle.cos() * r, 0.9, angle.sin() * r);
+            }
+            let color = match i % 3 {
+                0 => [1.0, 0.25, 0.2],
+                1 => [0.2, 1.0, 0.35],
+                _ => [0.25, 0.5, 1.0],
+            };
+            let _ = scene.world.insert_one(
+                l,
+                LightComponent {
+                    kind: LightKind::Point { range: 4.5 },
+                    color,
+                    intensity: 3.5,
+                    cast_shadows: false,
+                },
+            );
+        }
+        scene.propagate_transforms();
+
+        let camera = ViewportCamera::from_look_at(
+            Vec3::new(0.0, 5.5, 7.5),
+            Vec3::ZERO,
+            Vec3::Y,
+            55.0,
+        );
+        let opts = RenderOptions {
+            show_grid: false,
+            enable_volumetric_fog: false,
+            clear_color: Some([0.01, 0.01, 0.02, 1.0]),
+            ..Default::default()
+        };
+        let stats = renderer.render_scene(&scene, &mut assets, &camera, &opts);
+        assert_eq!(stats.lights, 32);
+        assert!(stats.active_light_clusters > 0);
+        let rgba = renderer.readback_rgba().expect("clustered readback");
+        let center_luma = avg_luma(avg_region(&rgba, w, w / 2 - 20, h / 2 - 20, w / 2 + 20, h / 2 + 20));
+        assert!(center_luma > 15.0, "expected clustered lights to illuminate floor, luma={center_luma}");
+    }
+
+    #[test]
+    fn meshlet_hiz_culling_preserves_visible_spheres_across_resize_and_many_frames() {
+        let ctx = GpuContext::new_headless().expect("headless gpu context");
+        let (w, h) = (735u32, 381u32); // Odd docked viewport size matching editor 1280x720.
+        let mut renderer = ViewportRenderer::new_headless(&ctx, 1280, 720).expect("viewport renderer");
+        renderer.resize(w, h);
+        let mut assets = AssetServer::new(PathBuf::from("."));
+
+        let mut scene = Scene::new("hiz_regression");
+        let floor = scene.spawn_entity("GroundFloor");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(floor).unwrap();
+            tf.scale = Vec3::new(140.0, 1.0, 140.0);
+        }
+        let _ = scene.world.insert_one(
+            floor,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Plane),
+                material: MaterialData {
+                    base_color: [0.05, 0.06, 0.08, 1.0],
+                    metallic: 0.1,
+                    roughness: 0.7,
+                    ..Default::default()
+                },
+                cast_shadows: false,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+
+        let sphere_specs = [
+            ("Sphere_MirrorChrome", Vec3::new(-5.0, 0.65, 1.2), [0.92, 0.94, 0.98, 1.0], 0.0, 0.6),
+            ("Sphere_BrushedGold", Vec3::new(-3.65, 0.65, 2.35), [0.98, 0.72, 0.12, 1.0], 0.1, 0.45),
+            ("Sphere_SatinCobalt", Vec3::new(-2.15, 0.65, 2.95), [0.06, 0.32, 0.98, 1.0], 0.1, 0.4),
+            ("Sphere_MatteTerracotta", Vec3::new(-0.55, 0.65, 3.25), [0.95, 0.22, 0.08, 1.0], 0.0, 0.75),
+        ];
+        for (name, pos, color, metallic, roughness) in sphere_specs {
+            let e = scene.spawn_entity(name);
+            {
+                let mut tf = scene.world.get::<&mut Transform>(e).unwrap();
+                tf.position = pos;
+                tf.scale = Vec3::splat(1.3);
+            }
+            let _ = scene.world.insert_one(
+                e,
+                MeshRenderer {
+                    mesh: MeshSource::Primitive(PrimitiveKind::Sphere),
+                    material: MaterialData {
+                        base_color: color,
+                        metallic,
+                        roughness,
+                        ..Default::default()
+                    },
+                    cast_shadows: true,
+                    visible: true,
+                    use_meshlets: true,
+                },
+            );
+        }
+
+        // Opaque occluder wall standing cleanly between the camera and the 5th meshlet sphere.
+        let wall = scene.spawn_entity("OccluderWall");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(wall).unwrap();
+            tf.position = Vec3::new(3.8, 2.2, 2.5);
+            tf.scale = Vec3::new(4.5, 4.4, 0.8);
+        }
+        let _ = scene.world.insert_one(
+            wall,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Cube),
+                material: MaterialData {
+                    base_color: [0.16, 0.17, 0.19, 1.0],
+                    roughness: 0.9,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+
+        let occluded = scene.spawn_entity("OccludedSphere");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(occluded).unwrap();
+            tf.position = Vec3::new(4.6, 1.0, -2.5);
+            tf.scale = Vec3::splat(1.1);
+        }
+        let _ = scene.world.insert_one(
+            occluded,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Sphere),
+                material: MaterialData {
+                    base_color: [0.1, 1.0, 0.2, 1.0],
+                    emissive: [0.1, 1.0, 0.2],
+                    emissive_strength: 2.0,
+                    ..Default::default()
+                },
+                cast_shadows: false,
+                visible: true,
+                use_meshlets: true,
+            },
+        );
+
+        spawn_sun(&mut scene);
+        scene.propagate_transforms();
+
+        let mut camera = ViewportCamera::from_look_at(
+            Vec3::new(-0.8, 5.1, 13.0),
+            Vec3::new(0.0, 1.45, 0.0),
+            Vec3::Y,
+            46.0,
+        );
+        camera.near = 0.1;
+        camera.far = 400.0;
+        let vp = camera.view_proj(w as f32 / h as f32);
+
+        for path in [RenderPath::ForwardPlus, RenderPath::Deferred] {
+            // Reset Hi-Z validity by cycling size back to (w, h).
+            renderer.resize(w + 2, h + 2);
+            renderer.resize(w, h);
+
+            let opts = RenderOptions {
+                render_path: path,
+                shading_mode: ShadingMode::Unlit,
+                show_grid: false,
+                enable_gi: false,
+                enable_volumetric_fog: false,
+                enable_bloom: false,
+                enable_particles: false,
+                enable_gpu_culling: true,
+                ..Default::default()
+            };
+
+            let _ = renderer.render_scene(&scene, &mut assets, &camera, &opts);
+            let frame1 = renderer.readback_rgba().expect("frame1 readback");
+            let mut last_stats = RenderStats::default();
+            for _ in 2..=10 {
+                last_stats = renderer.render_scene(&scene, &mut assets, &camera, &opts);
+            }
+            let frame10 = renderer.readback_rgba().expect("frame10 readback");
+
+            assert!(last_stats.meshlets_total > 0);
+            let frame_diff = image_mean_abs_diff(&frame1, &frame10);
+            assert!(
+                frame_diff < 1.5,
+                "{path:?}: frame 10 diverged from frame 1 (mean abs diff = {frame_diff})"
+            );
+
+            // Confirm each of the 4 visible spheres actually projects bright non-floor pixels on frame 10.
+            let floor_rgb = avg_region(&frame10, w, 20, h - 40, 60, h - 10);
+            for (name, pos, _, _, _) in sphere_specs {
+                let clip = vp * pos.extend(1.0);
+                let ndc = clip.truncate() / clip.w;
+                let px = ((ndc.x * 0.5 + 0.5) * w as f32) as u32;
+                let py = ((0.5 - ndc.y * 0.5) * h as f32) as u32;
+                let rgb = avg_region(&frame10, w, px - 6, py - 6, px + 6, py + 6);
+                let dist = color_dist(rgb, floor_rgb);
+                assert!(
+                    dist > 25.0,
+                    "{path:?}: {name} disappeared by frame 10 at ({px},{py}): rgb={rgb:?}, floor={floor_rgb:?}, dist={dist}"
+                );
+            }
+
+            // Confirm the occluded sphere behind the opaque wall has zero visible indirect meshlet args.
+            let all_args = renderer.debug_readback_indirect_args(last_stats.meshlets_total as usize);
+            let occluded_count = all_args.len() / 5;
+            assert!(occluded_count > 0);
+            let occluded_args = &all_args[all_args.len() - occluded_count..];
+            assert!(
+                occluded_args.iter().all(|a| a[1] == 0),
+                "{path:?}: expected truly occluded sphere behind wall to be Hi-Z culled, got args={occluded_args:?}"
+            );
+        }
     }
 }

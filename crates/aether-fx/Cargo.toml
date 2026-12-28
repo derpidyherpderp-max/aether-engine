@@ -1,0 +1,12 @@
+[package]
+name = "aether-fx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+ron.workspace = true
+thiserror.workspace = true

@@ -10,6 +10,8 @@ members = [
     "crates/aether-render",
     "crates/aether-material",
     "crates/aether-animation",
+    "crates/aether-meshlet",
+    "crates/aether-fx",
     "crates/aether-editor",
     "crates/aether-runtime",
 ]
@@ -30,6 +32,8 @@ aether-physics = { path = "crates/aether-physics" }
 aether-render = { path = "crates/aether-render" }
 aether-material = { path = "crates/aether-material" }
 aether-animation = { path = "crates/aether-animation" }
+aether-meshlet = { path = "crates/aether-meshlet" }
+aether-fx = { path = "crates/aether-fx" }
 
 # Graphics, Windowing & Studio UI (aligned to egui-wgpu 0.38.1 -> wgpu ^30.0)
 wgpu = "30.0.2"
@@ -61,6 +65,7 @@ kira = "0.12.6"
 # Assets & Serialization
 gltf = "1.4.1"
 tobj = "4.0.5"
+meshopt = "0.7.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 serde = { version = "1.0.230", features = ["derive"] }
 ron = "0.12.3"

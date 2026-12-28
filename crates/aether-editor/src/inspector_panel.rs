@@ -8,13 +8,15 @@ use aether_scene::{
     Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType, CameraComponent,
     CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc, Collider3DShape,
     EditorCommand, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
-    MeshSource, Name, PrefabInstance, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc,
-    RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
+    MeshSource, Name, ParticleEmitterComponent, PostProcessVolume, PrefabInstance, PrimitiveKind,
+    RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D,
+    Tag, Tilemap2D, Transform, VirtualCamera,
 };
 use egui::{Button, Color32, ComboBox, CornerRadius, DragValue, RichText, ScrollArea, Slider, Stroke, TextEdit};
 use glam::{Vec2, Vec3};
 
 use crate::dock::{focus_tab, EditorTab};
+use crate::fx_panel::FxPreset;
 use crate::state::{EditorApp, TransformEditSnapshot};
 use crate::theme;
 
@@ -108,11 +110,15 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut pending_open_bp: Option<String> = None;
     let mut pending_open_script: Option<String> = None;
     let mut pending_open_matgraph: Option<String> = None;
+    let mut pending_open_fx: Option<String> = None;
     let mut pending_open_seq: Option<String> = None;
     let mut pending_open_tilemap = false;
     let mut remove_mesh = false;
     let mut remove_light = false;
     let mut remove_cam = false;
+    let mut remove_vcam = false;
+    let mut remove_ppv = false;
+    let mut remove_fx = false;
     let mut remove_sprite = false;
     let mut remove_tilemap = false;
     let mut remove_light2d = false;
@@ -473,6 +479,10 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                         changed |= ui.checkbox(&mut mr.visible, "Visible").changed();
                         changed |= ui.checkbox(&mut mr.cast_shadows, "Cast Shadows").changed();
                     });
+                    changed |= ui
+                        .checkbox(&mut mr.use_meshlets, "Use Meshlets")
+                        .on_hover_text("Enable clustered meshlet LOD & Hi-Z/cone GPU culling")
+                        .changed();
 
                     ui.separator();
                     ui.label(RichText::new("PBR Material").size(11.0).color(theme::ACCENT_CYAN));
@@ -1096,6 +1106,334 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
 
+            // PostProcessVolume Card
+            if let Some(mut ppv) = app
+                .scene
+                .world
+                .get::<&PostProcessVolume>(entity)
+                .ok()
+                .map(|p| *p)
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_ppv = section_header(
+                        ui,
+                        "Post-Process Volume",
+                        Color32::from_rgb(0xC0, 0x84, 0xFC),
+                        true,
+                    );
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut ppv.is_global, "Global").changed();
+                        ui.separator();
+                        ui.label(RichText::new("Priority").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut ppv.priority)).changed();
+                    });
+                    if !ppv.is_global {
+                        let (c, _, _) = drag_vec3_row(ui, "Half Ext", &mut ppv.bounds_half_extents, 0.1);
+                        if c {
+                            ppv.bounds_half_extents = ppv.bounds_half_extents.max(Vec3::ZERO);
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Blend Dist").size(10.5).color(theme::TEXT_MUTED));
+                            changed |= ui
+                                .add(DragValue::new(&mut ppv.blend_distance).speed(0.1).range(0.0..=100.0))
+                                .changed();
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Exposure").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.exposure, 0.1..=4.0).fixed_decimals(2))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Bloom").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.bloom_intensity, 0.0..=3.0).fixed_decimals(2))
+                            .changed();
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut ppv.bloom_threshold)
+                                    .speed(0.05)
+                                    .range(0.0..=5.0)
+                                    .prefix("thr "),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("SSAO").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.ssao_strength, 0.0..=2.0).fixed_decimals(2))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("SSGI").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.ssgi_intensity, 0.0..=2.0).fixed_decimals(2))
+                            .changed();
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut ppv.fog_enabled, "Fog").changed();
+                        changed |= ui.color_edit_button_rgb(&mut ppv.fog_color).changed();
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut ppv.fog_density)
+                                    .speed(0.001)
+                                    .range(0.0..=0.2)
+                                    .fixed_decimals(3)
+                                    .prefix("d "),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut ppv.fog_height_falloff)
+                                    .speed(0.01)
+                                    .range(0.0..=2.0)
+                                    .fixed_decimals(2)
+                                    .prefix("fall "),
+                            )
+                            .changed();
+                        ui.label(RichText::new("Scat").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.fog_scattering, 0.0..=1.0).fixed_decimals(2))
+                            .changed();
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Vignette").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.vignette_intensity, 0.0..=1.0).fixed_decimals(2))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Chrom Ab").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(
+                                Slider::new(&mut ppv.chromatic_aberration, 0.0..=0.02)
+                                    .fixed_decimals(4),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Sat").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.saturation, 0.0..=2.0).fixed_decimals(2))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Contrast").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.contrast, 0.0..=2.0).fixed_decimals(2))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Temp").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.temperature, -1.0..=1.0).fixed_decimals(2))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Tint").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ppv.tint, -1.0..=1.0).fixed_decimals(2))
+                            .changed();
+                    });
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, ppv);
+                }
+            }
+
+            // VirtualCamera Card
+            if let Some(mut vcam) = app
+                .scene
+                .world
+                .get::<&VirtualCamera>(entity)
+                .ok()
+                .map(|c| *c)
+            {
+                let mut changed = false;
+                let this_guid = app.scene.guid_of(entity);
+                let is_live = this_guid.is_some()
+                    && app.active_vcam_pose.and_then(|p| p.active_camera) == this_guid;
+                let candidates: Vec<(aether_core::EntityGuid, String)> = app
+                    .scene
+                    .all_entities()
+                    .into_iter()
+                    .filter(|&e| e != entity)
+                    .filter_map(|e| Some((app.scene.guid_of(e)?, app.entity_name(e))))
+                    .collect();
+
+                theme::card_frame().show(ui, |ui| {
+                    remove_vcam = section_header(ui, "Virtual Camera", theme::ACCENT_VIOLET, true);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut app.preview_virtual_camera, "Preview Virtual Camera")
+                            .on_hover_text("Drive editor viewport using VirtualCameraBrain without starting PIE");
+                        if is_live {
+                            theme::badge(ui, "LIVE", theme::ACCENT_GREEN);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut vcam.active, "Active").changed();
+                        ui.separator();
+                        ui.label(RichText::new("Priority").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut vcam.priority)).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("FOV Y").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut vcam.fov_y_deg, 15.0..=120.0).suffix("°"))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Clip").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(DragValue::new(&mut vcam.near).speed(0.01).range(0.01..=50.0).prefix("n "))
+                            .changed();
+                        changed |= ui
+                            .add(DragValue::new(&mut vcam.far).speed(1.0).range(1.0..=5000.0).prefix("f "))
+                            .changed();
+                    });
+                    changed |= edit_optional_guid(ui, "Follow", "vcam_follow", &mut vcam.follow_target, &candidates);
+                    let (c, _, _) = drag_vec3_row(ui, "Offset", &mut vcam.follow_offset, 0.1);
+                    changed |= c;
+                    changed |= edit_optional_guid(ui, "Look At", "vcam_lookat", &mut vcam.look_at_target, &candidates);
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(DragValue::new(&mut vcam.damping).speed(0.1).range(0.0..=30.0).prefix("damp "))
+                            .changed();
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut vcam.blend_time)
+                                    .speed(0.05)
+                                    .range(0.0..=10.0)
+                                    .prefix("blend ")
+                                    .suffix("s"),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Shake").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut vcam.shake_amplitude)
+                                    .speed(0.01)
+                                    .range(0.0..=2.0)
+                                    .prefix("amp "),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut vcam.shake_frequency)
+                                    .speed(0.25)
+                                    .range(0.0..=30.0)
+                                    .prefix("hz "),
+                            )
+                            .changed();
+                    });
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, vcam);
+                }
+            }
+
+            // ParticleEmitterComponent Card
+            if let Some(mut pe) = app
+                .scene
+                .world
+                .get::<&ParticleEmitterComponent>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                let fx_col = Color32::from_rgb(0x38, 0xF2, 0xE6);
+                theme::card_frame().show(ui, |ui| {
+                    remove_fx = section_header(ui, "Particle Emitter", fx_col, true);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Asset").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(
+                                TextEdit::singleline(&mut pe.asset_path)
+                                    .hint_text("fx/*.fx.ron")
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut pe.playing, "Playing").changed();
+                        changed |= ui
+                            .add(DragValue::new(&mut pe.seed).speed(1.0).prefix("seed "))
+                            .changed();
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut pe.intensity_scale)
+                                    .speed(0.05)
+                                    .range(0.0..=5.0)
+                                    .prefix("×"),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Fallback").size(10.5).color(theme::TEXT_MUTED));
+                        let fb_label = pe
+                            .preset_fallback
+                            .clone()
+                            .unwrap_or_else(|| "None".to_string());
+                        ComboBox::from_id_salt("fx_fallback_combo")
+                            .width(126.0)
+                            .selected_text(fb_label)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(&mut pe.preset_fallback, None, "None")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                for preset in FxPreset::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut pe.preset_fallback,
+                                            Some(preset.slug().to_string()),
+                                            preset.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("✦ Open in Aether FX")
+                                    .color(fx_col)
+                                    .size(10.5),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(0x38, 0xF2, 0xE6, 0x20)),
+                        )
+                        .clicked()
+                    {
+                        let target = if !pe.asset_path.trim().is_empty() {
+                            pe.asset_path.clone()
+                        } else if let Some(ref slug) = pe.preset_fallback {
+                            format!("fx/{slug}.fx.ron")
+                        } else {
+                            app.fx_editor.path.clone()
+                        };
+                        pending_open_fx = Some(target);
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, pe);
+                }
+            }
+
             ui.add_space(6.0);
 
             // "+ Add Component" popover
@@ -1113,6 +1451,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                     material: MaterialData::default(),
                                     cast_shadows: true,
                                     visible: true,
+                                    use_meshlets: false,
                                 },
                             );
                             ui.close();
@@ -1141,6 +1480,32 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                         if ui.button("Camera Component").clicked() {
                             let _ = app.scene.world.insert_one(entity, CameraComponent::default());
+                            ui.close();
+                        }
+                        if ui.button("Virtual Camera").clicked() {
+                            let _ = app.scene.world.insert_one(entity, VirtualCamera::default());
+                            ui.close();
+                        }
+                        if ui.button("Post-Process Volume").clicked() {
+                            let _ = app
+                                .scene
+                                .world
+                                .insert_one(entity, PostProcessVolume::default());
+                            ui.close();
+                        }
+                        if ui.button("Particle Emitter").clicked() {
+                            let _ = app.scene.world.insert_one(
+                                entity,
+                                ParticleEmitterComponent {
+                                    asset_path: app.fx_editor.path.clone(),
+                                    playing: true,
+                                    seed: 1,
+                                    intensity_scale: 1.0,
+                                    preset_fallback: Some(
+                                        app.fx_editor.selected_preset.slug().to_string(),
+                                    ),
+                                },
+                            );
                             ui.close();
                         }
                         if ui.button("Sprite 2D").clicked() {
@@ -1236,6 +1601,15 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     if remove_cam {
         let _ = app.scene.world.remove_one::<CameraComponent>(entity);
     }
+    if remove_vcam {
+        let _ = app.scene.world.remove_one::<VirtualCamera>(entity);
+    }
+    if remove_ppv {
+        let _ = app.scene.world.remove_one::<PostProcessVolume>(entity);
+    }
+    if remove_fx {
+        let _ = app.scene.world.remove_one::<ParticleEmitterComponent>(entity);
+    }
     if remove_sprite {
         let _ = app.scene.world.remove_one::<Sprite2D>(entity);
     }
@@ -1284,12 +1658,78 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     if let Some(p) = pending_open_matgraph {
         app.open_material_graph(&p);
     }
+    if let Some(p) = pending_open_fx {
+        app.open_fx_system(&p);
+    }
     if let Some(p) = pending_open_seq {
         app.open_sequence(&p);
     }
     if pending_open_tilemap {
         focus_tab(&mut app.dock_state, EditorTab::Tilemap);
     }
+}
+
+fn edit_optional_guid(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: &str,
+    target: &mut Option<aether_core::EntityGuid>,
+    candidates: &[(aether_core::EntityGuid, String)],
+) -> bool {
+    let mut changed = false;
+    let current_name = target
+        .and_then(|g| candidates.iter().find(|(cg, _)| *cg == g).map(|(_, n)| n.as_str()))
+        .unwrap_or(if target.is_some() { "(GUID)" } else { "None" });
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            egui::vec2(52.0, 18.0),
+            egui::Label::new(RichText::new(label).size(10.5).color(theme::TEXT_MUTED)),
+        );
+        ComboBox::from_id_salt(id)
+            .width(106.0)
+            .selected_text(current_name)
+            .show_ui(ui, |ui| {
+                if ui.selectable_value(target, None, "None").changed() {
+                    changed = true;
+                }
+                for (guid, name) in candidates {
+                    if ui
+                        .selectable_value(target, Some(*guid), name)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+        let mut guid_text = target.map_or_else(String::new, |g| g.to_string());
+        if ui
+            .add(
+                TextEdit::singleline(&mut guid_text)
+                    .desired_width(68.0)
+                    .hint_text("uuid"),
+            )
+            .changed()
+        {
+            let trimmed = guid_text.trim();
+            if trimmed.is_empty() {
+                *target = None;
+                changed = true;
+            } else if let Ok(uuid) = uuid::Uuid::parse_str(trimmed) {
+                *target = Some(aether_core::EntityGuid::from_uuid(uuid));
+                changed = true;
+            }
+        }
+        if target.is_some()
+            && ui
+                .add(Button::new(RichText::new("×").size(10.5)).frame(false))
+                .on_hover_text("Clear target")
+                .clicked()
+        {
+            *target = None;
+            changed = true;
+        }
+    });
+    changed
 }
 
 fn edit_body_type(ui: &mut egui::Ui, id: &str, bt: &mut BodyType) -> bool {

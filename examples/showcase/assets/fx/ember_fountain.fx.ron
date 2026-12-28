@@ -1,0 +1,55 @@
+(
+    name: "Ember Fountain",
+    max_particles: 768,
+    looping: true,
+    blend_mode: Additive,
+    shape: Cone(
+        angle_deg: 24.0,
+        radius: 0.35,
+    ),
+    emissive_boost: 2.8,
+    modules: [
+        SpawnRate(
+            rate: 220.0,
+        ),
+        SpawnBurst(
+            count: 16,
+            interval: 2.2,
+        ),
+        InitialVelocity(
+            min: (-0.2, 0.5, -0.2),
+            max: (0.2, 1.1, 0.2),
+        ),
+        InitialSpeed(
+            min: 2.2,
+            max: 4.2,
+        ),
+        InitialSize(
+            min: 0.05,
+            max: 0.12,
+        ),
+        InitialLifetime(
+            min: 1.0,
+            max: 2.4,
+        ),
+        Gravity(
+            accel: (0.0, -1.65, 0.0),
+        ),
+        Drag(
+            coefficient: 0.45,
+        ),
+        CurlTurbulence(
+            frequency: 2.0,
+            strength: 1.6,
+        ),
+        ColorOverLife(
+            start: (1.0, 0.85, 0.28, 1.0),
+            mid: (1.0, 0.38, 0.08, 0.95),
+            end: (0.75, 0.08, 0.05, 0.0),
+        ),
+        SizeOverLife(
+            start_scale: 1.0,
+            end_scale: 0.15,
+        ),
+    ],
+)

@@ -360,6 +360,8 @@ pub struct MeshRenderer {
     pub material: MaterialData,
     pub cast_shadows: bool,
     pub visible: bool,
+    #[serde(default)]
+    pub use_meshlets: bool,
 }
 
 impl Default for MeshRenderer {
@@ -369,6 +371,7 @@ impl Default for MeshRenderer {
             material: MaterialData::default(),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         }
     }
 }
@@ -1463,6 +1466,686 @@ impl Default for SequencePlayerRef {
             playing: true,
             looping: true,
             time: 0.0,
+        }
+    }
+}
+
+/// Global or bounded-box post-processing override volume.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PostProcessVolume {
+    pub is_global: bool,
+    pub bounds_half_extents: Vec3,
+    pub priority: i32,
+    pub blend_distance: f32,
+    pub exposure: f32,
+    pub bloom_intensity: f32,
+    pub bloom_threshold: f32,
+    pub ssao_strength: f32,
+    pub ssgi_intensity: f32,
+    pub fog_enabled: bool,
+    pub fog_density: f32,
+    pub fog_color: [f32; 3],
+    pub fog_height_falloff: f32,
+    pub fog_scattering: f32,
+    pub vignette_intensity: f32,
+    pub chromatic_aberration: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub temperature: f32,
+    pub tint: f32,
+}
+
+impl Default for PostProcessVolume {
+    fn default() -> Self {
+        Self {
+            is_global: true,
+            bounds_half_extents: Vec3::splat(5.0),
+            priority: 0,
+            blend_distance: 2.0,
+            exposure: 1.0,
+            bloom_intensity: 0.38,
+            bloom_threshold: 1.0,
+            ssao_strength: 0.55,
+            ssgi_intensity: 0.45,
+            fog_enabled: true,
+            fog_density: 0.008,
+            fog_color: [0.58, 0.68, 0.84],
+            fog_height_falloff: 0.18,
+            fog_scattering: 0.55,
+            vignette_intensity: 0.14,
+            chromatic_aberration: 0.001,
+            saturation: 1.05,
+            contrast: 1.03,
+            temperature: 0.0,
+            tint: 0.0,
+        }
+    }
+}
+
+const POST_PROCESS_VOLUME_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("is_global", FieldWidget::Default, false),
+    FieldMeta::new("bounds_half_extents", FieldWidget::DragSpeed(0.1), false),
+    FieldMeta::new("priority", FieldWidget::Default, false),
+    FieldMeta::new("blend_distance", FieldWidget::DragSpeed(0.1), false),
+    FieldMeta::new("exposure", FieldWidget::DragSpeed(0.05), false),
+    FieldMeta::new(
+        "bloom_intensity",
+        FieldWidget::Slider { min: 0.0, max: 4.0 },
+        false,
+    ),
+    FieldMeta::new("bloom_threshold", FieldWidget::DragSpeed(0.05), false),
+    FieldMeta::new(
+        "ssao_strength",
+        FieldWidget::Slider { min: 0.0, max: 2.0 },
+        false,
+    ),
+    FieldMeta::new(
+        "ssgi_intensity",
+        FieldWidget::Slider { min: 0.0, max: 2.0 },
+        false,
+    ),
+    FieldMeta::new("fog_enabled", FieldWidget::Default, false),
+    FieldMeta::new("fog_density", FieldWidget::DragSpeed(0.001), false),
+    FieldMeta::new("fog_color", FieldWidget::ColorRgba, false),
+    FieldMeta::new("fog_height_falloff", FieldWidget::DragSpeed(0.01), false),
+    FieldMeta::new(
+        "fog_scattering",
+        FieldWidget::Slider { min: 0.0, max: 1.0 },
+        false,
+    ),
+    FieldMeta::new(
+        "vignette_intensity",
+        FieldWidget::Slider { min: 0.0, max: 1.0 },
+        false,
+    ),
+    FieldMeta::new(
+        "chromatic_aberration",
+        FieldWidget::Slider {
+            min: 0.0,
+            max: 0.02,
+        },
+        false,
+    ),
+    FieldMeta::new(
+        "saturation",
+        FieldWidget::Slider { min: 0.0, max: 2.0 },
+        false,
+    ),
+    FieldMeta::new(
+        "contrast",
+        FieldWidget::Slider { min: 0.0, max: 2.0 },
+        false,
+    ),
+    FieldMeta::new(
+        "temperature",
+        FieldWidget::Slider {
+            min: -1.0,
+            max: 1.0,
+        },
+        false,
+    ),
+    FieldMeta::new(
+        "tint",
+        FieldWidget::Slider {
+            min: -1.0,
+            max: 1.0,
+        },
+        false,
+    ),
+];
+
+impl Reflect for PostProcessVolume {
+    fn type_name(&self) -> &'static str {
+        "PostProcessVolume"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        POST_PROCESS_VOLUME_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "is_global" => Some(FieldValue::Bool(self.is_global)),
+            "bounds_half_extents" => Some(FieldValue::Vec3(self.bounds_half_extents)),
+            "priority" => Some(FieldValue::Int(i64::from(self.priority))),
+            "blend_distance" => Some(FieldValue::Float(self.blend_distance)),
+            "exposure" => Some(FieldValue::Float(self.exposure)),
+            "bloom_intensity" => Some(FieldValue::Float(self.bloom_intensity)),
+            "bloom_threshold" => Some(FieldValue::Float(self.bloom_threshold)),
+            "ssao_strength" => Some(FieldValue::Float(self.ssao_strength)),
+            "ssgi_intensity" => Some(FieldValue::Float(self.ssgi_intensity)),
+            "fog_enabled" => Some(FieldValue::Bool(self.fog_enabled)),
+            "fog_density" => Some(FieldValue::Float(self.fog_density)),
+            "fog_color" => Some(FieldValue::Color([
+                self.fog_color[0],
+                self.fog_color[1],
+                self.fog_color[2],
+                1.0,
+            ])),
+            "fog_height_falloff" => Some(FieldValue::Float(self.fog_height_falloff)),
+            "fog_scattering" => Some(FieldValue::Float(self.fog_scattering)),
+            "vignette_intensity" => Some(FieldValue::Float(self.vignette_intensity)),
+            "chromatic_aberration" => Some(FieldValue::Float(self.chromatic_aberration)),
+            "saturation" => Some(FieldValue::Float(self.saturation)),
+            "contrast" => Some(FieldValue::Float(self.contrast)),
+            "temperature" => Some(FieldValue::Float(self.temperature)),
+            "tint" => Some(FieldValue::Float(self.tint)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "is_global" => match value {
+                FieldValue::Bool(v) => {
+                    self.is_global = v;
+                    true
+                }
+                _ => false,
+            },
+            "bounds_half_extents" => match value {
+                FieldValue::Vec3(v) => {
+                    self.bounds_half_extents = v.max(Vec3::ZERO);
+                    true
+                }
+                _ => false,
+            },
+            "priority" => match value {
+                FieldValue::Int(v) => {
+                    self.priority = v as i32;
+                    true
+                }
+                _ => false,
+            },
+            "blend_distance" => match value {
+                FieldValue::Float(v) => {
+                    self.blend_distance = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "exposure" => match value {
+                FieldValue::Float(v) => {
+                    self.exposure = v.max(0.01);
+                    true
+                }
+                _ => false,
+            },
+            "bloom_intensity" => match value {
+                FieldValue::Float(v) => {
+                    self.bloom_intensity = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "bloom_threshold" => match value {
+                FieldValue::Float(v) => {
+                    self.bloom_threshold = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "ssao_strength" => match value {
+                FieldValue::Float(v) => {
+                    self.ssao_strength = v.clamp(0.0, 2.0);
+                    true
+                }
+                _ => false,
+            },
+            "ssgi_intensity" => match value {
+                FieldValue::Float(v) => {
+                    self.ssgi_intensity = v.clamp(0.0, 2.0);
+                    true
+                }
+                _ => false,
+            },
+            "fog_enabled" => match value {
+                FieldValue::Bool(v) => {
+                    self.fog_enabled = v;
+                    true
+                }
+                _ => false,
+            },
+            "fog_density" => match value {
+                FieldValue::Float(v) => {
+                    self.fog_density = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "fog_color" => match value.as_color() {
+                Some(c) => {
+                    self.fog_color = [c[0], c[1], c[2]];
+                    true
+                }
+                None => false,
+            },
+            "fog_height_falloff" => match value {
+                FieldValue::Float(v) => {
+                    self.fog_height_falloff = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "fog_scattering" => match value {
+                FieldValue::Float(v) => {
+                    self.fog_scattering = v.clamp(0.0, 1.0);
+                    true
+                }
+                _ => false,
+            },
+            "vignette_intensity" => match value {
+                FieldValue::Float(v) => {
+                    self.vignette_intensity = v.clamp(0.0, 1.0);
+                    true
+                }
+                _ => false,
+            },
+            "chromatic_aberration" => match value {
+                FieldValue::Float(v) => {
+                    self.chromatic_aberration = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "saturation" => match value {
+                FieldValue::Float(v) => {
+                    self.saturation = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "contrast" => match value {
+                FieldValue::Float(v) => {
+                    self.contrast = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "temperature" => match value {
+                FieldValue::Float(v) => {
+                    self.temperature = v.clamp(-1.0, 1.0);
+                    true
+                }
+                _ => false,
+            },
+            "tint" => match value {
+                FieldValue::Float(v) => {
+                    self.tint = v.clamp(-1.0, 1.0);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Blended post-processing parameters evaluated at a camera position.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ResolvedPostProcess {
+    pub exposure: f32,
+    pub bloom_intensity: f32,
+    pub bloom_threshold: f32,
+    pub ssao_strength: f32,
+    pub ssgi_intensity: f32,
+    pub fog_enabled: bool,
+    pub fog_density: f32,
+    pub fog_color: [f32; 3],
+    pub fog_height_falloff: f32,
+    pub fog_scattering: f32,
+    pub vignette_intensity: f32,
+    pub chromatic_aberration: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub temperature: f32,
+    pub tint: f32,
+}
+
+impl Default for ResolvedPostProcess {
+    fn default() -> Self {
+        let vol = PostProcessVolume::default();
+        Self {
+            exposure: vol.exposure,
+            bloom_intensity: vol.bloom_intensity,
+            bloom_threshold: vol.bloom_threshold,
+            ssao_strength: vol.ssao_strength,
+            ssgi_intensity: vol.ssgi_intensity,
+            fog_enabled: vol.fog_enabled,
+            fog_density: vol.fog_density,
+            fog_color: vol.fog_color,
+            fog_height_falloff: vol.fog_height_falloff,
+            fog_scattering: vol.fog_scattering,
+            vignette_intensity: vol.vignette_intensity,
+            chromatic_aberration: vol.chromatic_aberration,
+            saturation: vol.saturation,
+            contrast: vol.contrast,
+            temperature: vol.temperature,
+            tint: vol.tint,
+        }
+    }
+}
+
+impl ResolvedPostProcess {
+    fn blend_from_volume(&mut self, vol: &PostProcessVolume, weight: f32) {
+        let w = weight.clamp(0.0, 1.0);
+        if w <= 0.0 {
+            return;
+        }
+        let lerp = |a: f32, b: f32| a + (b - a) * w;
+        self.exposure = lerp(self.exposure, vol.exposure);
+        self.bloom_intensity = lerp(self.bloom_intensity, vol.bloom_intensity);
+        self.bloom_threshold = lerp(self.bloom_threshold, vol.bloom_threshold);
+        self.ssao_strength = lerp(self.ssao_strength, vol.ssao_strength);
+        self.ssgi_intensity = lerp(self.ssgi_intensity, vol.ssgi_intensity);
+        if w >= 0.5 {
+            self.fog_enabled = vol.fog_enabled;
+        }
+        self.fog_density = lerp(self.fog_density, vol.fog_density);
+        self.fog_color = [
+            lerp(self.fog_color[0], vol.fog_color[0]),
+            lerp(self.fog_color[1], vol.fog_color[1]),
+            lerp(self.fog_color[2], vol.fog_color[2]),
+        ];
+        self.fog_height_falloff = lerp(self.fog_height_falloff, vol.fog_height_falloff);
+        self.fog_scattering = lerp(self.fog_scattering, vol.fog_scattering);
+        self.vignette_intensity = lerp(self.vignette_intensity, vol.vignette_intensity);
+        self.chromatic_aberration = lerp(self.chromatic_aberration, vol.chromatic_aberration);
+        self.saturation = lerp(self.saturation, vol.saturation);
+        self.contrast = lerp(self.contrast, vol.contrast);
+        self.temperature = lerp(self.temperature, vol.temperature);
+        self.tint = lerp(self.tint, vol.tint);
+    }
+}
+
+/// Resolves active [`PostProcessVolume`] components at `camera_pos`.
+///
+/// Global volumes blend first in ascending `priority` order, followed by bounded box volumes in
+/// ascending `priority` order using smooth signed-distance falloff over `blend_distance`.
+pub fn resolve_post_process(scene: &crate::scene::Scene, camera_pos: Vec3) -> ResolvedPostProcess {
+    let mut globals: Vec<(i32, [u8; 16], PostProcessVolume)> = Vec::new();
+    let mut locals: Vec<(i32, [u8; 16], PostProcessVolume, Mat4)> = Vec::new();
+
+    for (vol, gt, tf, active, guid) in scene
+        .world
+        .query::<(
+            &PostProcessVolume,
+            Option<&GlobalTransform>,
+            Option<&Transform>,
+            Option<&Active>,
+            Option<&aether_core::EntityGuid>,
+        )>()
+        .iter()
+    {
+        if active.is_some_and(|a| !a.0) {
+            continue;
+        }
+        let guid_bytes = guid.map_or([0u8; 16], |g| *g.as_uuid().as_bytes());
+        if vol.is_global {
+            globals.push((vol.priority, guid_bytes, *vol));
+        } else {
+            let world = gt
+                .map(|g| g.0)
+                .unwrap_or_else(|| tf.map_or(Mat4::IDENTITY, |t| t.local_matrix()));
+            locals.push((vol.priority, guid_bytes, *vol, world));
+        }
+    }
+
+    globals.sort_by_key(|(priority, guid_bytes, _)| (*priority, *guid_bytes));
+    locals.sort_by_key(|(priority, guid_bytes, _, _)| (*priority, *guid_bytes));
+
+    let mut resolved = ResolvedPostProcess::default();
+    for (_, _, vol) in &globals {
+        resolved.blend_from_volume(vol, 1.0);
+    }
+
+    for (_, _, vol, world) in &locals {
+        let weight = box_volume_weight(camera_pos, *world, vol.bounds_half_extents, vol.blend_distance);
+        resolved.blend_from_volume(vol, weight);
+    }
+
+    resolved
+}
+
+fn box_volume_weight(camera_pos: Vec3, world: Mat4, half_extents: Vec3, blend_distance: f32) -> f32 {
+    let (scale, raw_rot, pos) = world.to_scale_rotation_translation();
+    let rot = if raw_rot.length_squared() > 1e-8 {
+        raw_rot.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let scaled_half = half_extents.max(Vec3::ZERO) * scale.abs();
+    let local_p = rot.conjugate() * (camera_pos - pos);
+    let q = local_p.abs() - scaled_half;
+    let outside_dist = q.max(Vec3::ZERO).length();
+
+    if outside_dist <= 0.0 {
+        return 1.0;
+    }
+    if blend_distance <= 0.0 || outside_dist >= blend_distance {
+        return 0.0;
+    }
+    let t = (1.0 - outside_dist / blend_distance).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Priority-driven virtual camera component evaluated by [`crate::VirtualCameraBrain`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VirtualCamera {
+    pub priority: i32,
+    pub active: bool,
+    pub fov_y_deg: f32,
+    pub near: f32,
+    pub far: f32,
+    pub follow_target: Option<aether_core::EntityGuid>,
+    pub follow_offset: Vec3,
+    pub look_at_target: Option<aether_core::EntityGuid>,
+    pub damping: f32,
+    pub blend_time: f32,
+    pub shake_amplitude: f32,
+    pub shake_frequency: f32,
+}
+
+impl Default for VirtualCamera {
+    fn default() -> Self {
+        Self {
+            priority: 0,
+            active: true,
+            fov_y_deg: 48.0,
+            near: 0.1,
+            far: 400.0,
+            follow_target: None,
+            follow_offset: Vec3::new(0.0, 2.5, 7.0),
+            look_at_target: None,
+            damping: 6.0,
+            blend_time: 0.75,
+            shake_amplitude: 0.0,
+            shake_frequency: 8.0,
+        }
+    }
+}
+
+const VIRTUAL_CAMERA_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("priority", FieldWidget::Default, false),
+    FieldMeta::new("active", FieldWidget::Default, false),
+    FieldMeta::new(
+        "fov_y_deg",
+        FieldWidget::Slider {
+            min: 1.0,
+            max: 170.0,
+        },
+        false,
+    ),
+    FieldMeta::new("near", FieldWidget::DragSpeed(0.01), false),
+    FieldMeta::new("far", FieldWidget::DragSpeed(1.0), false),
+    FieldMeta::new("follow_target", FieldWidget::Default, false),
+    FieldMeta::new("follow_offset", FieldWidget::DragSpeed(0.1), false),
+    FieldMeta::new("look_at_target", FieldWidget::Default, false),
+    FieldMeta::new("damping", FieldWidget::DragSpeed(0.1), false),
+    FieldMeta::new("blend_time", FieldWidget::DragSpeed(0.05), false),
+    FieldMeta::new("shake_amplitude", FieldWidget::DragSpeed(0.01), false),
+    FieldMeta::new("shake_frequency", FieldWidget::DragSpeed(0.25), false),
+];
+
+fn parse_optional_guid(s: &str) -> Option<Option<aether_core::EntityGuid>> {
+    if s.is_empty() {
+        Some(None)
+    } else {
+        aether_core::uuid::Uuid::parse_str(s)
+            .ok()
+            .map(|u| Some(aether_core::EntityGuid::from_uuid(u)))
+    }
+}
+
+impl Reflect for VirtualCamera {
+    fn type_name(&self) -> &'static str {
+        "VirtualCamera"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        VIRTUAL_CAMERA_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "priority" => Some(FieldValue::Int(i64::from(self.priority))),
+            "active" => Some(FieldValue::Bool(self.active)),
+            "fov_y_deg" => Some(FieldValue::Float(self.fov_y_deg)),
+            "near" => Some(FieldValue::Float(self.near)),
+            "far" => Some(FieldValue::Float(self.far)),
+            "follow_target" => Some(FieldValue::String(
+                self.follow_target.map_or_else(String::new, |g| g.to_string()),
+            )),
+            "follow_offset" => Some(FieldValue::Vec3(self.follow_offset)),
+            "look_at_target" => Some(FieldValue::String(
+                self.look_at_target.map_or_else(String::new, |g| g.to_string()),
+            )),
+            "damping" => Some(FieldValue::Float(self.damping)),
+            "blend_time" => Some(FieldValue::Float(self.blend_time)),
+            "shake_amplitude" => Some(FieldValue::Float(self.shake_amplitude)),
+            "shake_frequency" => Some(FieldValue::Float(self.shake_frequency)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "priority" => match value {
+                FieldValue::Int(v) => {
+                    self.priority = v as i32;
+                    true
+                }
+                _ => false,
+            },
+            "active" => match value {
+                FieldValue::Bool(v) => {
+                    self.active = v;
+                    true
+                }
+                _ => false,
+            },
+            "fov_y_deg" => match value {
+                FieldValue::Float(v) => {
+                    self.fov_y_deg = v.clamp(1.0, 170.0);
+                    true
+                }
+                _ => false,
+            },
+            "near" => match value {
+                FieldValue::Float(v) => {
+                    self.near = v.max(0.001);
+                    true
+                }
+                _ => false,
+            },
+            "far" => match value {
+                FieldValue::Float(v) => {
+                    self.far = v.max(self.near + 0.001);
+                    true
+                }
+                _ => false,
+            },
+            "follow_target" => match value {
+                FieldValue::String(s) => match parse_optional_guid(&s) {
+                    Some(g) => {
+                        self.follow_target = g;
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            },
+            "follow_offset" => match value {
+                FieldValue::Vec3(v) => {
+                    self.follow_offset = v;
+                    true
+                }
+                _ => false,
+            },
+            "look_at_target" => match value {
+                FieldValue::String(s) => match parse_optional_guid(&s) {
+                    Some(g) => {
+                        self.look_at_target = g;
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            },
+            "damping" => match value {
+                FieldValue::Float(v) => {
+                    self.damping = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "blend_time" => match value {
+                FieldValue::Float(v) => {
+                    self.blend_time = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "shake_amplitude" => match value {
+                FieldValue::Float(v) => {
+                    self.shake_amplitude = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "shake_frequency" => match value {
+                FieldValue::Float(v) => {
+                    self.shake_frequency = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Particle emitter component referencing a `.fx.ron` asset or optional fallback preset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParticleEmitterComponent {
+    pub asset_path: String,
+    pub playing: bool,
+    pub seed: u32,
+    pub intensity_scale: f32,
+    pub preset_fallback: Option<String>,
+}
+
+impl Default for ParticleEmitterComponent {
+    fn default() -> Self {
+        Self {
+            asset_path: String::new(),
+            playing: true,
+            seed: 1,
+            intensity_scale: 1.0,
+            preset_fallback: None,
         }
     }
 }

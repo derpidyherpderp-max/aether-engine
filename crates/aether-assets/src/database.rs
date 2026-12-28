@@ -54,6 +54,7 @@ pub enum AssetKind {
     Animation,
     Sequence,
     Tilemap,
+    ParticleFx,
     Audio,
     Unknown,
 }
@@ -91,6 +92,9 @@ impl AssetKind {
         }
         if lower_name.ends_with(".tilemap.ron") {
             return Self::Tilemap;
+        }
+        if lower_name.ends_with(".fx.ron") {
+            return Self::ParticleFx;
         }
 
         let ext = path

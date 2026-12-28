@@ -2,14 +2,15 @@ use aether_core::{FieldValue, Reflect};
 use aether_scene::{
     apply_all_overrides_to_prefab, apply_override_to_prefab, compute_prefab_diff,
     create_prefab_variant, from_ron_string, instantiate_prefab, load_prefab_ron, load_scene_ron,
-    revert_all_prefab_overrides, revert_prefab_field, save_prefab_ron, save_scene_ron,
-    to_ron_string, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType,
-    CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
+    resolve_post_process, revert_all_prefab_overrides, revert_prefab_field, save_prefab_ron,
+    save_scene_ron, to_ron_string, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef,
+    BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
     Collider3DShape, CommandHistory, EditorCommand, GlobalTransform, LayerMask, Light2D,
     Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource, Name,
-    PrefabData, PrefabInstance, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
-    Scene, SceneError, SceneSnapshot, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D,
-    Transform,
+    ParticleEmitterComponent, PostProcessVolume, PrefabData, PrefabInstance, PrimitiveKind,
+    ResolvedPostProcess, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, SceneError,
+    SceneSnapshot, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
+    VirtualCamera, VirtualCameraBrain,
 };
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::collections::HashMap;
@@ -195,6 +196,7 @@ fn ron_round_trip_preserves_every_component_and_hierarchy() {
         },
         cast_shadows: true,
         visible: true,
+        use_meshlets: true,
     };
     let rb3d = RigidBody3DDesc {
         body_type: BodyType::Dynamic,
@@ -825,3 +827,464 @@ fn prefab_diff_revert_apply_and_variant() {
     );
     assert_eq!(live.world.get::<&Light2D>(vinst).unwrap().radius, 11.0);
 }
+
+#[test]
+fn m3_components_round_trip_duplicate_and_meshlets_default() {
+    // Legacy MeshRenderer RON omitting use_meshlets must deserialize with false.
+    let legacy_mr_ron = "(mesh:Primitive(Cube),material:(base_color:(1.0,1.0,1.0,1.0),metallic:0.0,roughness:0.5,emissive:(0.0,0.0,0.0),emissive_strength:1.0,albedo_texture:None),cast_shadows:true,visible:true)";
+    let legacy_mr: MeshRenderer = ron::from_str(legacy_mr_ron).expect("legacy MeshRenderer");
+    assert!(!legacy_mr.use_meshlets);
+
+    // Partial RON for new M3 components falls back to Default.
+    assert_eq!(
+        ron::from_str::<PostProcessVolume>("()").unwrap(),
+        PostProcessVolume::default()
+    );
+    assert_eq!(
+        ron::from_str::<VirtualCamera>("()").unwrap(),
+        VirtualCamera::default()
+    );
+    assert_eq!(
+        ron::from_str::<ParticleEmitterComponent>("()").unwrap(),
+        ParticleEmitterComponent::default()
+    );
+
+    let follow_guid = aether_core::EntityGuid::new();
+    let look_guid = aether_core::EntityGuid::new();
+    let ppv = PostProcessVolume {
+        is_global: false,
+        bounds_half_extents: Vec3::new(3.0, 4.0, 5.0),
+        priority: 7,
+        blend_distance: 1.5,
+        exposure: 1.35,
+        bloom_intensity: 0.72,
+        bloom_threshold: 0.9,
+        ssao_strength: 0.8,
+        ssgi_intensity: 0.6,
+        fog_enabled: false,
+        fog_density: 0.02,
+        fog_color: [0.2, 0.3, 0.4],
+        fog_height_falloff: 0.25,
+        fog_scattering: 0.4,
+        vignette_intensity: 0.3,
+        chromatic_aberration: 0.004,
+        saturation: 1.2,
+        contrast: 1.1,
+        temperature: -0.2,
+        tint: 0.15,
+    };
+    let vcam = VirtualCamera {
+        priority: 12,
+        active: true,
+        fov_y_deg: 55.0,
+        near: 0.2,
+        far: 600.0,
+        follow_target: Some(follow_guid),
+        follow_offset: Vec3::new(1.0, 3.0, 8.0),
+        look_at_target: Some(look_guid),
+        damping: 4.5,
+        blend_time: 1.25,
+        shake_amplitude: 0.15,
+        shake_frequency: 11.0,
+    };
+    let emitter = ParticleEmitterComponent {
+        asset_path: "fx/sparks.fx.ron".into(),
+        playing: false,
+        seed: 42,
+        intensity_scale: 1.75,
+        preset_fallback: Some("fire".into()),
+    };
+    let mr = MeshRenderer {
+        use_meshlets: true,
+        ..Default::default()
+    };
+
+    let mut scene = Scene::new("M3RoundTrip");
+    let e = scene.spawn_entity("M3Actor");
+    scene.world.insert(e, (mr.clone(), ppv, vcam, emitter.clone())).unwrap();
+
+    let dup = scene.duplicate_subtree(e).unwrap();
+    assert!(scene.world.get::<&MeshRenderer>(dup).unwrap().use_meshlets);
+    assert_eq!(*scene.world.get::<&PostProcessVolume>(dup).unwrap(), ppv);
+    assert_eq!(*scene.world.get::<&VirtualCamera>(dup).unwrap(), vcam);
+    assert_eq!(
+        *scene.world.get::<&ParticleEmitterComponent>(dup).unwrap(),
+        emitter
+    );
+
+    let ron_str = to_ron_string(&scene).unwrap();
+    let loaded = from_ron_string(&ron_str).unwrap();
+    let le = loaded.find_by_name("M3Actor").unwrap();
+    assert_eq!(*loaded.world.get::<&MeshRenderer>(le).unwrap(), mr);
+    assert_eq!(*loaded.world.get::<&PostProcessVolume>(le).unwrap(), ppv);
+    assert_eq!(*loaded.world.get::<&VirtualCamera>(le).unwrap(), vcam);
+    assert_eq!(
+        *loaded.world.get::<&ParticleEmitterComponent>(le).unwrap(),
+        emitter
+    );
+}
+
+#[test]
+fn m3_reflection_coverage_for_post_process_and_virtual_camera() {
+    let mut ppv = PostProcessVolume::default();
+    assert_eq!(ppv.type_name(), "PostProcessVolume");
+    for meta in ppv.fields() {
+        assert!(
+            ppv.get_field(meta.name).is_some(),
+            "missing get_field for PostProcessVolume.{}",
+            meta.name
+        );
+    }
+    assert!(ppv.set_field("exposure", FieldValue::Float(-5.0)));
+    assert_eq!(ppv.exposure, 0.01);
+    assert!(ppv.set_field("fog_color", FieldValue::Vec3(Vec3::new(0.1, 0.2, 0.3))));
+    assert_eq!(ppv.fog_color, [0.1, 0.2, 0.3]);
+    assert!(ppv.set_field("temperature", FieldValue::Float(2.0)));
+    assert_eq!(ppv.temperature, 1.0);
+    assert!(ppv.set_field("tint", FieldValue::Float(-3.0)));
+    assert_eq!(ppv.tint, -1.0);
+    assert!(ppv.set_field("bounds_half_extents", FieldValue::Vec3(Vec3::new(-1.0, 2.0, 3.0))));
+    assert_eq!(ppv.bounds_half_extents, Vec3::new(0.0, 2.0, 3.0));
+    assert!(ppv.set_field("priority", FieldValue::Int(-4)));
+    assert_eq!(ppv.priority, -4);
+    assert!(ppv.set_field("fog_enabled", FieldValue::Bool(false)));
+    assert!(!ppv.fog_enabled);
+
+    let mut vcam = VirtualCamera::default();
+    assert_eq!(vcam.type_name(), "VirtualCamera");
+    for meta in vcam.fields() {
+        assert!(
+            vcam.get_field(meta.name).is_some(),
+            "missing get_field for VirtualCamera.{}",
+            meta.name
+        );
+    }
+    let target_guid = aether_core::EntityGuid::new();
+    assert!(vcam.set_field("follow_target", FieldValue::String(target_guid.to_string())));
+    assert_eq!(vcam.follow_target, Some(target_guid));
+    assert!(!vcam.set_field("follow_target", FieldValue::String("not-a-guid".into())));
+    assert!(vcam.set_field("follow_target", FieldValue::String(String::new())));
+    assert_eq!(vcam.follow_target, None);
+    assert!(vcam.set_field("look_at_target", FieldValue::String(target_guid.to_string())));
+    assert_eq!(vcam.look_at_target, Some(target_guid));
+    assert!(vcam.set_field("fov_y_deg", FieldValue::Float(200.0)));
+    assert_eq!(vcam.fov_y_deg, 170.0);
+    assert!(vcam.set_field("near", FieldValue::Float(5.0)));
+    assert!(vcam.set_field("far", FieldValue::Float(1.0)));
+    assert!(vcam.far > vcam.near);
+    assert!(vcam.set_field("damping", FieldValue::Float(-2.0)));
+    assert_eq!(vcam.damping, 0.0);
+}
+
+#[test]
+fn resolve_post_process_respects_active_priority_and_box_blend_distance() {
+    let mut scene = Scene::new("PostProcess");
+    assert_eq!(
+        resolve_post_process(&scene, Vec3::ZERO),
+        ResolvedPostProcess::default()
+    );
+
+    // Lower-priority global volume.
+    let g_low = scene.spawn_entity("GlobalLow");
+    scene
+        .world
+        .insert_one(
+            g_low,
+            PostProcessVolume {
+                is_global: true,
+                priority: 1,
+                exposure: 0.5,
+                bloom_intensity: 0.2,
+                fog_color: [0.2, 0.2, 0.2],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Higher-priority global volume overrides GlobalLow.
+    let g_high = scene.spawn_entity("GlobalHigh");
+    scene
+        .world
+        .insert_one(
+            g_high,
+            PostProcessVolume {
+                is_global: true,
+                priority: 5,
+                exposure: 1.0,
+                bloom_intensity: 0.4,
+                fog_enabled: true,
+                fog_color: [0.4, 0.5, 0.6],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Inactive global volume with even higher priority must be ignored.
+    let g_off = scene.spawn_entity("GlobalOff");
+    scene
+        .world
+        .insert(
+            g_off,
+            (
+                Active(false),
+                PostProcessVolume {
+                    is_global: true,
+                    priority: 99,
+                    exposure: 9.0,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+
+    let base = resolve_post_process(&scene, Vec3::new(100.0, 0.0, 0.0));
+    assert!((base.exposure - 1.0).abs() < 1e-5);
+    assert!((base.bloom_intensity - 0.4).abs() < 1e-5);
+
+    // Bounded box volume centered at (10, 0, 0), half-extents (2, 2, 2), blend_distance 4.
+    let local = scene.spawn_entity("CaveVolume");
+    scene
+        .world
+        .insert(
+            local,
+            (
+                Transform::from_position(Vec3::new(10.0, 0.0, 0.0)),
+                PostProcessVolume {
+                    is_global: false,
+                    bounds_half_extents: Vec3::splat(2.0),
+                    priority: 10,
+                    blend_distance: 4.0,
+                    exposure: 3.0,
+                    fog_enabled: false,
+                    fog_color: [0.0, 0.1, 0.2],
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+
+    // Hard-cutoff local volume at (30, 0, 0).
+    let hard = scene.spawn_entity("HardVolume");
+    scene
+        .world
+        .insert(
+            hard,
+            (
+                Transform::from_position(Vec3::new(30.0, 0.0, 0.0)),
+                PostProcessVolume {
+                    is_global: false,
+                    bounds_half_extents: Vec3::splat(2.0),
+                    priority: 20,
+                    blend_distance: 0.0,
+                    exposure: 5.0,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+
+    // Rotated + scaled box volume at (-10, 0, 0), 90 deg around Y, scale (2, 1, 1).
+    // Local half-extents (1, 1, 4) scaled => (2, 1, 4), rotated 90 deg around Y => world X half=4, Z half=2.
+    let rot_box = scene.spawn_entity("RotatedVolume");
+    scene
+        .world
+        .insert(
+            rot_box,
+            (
+                Transform::from_pos_rot_scale(
+                    Vec3::new(-10.0, 0.0, 0.0),
+                    Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    Vec3::new(2.0, 1.0, 1.0),
+                ),
+                PostProcessVolume {
+                    is_global: false,
+                    bounds_half_extents: Vec3::new(1.0, 1.0, 4.0),
+                    priority: 15,
+                    blend_distance: 2.0,
+                    exposure: 2.0,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+
+    scene.propagate_transforms();
+
+    // Inside CaveVolume => weight 1.0.
+    let inside = resolve_post_process(&scene, Vec3::new(10.0, 0.0, 0.0));
+    assert!((inside.exposure - 3.0).abs() < 1e-5);
+    assert!(!inside.fog_enabled);
+
+    // Midpoint of blend zone (x = 12 + 2 = 14) => smoothstep(0.5) = 0.5 exactly.
+    let mid = resolve_post_process(&scene, Vec3::new(14.0, 0.0, 0.0));
+    assert!((mid.exposure - 2.0).abs() < 1e-5, "got {}", mid.exposure);
+    assert!(!mid.fog_enabled);
+
+    // Far side (x = 16.5 => dist 4.5 >= 4.0) => weight 0.0.
+    let outside = resolve_post_process(&scene, Vec3::new(16.5, 0.0, 0.0));
+    assert!((outside.exposure - 1.0).abs() < 1e-5);
+    assert!(outside.fog_enabled);
+
+    // Hard cutoff box: just outside (x = 27.99) = base, inside (x = 28.1) = 5.0.
+    assert!((resolve_post_process(&scene, Vec3::new(27.99, 0.0, 0.0)).exposure - 1.0).abs() < 1e-5);
+    assert!((resolve_post_process(&scene, Vec3::new(28.1, 0.0, 0.0)).exposure - 5.0).abs() < 1e-5);
+
+    // Rotated box extends to x = -10 + 4 = -6; x = -6.2 is inside, x = -5.0 is midpoint of blend_distance=2.0.
+    assert!((resolve_post_process(&scene, Vec3::new(-6.2, 0.0, 0.0)).exposure - 2.0).abs() < 1e-5);
+    assert!((resolve_post_process(&scene, Vec3::new(-5.0, 0.0, 0.0)).exposure - 1.5).abs() < 1e-5);
+}
+
+#[test]
+fn virtual_camera_brain_priority_tiebreak_follow_look_at_damping_blend_and_shake() {
+    let mut scene = Scene::new("VCamTest");
+    let mut brain = VirtualCameraBrain::new();
+    assert!(brain.evaluate(&scene, 0.016).is_none());
+    assert_eq!(brain.active_camera_guid(), None);
+    assert_eq!(brain.blend_progress(), None);
+
+    // Deterministic tie-break: spawn higher GUID first, lower GUID second; lower GUID wins.
+    let low_guid = aether_core::EntityGuid::from_uuid(aether_core::uuid::Uuid::from_u128(1));
+    let high_guid = aether_core::EntityGuid::from_uuid(aether_core::uuid::Uuid::from_u128(2));
+    let cam_high = scene.spawn_with_guid(high_guid, "CamHighGuid");
+    let cam_low = scene.spawn_with_guid(low_guid, "CamLowGuid");
+    scene
+        .world
+        .insert(
+            cam_high,
+            (
+                Transform::from_position(Vec3::new(10.0, 0.0, 0.0)),
+                VirtualCamera {
+                    priority: 5,
+                    damping: 0.0,
+                    blend_time: 1.0,
+                    fov_y_deg: 60.0,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+    scene
+        .world
+        .insert(
+            cam_low,
+            (
+                Transform::from_position(Vec3::new(0.0, 0.0, 10.0)),
+                VirtualCamera {
+                    priority: 5,
+                    damping: 0.0,
+                    blend_time: 1.0,
+                    fov_y_deg: 40.0,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+    scene.propagate_transforms();
+
+    let p0 = brain.evaluate(&scene, 0.016).unwrap();
+    assert_eq!(p0.active_camera, Some(low_guid));
+    assert_eq!(brain.active_camera_guid(), Some(low_guid));
+    assert_eq!(brain.blend_progress(), None);
+    assert!((p0.position - Vec3::new(0.0, 0.0, 10.0)).length() < 1e-4);
+
+    // Deactivating CamLow switches and cross-blends smoothly to CamHigh.
+    scene.world.get::<&mut VirtualCamera>(cam_low).unwrap().active = false;
+    let p_mid = brain.evaluate(&scene, 0.5).unwrap();
+    assert_eq!(p_mid.active_camera, Some(high_guid));
+    let prog = brain.blend_progress().expect("must be mid-blend");
+    assert!((prog - 0.5).abs() < 1e-5);
+    assert!((p_mid.position - Vec3::new(5.0, 0.0, 5.0)).length() < 1e-4);
+    assert!((p_mid.fov_y_deg - 50.0).abs() < 1e-4);
+
+    // Finishing the blend reaches CamHigh and clears blend_progress.
+    let p_end = brain.evaluate(&scene, 0.6).unwrap();
+    assert_eq!(brain.blend_progress(), None);
+    assert!((p_end.position - Vec3::new(10.0, 0.0, 0.0)).length() < 1e-4);
+    assert!((p_end.fov_y_deg - 60.0).abs() < 1e-4);
+
+    // Active(false) camera is ignored.
+    scene.world.insert_one(cam_high, Active(false)).unwrap();
+    assert!(brain.evaluate(&scene, 0.016).is_none());
+
+    // Follow + look-at + damping + Transform fallback (remove GlobalTransform on target).
+    let parent = scene.spawn_entity("Parent");
+    let target = scene.spawn_entity("Target");
+    let target_guid = scene.guid_of(target).unwrap();
+    scene.set_parent(target, Some(parent)).unwrap();
+    scene
+        .world
+        .insert_one(parent, Transform::from_position(Vec3::new(4.0, 0.0, 0.0)))
+        .unwrap();
+    scene
+        .world
+        .insert_one(target, Transform::from_position(Vec3::new(0.0, 2.0, 0.0)))
+        .unwrap();
+    scene.propagate_transforms();
+
+    let follow_cam = scene.spawn_entity("FollowCam");
+    let follow_cam_guid = scene.guid_of(follow_cam).unwrap();
+    scene
+        .world
+        .insert_one(
+            follow_cam,
+            VirtualCamera {
+                priority: 20,
+                active: true,
+                follow_target: Some(target_guid),
+                follow_offset: Vec3::new(0.0, 0.0, 5.0),
+                look_at_target: Some(target_guid),
+                damping: 5.0,
+                blend_time: 0.0,
+                shake_amplitude: 0.0,
+                shake_frequency: 8.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // First frame snaps to follow target world position (4, 2, 0) + offset (0, 0, 5) = (4, 2, 5).
+    let pf0 = brain.evaluate(&scene, 0.016).unwrap();
+    assert_eq!(pf0.active_camera, Some(follow_cam_guid));
+    assert!((pf0.position - Vec3::new(4.0, 2.0, 5.0)).length() < 1e-4);
+    assert!((pf0.rotation * Vec3::NEG_Z - Vec3::NEG_Z).length() < 1e-4);
+
+    // Move target to (14, 2, 0); damping moves partway toward (14, 2, 5).
+    scene
+        .world
+        .insert_one(parent, Transform::from_position(Vec3::new(14.0, 0.0, 0.0)))
+        .unwrap();
+    scene.propagate_transforms();
+    let pf1 = brain.evaluate(&scene, 0.1).unwrap();
+    assert!(pf1.position.x > 4.0 && pf1.position.x < 14.0, "got {}", pf1.position.x);
+    let mut pf_conv = pf1;
+    for _ in 0..40 {
+        pf_conv = brain.evaluate(&scene, 0.1).unwrap();
+    }
+    assert!((pf_conv.position - Vec3::new(14.0, 2.0, 5.0)).length() < 1e-3);
+
+    // Fallback to Transform when GlobalTransform is absent.
+    let _ = scene.world.remove_one::<GlobalTransform>(target);
+    scene
+        .world
+        .insert_one(target, Transform::from_position(Vec3::new(-3.0, 1.0, 2.0)))
+        .unwrap();
+    brain.reset();
+    let p_fallback = brain.evaluate(&scene, 0.016).unwrap();
+    assert!((p_fallback.position - Vec3::new(-3.0, 1.0, 7.0)).length() < 1e-4);
+
+    // Deterministic smooth sine shake: two fresh brains produce identical poses.
+    scene.world.get::<&mut VirtualCamera>(follow_cam).unwrap().shake_amplitude = 0.25;
+    let mut b1 = VirtualCameraBrain::new();
+    let mut b2 = VirtualCameraBrain::new();
+    let base_no_shake = Vec3::new(-3.0, 1.0, 7.0);
+    let s1 = b1.evaluate(&scene, 0.125).unwrap();
+    let s2 = b2.evaluate(&scene, 0.125).unwrap();
+    assert_eq!(s1, s2);
+    let delta = (s1.position - base_no_shake).length();
+    assert!(delta > 1e-4 && delta < 0.4, "unexpected shake offset {delta}");
+
+    b1.reset();
+    assert_eq!(b1.active_camera_guid(), None);
+    assert_eq!(b1.blend_progress(), None);
+}
+

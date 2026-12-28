@@ -8,6 +8,7 @@ use crate::blueprint_panel;
 use crate::console_panel;
 use crate::content_panel;
 use crate::dock::EditorTab;
+use crate::fx_panel;
 use crate::inspector_panel;
 use crate::outliner_panel;
 use crate::profiler_panel;
@@ -41,6 +42,7 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::Outliner => outliner_panel::show(self.app, ui),
             EditorTab::Inspector => inspector_panel::show(self.app, ui),
             EditorTab::ShaderGraph => shader_graph_panel::show(self.app, ui),
+            EditorTab::AetherFx => fx_panel::show(self.app, ui),
             EditorTab::Blueprint => blueprint_panel::show(self.app, ui),
             EditorTab::Script => script_panel::show(self.app, ui),
             EditorTab::Sequencer => sequencer_panel::show(self.app, ui),
@@ -60,6 +62,7 @@ impl TabViewer for EditorTabViewer<'_> {
         match tab {
             EditorTab::Viewport
             | EditorTab::ShaderGraph
+            | EditorTab::AetherFx
             | EditorTab::Blueprint
             | EditorTab::Script
             | EditorTab::Sequencer

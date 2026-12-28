@@ -33,10 +33,18 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     ui.add_space(6.0);
 
-    ui.horizontal_top(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        let total_w = ui.available_width();
+        let wide = total_w >= 640.0;
+
         // Left: sparkline chart
-        let graph_w = (ui.available_width() * 0.62).max(180.0);
-        let graph_h = ui.available_height().clamp(84.0, 170.0);
+        let graph_w = if wide {
+            (total_w * 0.48).clamp(180.0, 560.0)
+        } else {
+            total_w.max(180.0)
+        };
+        let graph_h = ui.available_height().clamp(84.0, 152.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(graph_w, graph_h), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(rect);
 
@@ -86,12 +94,21 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             painter.add(Shape::line(pts, Stroke::new(1.8, theme::ACCENT_CYAN)));
         }
 
-        // Right: per-subsystem timing breakdown
+        // Middle: per-subsystem timing breakdown
+        let sub_w = if wide {
+            ((total_w - graph_w - 42.0) * 0.48).max(145.0)
+        } else {
+            ((total_w - 18.0) * 0.48).max(145.0)
+        };
         theme::card_frame().show(ui, |ui| {
-            let right_w = ui.available_width().max(150.0);
-            ui.set_width(right_w);
-            ui.label(RichText::new("Subsystem Breakdown").strong().size(11.5).color(theme::TEXT_PRIMARY));
-            ui.add_space(4.0);
+            ui.set_width(sub_w);
+            ui.label(
+                RichText::new("Subsystem Breakdown")
+                    .strong()
+                    .size(11.0)
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(3.0);
             let scopes = [
                 ("Physics", app.profiler.last_scope_ms("Physics"), theme::ACCENT_AMBER),
                 ("Scripts", app.profiler.last_scope_ms("Scripts"), theme::ACCENT_GREEN),
@@ -101,25 +118,100 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             let bar_max = 16.6f32;
             for (name, ms, col) in scopes {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{name:<8}")).monospace().size(10.5).color(theme::TEXT_MUTED));
-                    let bar_w = (ui.available_width() - 56.0).max(32.0);
-                    let (br, _) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
+                    ui.label(
+                        RichText::new(format!("{name:<7}"))
+                            .monospace()
+                            .size(10.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    let bar_w = (ui.available_width() - 48.0).max(24.0);
+                    let (br, _) =
+                        ui.allocate_exact_size(egui::vec2(bar_w, 9.0), egui::Sense::hover());
                     ui.painter().rect_filled(br, CornerRadius::same(2), theme::BG_INPUT);
                     let frac = (ms / bar_max).clamp(0.03, 1.0);
                     ui.painter().rect_filled(
-                        Rect::from_min_size(br.left_top(), egui::vec2(br.width() * frac, br.height())),
+                        Rect::from_min_size(
+                            br.left_top(),
+                            egui::vec2(br.width() * frac, br.height()),
+                        ),
                         CornerRadius::same(2),
                         col,
                     );
-                    ui.label(RichText::new(format!("{ms:4.2}ms")).monospace().size(10.0).color(theme::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new(format!("{ms:4.1}ms"))
+                            .monospace()
+                            .size(9.5)
+                            .color(theme::TEXT_PRIMARY),
+                    );
                 });
             }
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.label(
                 RichText::new(format!("GPU: {} ({})", app.adapter_name, app.backend_name))
-                    .size(10.0)
+                    .size(9.5)
                     .color(theme::TEXT_DIM),
             );
+        });
+
+        // Right: AAA Pipeline Stats card
+        let aaa_w = if wide {
+            (total_w - graph_w - sub_w - 42.0).max(165.0)
+        } else {
+            ((total_w - 18.0) * 0.48).max(165.0)
+        };
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(aaa_w);
+            ui.label(
+                RichText::new("AAA Pipeline Stats")
+                    .strong()
+                    .size(11.0)
+                    .color(theme::ACCENT_CYAN),
+            );
+            ui.add_space(3.0);
+            let rows = [
+                (
+                    "Transient Aliasing",
+                    format!(
+                        "{} / {} slots",
+                        stats.aliased_transient_slots, stats.logical_transient_resources
+                    ),
+                    theme::ACCENT_TEAL,
+                ),
+                (
+                    "Meshlets",
+                    format!("{} / {}", stats.meshlets_visible, stats.meshlets_total),
+                    theme::ACCENT_VIOLET,
+                ),
+                (
+                    "GPU Culled",
+                    format!("{}", stats.gpu_culled_instances),
+                    theme::ACCENT_AMBER,
+                ),
+                (
+                    "GPU Particles",
+                    format!("{}", stats.active_particles),
+                    Color32::from_rgb(0x38, 0xF2, 0xE6),
+                ),
+                (
+                    "Light Clusters",
+                    format!("{}", stats.active_light_clusters),
+                    theme::ACCENT_GOLD,
+                ),
+            ];
+            for (label, value, col) in rows {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(10.0).color(theme::TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(value)
+                                .monospace()
+                                .size(10.0)
+                                .strong()
+                                .color(col),
+                        );
+                    });
+                });
+            }
         });
     });
 }

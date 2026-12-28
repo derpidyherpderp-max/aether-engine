@@ -7,6 +7,7 @@ mod console_panel;
 mod content_panel;
 mod default_scene;
 mod dock;
+mod fx_panel;
 mod gizmo;
 mod gpu_bridge;
 mod host_bridge;
@@ -24,6 +25,7 @@ mod viewport_panel;
 
 use std::path::PathBuf;
 
+use aether_render::{RenderPath, ShadingMode};
 use anyhow::{bail, Result};
 use dock::EditorTab;
 
@@ -31,8 +33,32 @@ struct CliArgs {
     scene: Option<PathBuf>,
     screenshot: Option<(u32, PathBuf)>,
     focus_tab: Option<EditorTab>,
+    render_path: Option<RenderPath>,
+    shading_mode: Option<ShadingMode>,
     width: u32,
     height: u32,
+}
+
+fn parse_render_path(s: &str) -> Result<RenderPath> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "forward" | "forward+" | "forward-plus" | "fwd+" => Ok(RenderPath::ForwardPlus),
+        "deferred" => Ok(RenderPath::Deferred),
+        other => bail!("unknown render path '{other}' (expected: forward|deferred)"),
+    }
+}
+
+fn parse_shading_mode(s: &str) -> Result<ShadingMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "lit" => Ok(ShadingMode::Lit),
+        "wireframe" => Ok(ShadingMode::Wireframe),
+        "unlit" => Ok(ShadingMode::Unlit),
+        "normals" => Ok(ShadingMode::Normals),
+        "meshlets" | "meshlet" => Ok(ShadingMode::Meshlets),
+        "gi" | "global-illumination" | "ssgi" => Ok(ShadingMode::GlobalIllumination),
+        other => bail!(
+            "unknown shading mode '{other}' (expected: lit|wireframe|unlit|normals|meshlets|gi)"
+        ),
+    }
 }
 
 fn parse_args_from<I, S>(iter: I) -> Result<CliArgs>
@@ -44,6 +70,8 @@ where
     let mut scene = None;
     let mut screenshot = None;
     let mut focus_tab = None;
+    let mut render_path = None;
+    let mut shading_mode = None;
     let mut width = 1600u32;
     let mut height = 900u32;
 
@@ -73,10 +101,24 @@ where
                     .ok_or_else(|| anyhow::anyhow!("--focus-tab requires a tab name"))?;
                 let tab = EditorTab::from_cli_name(&name).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "unknown tab '{name}' (expected: viewport|shader-graph|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|outliner|inspector)"
+                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|outliner|inspector)"
                     )
                 })?;
                 focus_tab = Some(tab);
+            }
+            "--render-path" => {
+                let name = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--render-path requires forward|deferred"))?;
+                render_path = Some(parse_render_path(&name)?);
+            }
+            "--shading-mode" => {
+                let name = args.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--shading-mode requires lit|wireframe|unlit|normals|meshlets|gi"
+                    )
+                })?;
+                shading_mode = Some(parse_shading_mode(&name)?);
             }
             "--width" => {
                 let v = args
@@ -96,7 +138,7 @@ where
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: aether-editor [--scene <path>] [--screenshot-after-frames <N> <out.png>] [--focus-tab <tab>] [--width <W>] [--height <H>]"
+                    "Usage: aether-editor [--scene <path>] [--screenshot-after-frames <N> <out.png>] [--focus-tab <tab>] [--render-path <forward|deferred>] [--shading-mode <lit|wireframe|unlit|normals|meshlets|gi>] [--width <W>] [--height <H>]"
                 );
                 std::process::exit(0);
             }
@@ -108,6 +150,8 @@ where
         scene,
         screenshot,
         focus_tab,
+        render_path,
+        shading_mode,
         width,
         height,
     })
@@ -119,17 +163,18 @@ fn main() -> Result<()> {
         .init();
 
     let cli = parse_args_from(std::env::args().skip(1))?;
+    let opts = gpu_bridge::LaunchOptions {
+        scene_path: cli.scene,
+        width: cli.width,
+        height: cli.height,
+        focus_tab: cli.focus_tab,
+        render_path: cli.render_path,
+        shading_mode: cli.shading_mode,
+    };
     if let Some((frames, out_path)) = cli.screenshot {
-        gpu_bridge::run_screenshot_mode(
-            cli.scene,
-            frames,
-            &out_path,
-            cli.width,
-            cli.height,
-            cli.focus_tab,
-        )?;
+        gpu_bridge::run_screenshot_mode(opts, frames, &out_path)?;
     } else {
-        gpu_bridge::run_windowed_mode(cli.scene, cli.width, cli.height, cli.focus_tab)?;
+        gpu_bridge::run_windowed_mode(opts)?;
     }
     Ok(())
 }
@@ -148,7 +193,42 @@ mod tests {
         let cli2 = parse_args_from(["--focus-tab", "sequencer"]).unwrap();
         assert_eq!(cli2.focus_tab, Some(EditorTab::Sequencer));
 
+        let cli3 = parse_args_from(["--focus-tab", "fx"]).unwrap();
+        assert_eq!(cli3.focus_tab, Some(EditorTab::AetherFx));
+        let cli4 = parse_args_from(["--focus-tab", "aether-fx"]).unwrap();
+        assert_eq!(cli4.focus_tab, Some(EditorTab::AetherFx));
+        let cli5 = parse_args_from(["--focus-tab", "particles"]).unwrap();
+        assert_eq!(cli5.focus_tab, Some(EditorTab::AetherFx));
+
         assert!(parse_args_from(["--focus-tab", "does-not-exist"]).is_err());
         assert!(parse_args_from(["--focus-tab"]).is_err());
+    }
+
+    #[test]
+    fn parse_render_path_and_shading_mode_cli_flags() {
+        let cli = parse_args_from([
+            "--render-path",
+            "deferred",
+            "--shading-mode",
+            "meshlets",
+        ])
+        .expect("parse m3 render flags");
+        assert_eq!(cli.render_path, Some(RenderPath::Deferred));
+        assert_eq!(cli.shading_mode, Some(ShadingMode::Meshlets));
+
+        let cli_fwd = parse_args_from([
+            "--render-path",
+            "forward",
+            "--shading-mode",
+            "gi",
+        ])
+        .expect("parse forward+gi flags");
+        assert_eq!(cli_fwd.render_path, Some(RenderPath::ForwardPlus));
+        assert_eq!(cli_fwd.shading_mode, Some(ShadingMode::GlobalIllumination));
+
+        assert!(parse_args_from(["--render-path", "raytrace"]).is_err());
+        assert!(parse_args_from(["--render-path"]).is_err());
+        assert!(parse_args_from(["--shading-mode", "toon"]).is_err());
+        assert!(parse_args_from(["--shading-mode"]).is_err());
     }
 }

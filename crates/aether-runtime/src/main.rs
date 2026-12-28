@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use aether_render::{RenderPath, ShadingMode};
 use aether_runtime::{run_windowed, write_showcase_assets, GameRunner, RunnerConfig};
 use anyhow::{bail, Result};
 
@@ -10,6 +11,30 @@ struct CliArgs {
     headless_frames: Option<u32>,
     screenshot: Option<PathBuf>,
     export_showcase: Option<PathBuf>,
+}
+
+fn parse_render_path(val: &str) -> Result<RenderPath> {
+    match val.to_ascii_lowercase().as_str() {
+        "forward" | "forward+" | "forward_plus" | "forwardplus" => Ok(RenderPath::ForwardPlus),
+        "deferred" => Ok(RenderPath::Deferred),
+        _ => bail!("invalid --render-path value '{val}' (expected: forward | deferred)"),
+    }
+}
+
+fn parse_shading_mode(val: &str) -> Result<ShadingMode> {
+    match val.to_ascii_lowercase().as_str() {
+        "lit" => Ok(ShadingMode::Lit),
+        "wireframe" => Ok(ShadingMode::Wireframe),
+        "unlit" => Ok(ShadingMode::Unlit),
+        "normals" => Ok(ShadingMode::Normals),
+        "meshlets" => Ok(ShadingMode::Meshlets),
+        "gi" | "global_illumination" | "global-illumination" => {
+            Ok(ShadingMode::GlobalIllumination)
+        }
+        _ => bail!(
+            "invalid --shading-mode value '{val}' (expected: lit | wireframe | unlit | normals | meshlets | gi)"
+        ),
+    }
 }
 
 fn parse_args() -> Result<CliArgs> {
@@ -70,6 +95,20 @@ fn parse_args() -> Result<CliArgs> {
                 }
                 config.height = h;
             }
+            "--render-path" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--render-path requires forward or deferred"))?;
+                config.render_path = parse_render_path(&val)?;
+            }
+            "--shading-mode" => {
+                let val = args.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--shading-mode requires lit|wireframe|unlit|normals|meshlets|gi"
+                    )
+                })?;
+                config.shading_mode = parse_shading_mode(&val)?;
+            }
             "--show-grid" => {
                 config.show_grid = true;
             }
@@ -112,6 +151,8 @@ OPTIONS:
     --screenshot <out.png>       Save rendered PNG at the end of a headless run
     --width <W>                  Viewport width in pixels (default: 1280)
     --height <H>                 Viewport height in pixels (default: 720)
+    --render-path <path>         Render pipeline path: forward | deferred (default: forward)
+    --shading-mode <mode>        Shading mode: lit | wireframe | unlit | normals | meshlets | gi (default: lit)
     --show-grid                  Display infinite 3D ground grid
     --export-showcase [dir]      Write canonical showcase assets (default: examples/showcase/assets)
     -h, --help                   Show this help message"
@@ -128,7 +169,7 @@ fn main() -> Result<()> {
     if let Some(dir) = cli.export_showcase {
         let paths = write_showcase_assets(&dir)?;
         tracing::info!(
-            "Exported M2 showcase assets under {}: 3D={}, 2D={}, bp={}, orbit={}, beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}",
+            "Exported M3 showcase assets under {}: 3D={}, 2D={}, bp={}, orbit={}, beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}, fx_sparks={}, fx_embers={}, fx_aura={}",
             dir.display(),
             paths.scene_3d.display(),
             paths.scene_2d.display(),
@@ -142,6 +183,9 @@ fn main() -> Result<()> {
             paths.matgraph_procedural_checker.display(),
             paths.anim_biped.display(),
             paths.seq_showcase.display(),
+            paths.fx_plasma_sparks.display(),
+            paths.fx_ember_fountain.display(),
+            paths.fx_magic_aura.display(),
         );
         if cli.headless_frames.is_none() && cli.config.scene_path.is_none() {
             return Ok(());
@@ -157,9 +201,11 @@ fn main() -> Result<()> {
             cli.screenshot.as_deref(),
         )?;
         tracing::info!(
-            "Headless run complete: scene='{}' mode_2d={} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={}",
+            "Headless run complete: scene='{}' mode_2d={} path={:?} shading={:?} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={} meshlets={}/{} culled={} particles={} clusters={} transient={}/{}",
             runner.scene.name,
             runner.is_2d_mode(),
+            runner.render_path,
+            runner.shading_mode,
             frames,
             stats.draw_calls,
             stats.triangles,
@@ -169,6 +215,13 @@ fn main() -> Result<()> {
             stats.lights_2d,
             stats.skinned_meshes,
             stats.custom_material_pipelines,
+            stats.meshlets_visible,
+            stats.meshlets_total,
+            stats.gpu_culled_instances,
+            stats.active_particles,
+            stats.active_light_clusters,
+            stats.aliased_transient_slots,
+            stats.logical_transient_resources,
         );
         return Ok(());
     }

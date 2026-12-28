@@ -7,11 +7,11 @@
         active: Some((true)),
         layer_mask: Some((1)),
         transform: Some((
-            position: (0.0, 3.85, 11.4),
-            rotation: (-0.08672651, 0.0, 0.0, 0.9962322),
+            position: (0.0, 4.9, 12.6),
+            rotation: (-0.13140084, 0.0, 0.0, 0.9913294),
             scale: (1.0, 1.0, 1.0),
         )),
-        global_transform: Some(((1.0, 0.0, 0.0, 0.0, 0.0, 0.98495704, -0.17279948, 0.0, 0.0, 0.17279948, 0.98495704, 0.0, 0.0, 3.85, 11.4, 1.0))),
+        global_transform: Some(((1.0, 0.0, 0.0, 0.0, 0.0, 0.96546763, -0.26052302, 0.0, 0.0, 0.26052302, 0.96546763, 0.0, 0.0, 4.9, 12.6, 1.0))),
         camera: Some((
             projection: Perspective(
                 fov_y_deg: 46.0,
@@ -22,6 +22,56 @@
             clear_color: (0.04, 0.05, 0.08, 1.0),
         )),
         audio_listener: Some(()),
+    ), (
+        guid: ("ae74e200-0000-0000-0000-000000001002"),
+        name: "MainHeroVCam",
+        active: Some((true)),
+        layer_mask: Some((1)),
+        transform: Some((
+            position: (0.0, 4.9, 12.6),
+            rotation: (-0.13140084, 0.0, 0.0, 0.9913294),
+            scale: (1.0, 1.0, 1.0),
+        )),
+        global_transform: Some(((1.0, 0.0, 0.0, 0.0, 0.0, 0.96546763, -0.26052302, 0.0, 0.0, 0.26052302, 0.96546763, 0.0, 0.0, 4.9, 12.6, 1.0))),
+        virtual_camera: Some((
+            priority: 10,
+            active: true,
+            fov_y_deg: 46.0,
+            near: 0.1,
+            far: 250.0,
+            follow_target: None,
+            follow_offset: (0.0, 0.0, 0.0),
+            look_at_target: None,
+            damping: 0.0,
+            blend_time: 0.75,
+            shake_amplitude: 0.0,
+            shake_frequency: 8.0,
+        )),
+    ), (
+        guid: ("ae74e200-0000-0000-0000-000000001003"),
+        name: "BipedCloseUpVCam",
+        active: Some((true)),
+        layer_mask: Some((1)),
+        transform: Some((
+            position: (-1.95, 1.15, 4.75),
+            rotation: (-0.12287686, 0.13837476, 0.01730458, 0.98257536),
+            scale: (1.0, 1.0, 1.0),
+        )),
+        global_transform: Some(((0.96110594, -3.7252903e-9, -0.27617994, 0.0, -0.06801222, 0.96920365, -0.2366825, 0.0, 0.2676746, 0.24626058, 0.9315074, 0.0, -1.95, 1.15, 4.75, 1.0))),
+        virtual_camera: Some((
+            priority: 5,
+            active: true,
+            fov_y_deg: 54.0,
+            near: 0.1,
+            far: 250.0,
+            follow_target: None,
+            follow_offset: (0.0, 0.0, 0.0),
+            look_at_target: Some(("ae74e200-0000-0000-0000-000000001068")),
+            damping: 6.0,
+            blend_time: 0.75,
+            shake_amplitude: 0.0,
+            shake_frequency: 8.0,
+        )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001010"),
         name: "GroundFloor",
@@ -45,6 +95,7 @@
             ),
             cast_shadows: false,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001011"),
@@ -94,6 +145,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001021"),
@@ -118,6 +170,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001022"),
@@ -142,6 +195,7 @@
             ),
             cast_shadows: false,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001030"),
@@ -181,6 +235,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: true,
         )),
         rigid_body_3d: Some((
             body_type: Fixed,
@@ -219,6 +274,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: true,
         )),
         rigid_body_3d: Some((
             body_type: Fixed,
@@ -257,6 +313,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: true,
         )),
         rigid_body_3d: Some((
             body_type: Fixed,
@@ -295,6 +352,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: true,
         )),
         rigid_body_3d: Some((
             body_type: Fixed,
@@ -333,6 +391,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
         rigid_body_3d: Some((
             body_type: Fixed,
@@ -371,6 +430,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001060"),
@@ -396,6 +456,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
         rigid_body_3d: Some((
             body_type: Dynamic,
@@ -439,6 +500,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
         rigid_body_3d: Some((
             body_type: Dynamic,
@@ -482,6 +544,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
         rigid_body_3d: Some((
             body_type: Dynamic,
@@ -525,6 +588,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
         rigid_body_3d: Some((
             body_type: Dynamic,
@@ -568,6 +632,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
         rigid_body_3d: Some((
             body_type: Dynamic,
@@ -612,6 +677,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
         skinned_mesh: Some((
             skeleton_asset: "builtin://rigged_biped",
@@ -644,6 +710,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001071"),
@@ -668,6 +735,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001072"),
@@ -692,6 +760,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001073"),
@@ -717,6 +786,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: true,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001074"),
@@ -741,6 +811,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: true,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001080"),
@@ -819,6 +890,75 @@
             time: 0.0,
         )),
     ), (
+        guid: ("ae74e200-0000-0000-0000-000000001091"),
+        name: "GlobalPostProcess",
+        active: Some((true)),
+        layer_mask: Some((1)),
+        transform: Some((
+            position: (0.0, 0.0, 0.0),
+            rotation: (0.0, 0.0, 0.0, 1.0),
+            scale: (1.0, 1.0, 1.0),
+        )),
+        global_transform: Some(((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))),
+        post_process_volume: Some((
+            is_global: true,
+            bounds_half_extents: (5.0, 5.0, 5.0),
+            priority: 0,
+            blend_distance: 2.0,
+            exposure: 1.05,
+            bloom_intensity: 0.42,
+            bloom_threshold: 0.95,
+            ssao_strength: 0.55,
+            ssgi_intensity: 0.48,
+            fog_enabled: true,
+            fog_density: 0.0085,
+            fog_color: (0.52, 0.65, 0.86),
+            fog_height_falloff: 0.2,
+            fog_scattering: 0.55,
+            vignette_intensity: 0.14,
+            chromatic_aberration: 0.0008,
+            saturation: 1.06,
+            contrast: 1.04,
+            temperature: 0.02,
+            tint: 0.0,
+        )),
+    ), (
+        guid: ("ae74e200-0000-0000-0000-000000001095"),
+        name: "CrystalSparksFX",
+        active: Some((true)),
+        layer_mask: Some((1)),
+        transform: Some((
+            position: (0.0, 1.35, 0.0),
+            rotation: (0.0, 0.0, 0.0, 1.0),
+            scale: (1.0, 1.0, 1.0),
+        )),
+        global_transform: Some(((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.35, 0.0, 1.0))),
+        particle_emitter: Some((
+            asset_path: "fx/plasma_sparks.fx.ron",
+            playing: true,
+            seed: 42,
+            intensity_scale: 1.0,
+            preset_fallback: Some("plasma_sparks"),
+        )),
+    ), (
+        guid: ("ae74e200-0000-0000-0000-000000001096"),
+        name: "EmberFountainFX",
+        active: Some((true)),
+        layer_mask: Some((1)),
+        transform: Some((
+            position: (3.6, 0.35, -1.6),
+            rotation: (0.0, 0.0, 0.0, 1.0),
+            scale: (1.0, 1.0, 1.0),
+        )),
+        global_transform: Some(((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.6, 0.35, -1.6, 1.0))),
+        particle_emitter: Some((
+            asset_path: "fx/ember_fountain.fx.ron",
+            playing: true,
+            seed: 77,
+            intensity_scale: 1.0,
+            preset_fallback: Some("ember_fountain"),
+        )),
+    ), (
         guid: ("ae74e200-0000-0000-0000-000000001031"),
         parent: Some(("ae74e200-0000-0000-0000-000000001030")),
         name: "CrystalShard",
@@ -843,6 +983,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001032"),
@@ -868,6 +1009,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001033"),
@@ -893,6 +1035,7 @@
             ),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000001082"),
@@ -918,6 +1061,7 @@
             ),
             cast_shadows: false,
             visible: true,
+            use_meshlets: false,
         )),
     )],
 )

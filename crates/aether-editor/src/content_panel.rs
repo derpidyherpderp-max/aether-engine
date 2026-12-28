@@ -19,6 +19,7 @@ fn kind_badge(kind: AssetKind) -> (&'static str, Color32) {
         AssetKind::Texture => ("TEX", theme::ACCENT_MAGENTA),
         AssetKind::Material => ("MAT", theme::ACCENT_TEAL),
         AssetKind::MaterialGraph => ("SHADER", Color32::from_rgb(0xC0, 0x84, 0xFC)),
+        AssetKind::ParticleFx => ("FX", Color32::from_rgb(0x38, 0xF2, 0xE6)),
         AssetKind::Animation => ("ANIM", Color32::from_rgb(0xFB, 0xBF, 0x24)),
         AssetKind::Sequence => ("SEQ", Color32::from_rgb(0xFB, 0x92, 0x3C)),
         AssetKind::Tilemap => ("TMAP", Color32::from_rgb(0x34, 0xD3, 0x99)),
@@ -33,6 +34,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut open_bp: Option<String> = None;
     let mut open_script: Option<String> = None;
     let mut open_matgraph: Option<String> = None;
+    let mut open_fx: Option<String> = None;
     let mut open_seq: Option<String> = None;
     let mut open_tilemap = false;
     let mut spawn_prefab: Option<String> = None;
@@ -53,6 +55,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             (Some(AssetKind::Scene), "Scenes"),
             (Some(AssetKind::Prefab), "Prefabs"),
             (Some(AssetKind::MaterialGraph), "Shaders"),
+            (Some(AssetKind::ParticleFx), "FX"),
             (Some(AssetKind::Sequence), "Sequences"),
             (Some(AssetKind::Animation), "Anims"),
             (Some(AssetKind::Tilemap), "Tilemaps"),
@@ -221,6 +224,9 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         AssetKind::MaterialGraph if ui.small_button("Edit").clicked() => {
                                             open_matgraph = Some(entry.rel_path.clone());
                                         }
+                                        AssetKind::ParticleFx if ui.small_button("Edit").clicked() => {
+                                            open_fx = Some(entry.rel_path.clone());
+                                        }
                                         AssetKind::Sequence if ui.small_button("Edit").clicked() => {
                                             open_seq = Some(entry.rel_path.clone());
                                         }
@@ -253,6 +259,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                             match entry.kind {
                                 AssetKind::Scene => open_scene = Some(entry.abs_path.clone()),
                                 AssetKind::MaterialGraph => open_matgraph = Some(entry.rel_path.clone()),
+                                AssetKind::ParticleFx => open_fx = Some(entry.rel_path.clone()),
                                 AssetKind::Sequence => open_seq = Some(entry.rel_path.clone()),
                                 AssetKind::Tilemap => open_tilemap = true,
                                 AssetKind::Blueprint => open_bp = Some(entry.rel_path.clone()),
@@ -272,6 +279,9 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if let Some(p) = open_matgraph {
         app.open_material_graph(&p);
+    }
+    if let Some(p) = open_fx {
+        app.open_fx_system(&p);
     }
     if let Some(p) = open_seq {
         app.open_sequence(&p);

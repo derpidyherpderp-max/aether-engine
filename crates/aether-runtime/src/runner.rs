@@ -10,16 +10,20 @@ use aether_animation::{
 use aether_assets::AssetServer;
 use aether_audio::{AudioBus, AudioEngine, SoundInstanceId};
 use aether_core::hecs::Entity;
-use aether_core::{ConsoleLogBuffer, EngineTime, InputState, SignalBus, SignalPayload};
+use aether_core::{ConsoleLogBuffer, EngineTime, EntityGuid, InputState, SignalBus, SignalPayload};
+use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
 use aether_render::{
-    GpuContext, RenderOptions, RenderStats, ShadingMode, ViewportCamera, ViewportRenderer,
+    GpuContext, RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportCamera,
+    ViewportRenderer,
 };
 use aether_scene::{
-    load_scene_ron, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, CameraComponent,
-    CameraProjection, GlobalTransform, LightComponent, MeshRenderer, RhaiScriptRef, Scene,
-    SequencePlayerRef, SkinnedMesh, Sprite2D, Tilemap2D, Transform,
+    load_scene_ron, resolve_post_process, Active, AudioListenerTag, AudioSourceDesc,
+    BlueprintRef, CameraComponent, CameraProjection, GlobalTransform, LightComponent,
+    MeshRenderer, ParticleEmitterComponent, ResolvedCameraPose, ResolvedPostProcess,
+    RhaiScriptRef, Scene, SequencePlayerRef, SkinnedMesh, Sprite2D, Tilemap2D, Transform,
+    VirtualCameraBrain,
 };
 use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
@@ -43,6 +47,8 @@ pub struct RunnerConfig {
     pub height: u32,
     pub show_grid: bool,
     pub fixed_dt: f32,
+    pub render_path: RenderPath,
+    pub shading_mode: ShadingMode,
 }
 
 impl Default for RunnerConfig {
@@ -54,6 +60,8 @@ impl Default for RunnerConfig {
             height: 720,
             show_grid: false,
             fixed_dt: 1.0 / 60.0,
+            render_path: RenderPath::ForwardPlus,
+            shading_mode: ShadingMode::Lit,
         }
     }
 }
@@ -147,6 +155,8 @@ pub struct GameRunner {
     pub audio: AudioEngine,
     pub rhai: RhaiScriptRuntime,
     pub show_grid: bool,
+    pub render_path: RenderPath,
+    pub shading_mode: ShadingMode,
     mode_2d: bool,
     started: bool,
     blueprint_vm: BlueprintVm,
@@ -158,12 +168,16 @@ pub struct GameRunner {
     active_audio_emitters: HashMap<Entity, SoundInstanceId>,
     loaded_material_graphs: HashMap<String, MaterialGraph>,
     failed_material_graphs: HashSet<String>,
+    loaded_fx_systems: HashMap<String, FxSystemAsset>,
+    failed_fx_systems: HashSet<String>,
     anim_machines: HashMap<Entity, (String, AnimStateMachine)>,
     anim_times: HashMap<Entity, f32>,
     failed_anim_assets: HashSet<String>,
     sequences: HashMap<String, SequenceAsset>,
     sequence_players: HashMap<Entity, (String, SequencePlayer)>,
     failed_sequences: HashSet<String>,
+    virtual_camera_brain: VirtualCameraBrain,
+    active_vcam_pose: Option<ResolvedCameraPose>,
     last_render_stats: RenderStats,
 }
 
@@ -213,13 +227,16 @@ impl GameRunner {
             AudioEngine::new()
         };
 
-        Ok(Self::from_scene_with_audio(
+        let mut runner = Self::from_scene_with_audio(
             scene,
             assets_root,
             config.show_grid,
             config.fixed_dt,
             audio,
-        ))
+        );
+        runner.render_path = config.render_path;
+        runner.shading_mode = config.shading_mode;
+        Ok(runner)
     }
 
     /// Builds a runner directly from an in-memory [`Scene`] with default audio fallback.
@@ -263,6 +280,8 @@ impl GameRunner {
             audio,
             rhai: RhaiScriptRuntime::new(),
             show_grid,
+            render_path: RenderPath::ForwardPlus,
+            shading_mode: ShadingMode::Lit,
             mode_2d,
             started: false,
             blueprint_vm: BlueprintVm::default(),
@@ -274,12 +293,16 @@ impl GameRunner {
             active_audio_emitters: HashMap::new(),
             loaded_material_graphs: HashMap::new(),
             failed_material_graphs: HashSet::new(),
+            loaded_fx_systems: HashMap::new(),
+            failed_fx_systems: HashSet::new(),
             anim_machines: HashMap::new(),
             anim_times: HashMap::new(),
             failed_anim_assets: HashSet::new(),
             sequences: HashMap::new(),
             sequence_players: HashMap::new(),
             failed_sequences: HashSet::new(),
+            virtual_camera_brain: VirtualCameraBrain::new(),
+            active_vcam_pose: None,
             last_render_stats: RenderStats::default(),
         }
     }
@@ -314,6 +337,11 @@ impl GameRunner {
         self.loaded_material_graphs.len()
     }
 
+    /// Returns the number of `.fx.ron` particle system assets loaded from scene emitters.
+    pub fn loaded_fx_system_count(&self) -> usize {
+        self.loaded_fx_systems.len()
+    }
+
     /// Returns the number of loaded `.seq.ron` sequence assets.
     pub fn loaded_sequence_count(&self) -> usize {
         self.sequences.len()
@@ -322,6 +350,16 @@ impl GameRunner {
     /// Returns the number of active skeletal animation state machine instances.
     pub fn active_anim_machine_count(&self) -> usize {
         self.anim_machines.len()
+    }
+
+    /// Returns the GUID of the currently active `VirtualCamera`, if any.
+    pub fn active_virtual_camera_guid(&self) -> Option<EntityGuid> {
+        self.virtual_camera_brain.active_camera_guid()
+    }
+
+    /// Evaluates blended post-processing settings at the active camera position.
+    pub fn resolved_post_process(&self) -> ResolvedPostProcess {
+        resolve_post_process(&self.scene, self.active_camera().position)
     }
 
     /// Resolves an asset path relative to the asset root (falling back to absolute path as-is).
@@ -347,6 +385,7 @@ impl GameRunner {
 
         self.sync_script_assets();
         self.sync_material_graphs();
+        self.sync_fx_systems();
         self.physics3d.sync_from_scene(&self.scene);
         self.physics2d.sync_from_scene(&self.scene);
 
@@ -391,6 +430,7 @@ impl GameRunner {
 
         self.step_skinned_meshes(0.0);
         self.scene.propagate_transforms();
+        self.active_vcam_pose = self.virtual_camera_brain.evaluate(&self.scene, 0.0);
         self.sync_audio(true);
     }
 
@@ -430,6 +470,7 @@ impl GameRunner {
     fn step_sim(&mut self, dt: f32) {
         self.sync_script_assets();
         self.sync_material_graphs();
+        self.sync_fx_systems();
 
         // 1. Advance unified 3D & 2D physics worlds.
         self.physics3d.step(dt, &mut self.scene, &mut self.signals);
@@ -502,9 +543,10 @@ impl GameRunner {
         // 6. Step skeletal animation state machines & clips, writing skinning matrices.
         self.step_skinned_meshes(dt);
 
-        // 7. Propagate final world transforms, refresh 2D mode, sync spatial audio & decay meters.
+        // 7. Propagate final world transforms, refresh 2D mode, step virtual cameras, sync spatial audio & decay meters.
         self.scene.propagate_transforms();
         self.mode_2d = detect_2d_mode(&self.scene);
+        self.active_vcam_pose = self.virtual_camera_brain.evaluate(&self.scene, dt);
         self.sync_audio(false);
         self.audio.tick_meters(dt);
     }
@@ -629,6 +671,46 @@ impl GameRunner {
                     );
                     self.logs.warn("material", msg.clone());
                     tracing::warn!(target: "aether_runtime::material", "{msg}");
+                }
+            }
+        }
+    }
+
+    /// Ensures all active entities with `ParticleEmitterComponent::asset_path` have their
+    /// `.fx.ron` asset loaded and cached for registration into [`ViewportRenderer`].
+    fn sync_fx_systems(&mut self) {
+        let mut fx_paths: Vec<String> = self
+            .scene
+            .world
+            .query::<(Entity, &ParticleEmitterComponent, Option<&Active>)>()
+            .iter()
+            .filter_map(|(_, emitter, active)| {
+                if active.is_some_and(|a| !a.0) || emitter.asset_path.trim().is_empty() {
+                    return None;
+                }
+                Some(emitter.asset_path.clone())
+            })
+            .collect();
+        fx_paths.sort();
+        fx_paths.dedup();
+
+        for key in fx_paths {
+            if self.loaded_fx_systems.contains_key(&key) || self.failed_fx_systems.contains(&key) {
+                continue;
+            }
+            let full_path = self.resolve_asset_path(&key);
+            match FxSystemAsset::load_ron(&full_path) {
+                Ok(asset) => {
+                    self.loaded_fx_systems.insert(key, asset);
+                }
+                Err(err) => {
+                    self.failed_fx_systems.insert(key.clone());
+                    let msg = format!(
+                        "failed to load FX system '{key}' ({}): {err}",
+                        full_path.display()
+                    );
+                    self.logs.warn("fx", msg.clone());
+                    tracing::warn!(target: "aether_runtime::fx", "{msg}");
                 }
             }
         }
@@ -1020,9 +1102,25 @@ impl GameRunner {
         }
     }
 
-    /// Resolves the active [`ViewportCamera`] from the scene's primary camera, falling back
-    /// to a sensible default perspective or orthographic camera.
+    /// Resolves the active [`ViewportCamera`] from the highest-priority active `VirtualCamera`
+    /// evaluated by [`VirtualCameraBrain`], falling back to the scene's primary camera or a
+    /// sensible default perspective/orthographic camera.
     pub fn active_camera(&self) -> ViewportCamera {
+        if let Some(pose) = self.active_vcam_pose {
+            return ViewportCamera {
+                position: pose.position,
+                rotation: if pose.rotation.length_squared() > 1e-8 {
+                    pose.rotation.normalize()
+                } else {
+                    Quat::IDENTITY
+                },
+                fov_y_deg: pose.fov_y_deg.clamp(1.0, 170.0),
+                near: pose.near.max(0.001),
+                far: pose.far.max(pose.near.max(0.001) + 0.01),
+                ortho: false,
+                ortho_size: 10.0,
+            };
+        }
         if let Some((_, gt, cam)) = self.scene.primary_camera() {
             ViewportCamera::from_transform_and_component(&gt, &cam)
         } else if self.mode_2d {
@@ -1045,7 +1143,8 @@ impl GameRunner {
         }
     }
 
-    /// Builds [`RenderOptions`] matching the active scene mode (2D vs 3D), M2 render features, and grid flag.
+    /// Builds [`RenderOptions`] matching the active scene mode (2D vs 3D), M3 render features,
+    /// resolved `PostProcessVolume` settings, and CLI path/shading selections.
     pub fn render_options(&self) -> RenderOptions {
         let clear_color = if self.mode_2d {
             self.scene
@@ -1055,9 +1154,16 @@ impl GameRunner {
         } else {
             None
         };
+        let cam_pos = self.active_camera().position;
+        let post = resolve_post_process(&self.scene, cam_pos);
+        let dt = if self.time.delta_secs.is_finite() && self.time.delta_secs > 0.0 {
+            self.time.delta_secs
+        } else {
+            self.time.fixed_dt
+        };
         RenderOptions {
             show_grid: self.show_grid && !self.mode_2d,
-            shading_mode: ShadingMode::Lit,
+            shading_mode: self.shading_mode,
             selected_entity: None,
             mode_2d: self.mode_2d,
             clear_color,
@@ -1065,15 +1171,23 @@ impl GameRunner {
             enable_ibl: true,
             enable_ssao: true,
             enable_bloom: true,
-            bloom_intensity: 0.38,
-            ssao_strength: 0.55,
+            bloom_intensity: post.bloom_intensity,
+            ssao_strength: post.ssao_strength,
             elapsed_time: self.time.elapsed_secs as f32,
-            ..Default::default()
+            debug_cascades: false,
+            render_path: self.render_path,
+            enable_gi: true,
+            gi_intensity: post.ssgi_intensity,
+            enable_volumetric_fog: post.fog_enabled,
+            enable_particles: true,
+            enable_gpu_culling: true,
+            post_process: post,
+            delta_time: dt,
         }
     }
 
     /// Renders the current scene state into `renderer`, registering any loaded `.matgraph.ron`
-    /// shader graphs before drawing.
+    /// shader graphs and `.fx.ron` particle systems before drawing.
     pub fn render_into(&mut self, renderer: &mut ViewportRenderer) -> RenderStats {
         self.sync_material_graphs();
         let mut graph_keys: Vec<String> = self.loaded_material_graphs.keys().cloned().collect();
@@ -1089,6 +1203,18 @@ impl GameRunner {
                     self.logs.warn("material", msg.clone());
                     tracing::warn!(target: "aether_runtime::material", "{msg}");
                 }
+            }
+        }
+
+        self.sync_fx_systems();
+        let mut fx_keys: Vec<String> = self.loaded_fx_systems.keys().cloned().collect();
+        fx_keys.sort();
+        for key in fx_keys {
+            if self.failed_fx_systems.contains(&key) {
+                continue;
+            }
+            if let Some(asset) = self.loaded_fx_systems.get(&key) {
+                renderer.register_fx_system(&key, asset);
             }
         }
 

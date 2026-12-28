@@ -971,6 +971,7 @@ mod tests {
                 material: MaterialData::default(),
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
         scene.propagate_transforms();

@@ -1,5 +1,5 @@
 // Flat u32 entity ID shader targeting an R32Uint picking buffer (0 = empty background).
-// Supports GPU skeletal skinning matching shadow.wgsl and pbr.wgsl.
+// Supports GPU skeletal skinning matching shadow.wgsl, pbr.wgsl, and gbuffer.wgsl.
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,
@@ -13,7 +13,11 @@ struct CameraUniform {
     sun_dir: vec4<f32>,
     features: vec4<f32>,
     post_params: vec4<f32>,
-    _pad: vec4<f32>,
+    m3_features: vec4<f32>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    grade_params: vec4<f32>,
+    viewport_info: vec4<f32>,
 };
 
 struct ObjectUniform {
@@ -22,7 +26,7 @@ struct ObjectUniform {
     base_color: vec4<f32>,
     emissive_strength: vec4<f32>,
     mat_params: vec4<f32>,
-    pick_info: vec4<u32>,   // x = entity_slot + 1, z = is_skinned
+    pick_info: vec4<u32>,
     _pad0: vec4<f32>,
     _pad1: vec4<f32>,
     _pad2: vec4<f32>,

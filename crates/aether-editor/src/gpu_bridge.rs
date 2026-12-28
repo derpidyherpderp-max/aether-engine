@@ -94,7 +94,15 @@ impl ViewportDisplayBridge {
             }
         }
 
-        let cam = app.camera.to_viewport_camera();
+        // Flush any pending live Aether FX systems straight into ViewportRenderer.
+        let pending_fx = std::mem::take(&mut app.pending_fx_systems);
+        for (key, asset) in pending_fx {
+            self.renderer.register_fx_system(&key, &asset);
+            app.console
+                .info("fx", format!("Registered GPU FX system '{key}'"));
+        }
+
+        let cam = app.active_viewport_camera();
         let opts = app.render_options();
 
         // Fulfill any queued viewport LMB entity-picking request on GPU.
@@ -260,18 +268,22 @@ fn readback_texture_rgba(
     Ok(pixels)
 }
 
+/// Startup configuration shared by windowed and headless screenshot modes.
+#[derive(Clone, Debug)]
+pub struct LaunchOptions {
+    pub scene_path: Option<PathBuf>,
+    pub width: u32,
+    pub height: u32,
+    pub focus_tab: Option<crate::dock::EditorTab>,
+    pub render_path: Option<aether_render::RenderPath>,
+    pub shading_mode: Option<aether_render::ShadingMode>,
+}
+
 /// Renders the FULL dockable Aether Studio UI + live 3D `ViewportRenderer` offscreen for `frames`
 /// iterations and writes `<out_path>` PNG. Works deterministically under headless Linux / Lavapipe.
-pub fn run_screenshot_mode(
-    scene_path: Option<PathBuf>,
-    frames: u32,
-    out_path: &Path,
-    width: u32,
-    height: u32,
-    initial_focus_tab: Option<crate::dock::EditorTab>,
-) -> Result<()> {
-    let w = width.max(320);
-    let h = height.max(240);
+pub fn run_screenshot_mode(opts: LaunchOptions, frames: u32, out_path: &Path) -> Result<()> {
+    let w = opts.width.max(320);
+    let h = opts.height.max(240);
     let total_frames = frames.max(2);
 
     let gpu = GpuContext::new_headless().context("initialize headless GPU context")?;
@@ -287,9 +299,15 @@ pub fn run_screenshot_mode(
         },
     );
 
-    let mut app = EditorApp::new(scene_path, w, h);
-    if let Some(tab) = initial_focus_tab {
+    let mut app = EditorApp::new(opts.scene_path, w, h);
+    if let Some(tab) = opts.focus_tab {
         crate::dock::focus_tab(&mut app.dock_state, tab);
+    }
+    if let Some(path) = opts.render_path {
+        app.render_path = path;
+    }
+    if let Some(mode) = opts.shading_mode {
+        app.shading_mode = mode;
     }
     app.set_adapter_info(gpu.adapter_name.clone(), format!("{:?}", gpu.backend));
 
@@ -719,22 +737,23 @@ impl ApplicationHandler for EditorWindowApp {
 }
 
 /// Launches the interactive windowed Aether Studio editor.
-pub fn run_windowed_mode(
-    scene_path: Option<PathBuf>,
-    width: u32,
-    height: u32,
-    initial_focus_tab: Option<crate::dock::EditorTab>,
-) -> Result<()> {
+pub fn run_windowed_mode(opts: LaunchOptions) -> Result<()> {
     let event_loop = EventLoop::new().context("create winit event loop")?;
-    let mut app = EditorApp::new(scene_path.clone(), width, height);
-    if let Some(tab) = initial_focus_tab {
+    let mut app = EditorApp::new(opts.scene_path.clone(), opts.width, opts.height);
+    if let Some(tab) = opts.focus_tab {
         crate::dock::focus_tab(&mut app.dock_state, tab);
+    }
+    if let Some(path) = opts.render_path {
+        app.render_path = path;
+    }
+    if let Some(mode) = opts.shading_mode {
+        app.shading_mode = mode;
     }
     let mut runner = EditorWindowApp {
         app,
-        scene_path,
-        width,
-        height,
+        scene_path: opts.scene_path,
+        width: opts.width,
+        height: opts.height,
         gfx: None,
     };
     event_loop.run_app(&mut runner).context("run event loop")?;
@@ -745,10 +764,28 @@ pub fn run_windowed_mode(
 mod tests {
     use super::*;
     use crate::dock::EditorTab;
+    use aether_render::{RenderPath, ShadingMode};
 
-    fn verify_offscreen_tab_screenshot(tab: Option<EditorTab>, tag: &str) {
+    fn verify_offscreen_tab_screenshot(
+        tab: Option<EditorTab>,
+        render_path: Option<RenderPath>,
+        shading_mode: Option<ShadingMode>,
+        tag: &str,
+    ) {
         let out = std::env::temp_dir().join(format!("aether_editor_headless_{tag}.png"));
-        run_screenshot_mode(None, 3, &out, 1280, 720, tab).expect("screenshot capture failed");
+        run_screenshot_mode(
+            LaunchOptions {
+                scene_path: None,
+                width: 1280,
+                height: 720,
+                focus_tab: tab,
+                render_path,
+                shading_mode,
+            },
+            3,
+            &out,
+        )
+        .expect("screenshot capture failed");
         let bytes = std::fs::read(&out).expect("read screenshot png");
         assert!(bytes.starts_with(&[137, 80, 78, 71]), "expected PNG header");
         let img = image::load_from_memory(&bytes).expect("decode png").to_rgba8();
@@ -777,8 +814,21 @@ mod tests {
 
     #[test]
     fn headless_offscreen_editor_screenshots_render_tabs() {
-        verify_offscreen_tab_screenshot(Some(EditorTab::Viewport), "viewport");
-        verify_offscreen_tab_screenshot(Some(EditorTab::ShaderGraph), "shader_graph");
-        verify_offscreen_tab_screenshot(Some(EditorTab::Sequencer), "sequencer");
+        verify_offscreen_tab_screenshot(Some(EditorTab::Viewport), None, None, "viewport");
+        verify_offscreen_tab_screenshot(
+            Some(EditorTab::Viewport),
+            Some(RenderPath::Deferred),
+            None,
+            "viewport_deferred",
+        );
+        verify_offscreen_tab_screenshot(
+            Some(EditorTab::Viewport),
+            None,
+            Some(ShadingMode::Meshlets),
+            "viewport_meshlets",
+        );
+        verify_offscreen_tab_screenshot(Some(EditorTab::AetherFx), None, None, "aether_fx");
+        verify_offscreen_tab_screenshot(Some(EditorTab::ShaderGraph), None, None, "shader_graph");
+        verify_offscreen_tab_screenshot(Some(EditorTab::Sequencer), None, None, "sequencer");
     }
 }

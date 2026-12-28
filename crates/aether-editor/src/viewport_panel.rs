@@ -1,5 +1,6 @@
 //! Live embedded 3D/2D GPU viewport with camera controls, entity picking, gizmos, and telemetry HUD.
 
+use aether_render::RenderPath;
 use aether_scene::Transform;
 use egui::{
     load::SizedTexture, Align2, Color32, CornerRadius, FontId, Image, Pos2, Rect, Sense, Stroke,
@@ -37,7 +38,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
         );
     }
 
-    let vp_cam = app.camera.to_viewport_camera();
+    let vp_cam = app.active_viewport_camera();
     let pointer_pos = response.hover_pos().or_else(|| ui.input(|i| i.pointer.interact_pos()));
 
     // Handle active gizmo drag or hover detection before camera/picking interactions.
@@ -205,16 +206,28 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     );
     vp_painter.galley(hud_rect.min + egui::vec2(16.0, hud_pad.y), hud_galley, theme::TEXT_PRIMARY);
 
-    // Subtle M2 FX pills just beneath the telemetry chip (3D mode only).
+    // Subtle M3 FX pills just beneath the telemetry chip (3D mode only).
     if !app.mode_2d && rect.height() > 160.0 {
         let mut fx_x = hud_rect.left();
         let fx_y = hud_rect.bottom() + 5.0;
-        let fx_items: [(&str, bool, Color32); 5] = [
+        let path_pill = match app.render_path {
+            RenderPath::ForwardPlus => ("Fwd+", true, theme::ACCENT_CYAN),
+            RenderPath::Deferred => ("DEFERRED", true, theme::ACCENT_VIOLET),
+        };
+        let vcam_active = app.active_vcam_pose.is_some()
+            && (app.play_state == PlayState::Playing || app.preview_virtual_camera);
+        let fog_active = app.enable_volumetric_fog
+            && app.resolved_post_process().fog_enabled;
+        let fx_items: [(&str, bool, Color32); 9] = [
+            path_pill,
             ("CSM", app.enable_csm, theme::ACCENT_CYAN),
             ("IBL", app.enable_ibl, theme::ACCENT_TEAL),
-            ("SSAO", app.enable_ssao, theme::ACCENT_VIOLET),
-            ("Bloom", app.enable_bloom, theme::ACCENT_MAGENTA),
+            ("GI", app.enable_gi, theme::ACCENT_GREEN),
+            ("FOG", fog_active, Color32::from_rgb(0x7D, 0xD3, 0xFC)),
+            ("FX", app.enable_particles, Color32::from_rgb(0x38, 0xF2, 0xE6)),
+            ("BLOOM", app.enable_bloom, theme::ACCENT_MAGENTA),
             ("CSM DBG", app.debug_cascades, theme::ACCENT_AMBER),
+            ("VCAM", vcam_active, theme::ACCENT_GOLD),
         ];
         for (label, enabled, col) in fx_items {
             if !enabled {
@@ -223,15 +236,18 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             let g = vp_painter.layout_no_wrap(label.to_string(), FontId::monospace(9.5), col);
             let pad = egui::vec2(5.5, 2.0);
             let r = Rect::from_min_size(Pos2::new(fx_x, fx_y), g.size() + pad * 2.0);
+            if r.right() > rect.right() - 10.0 {
+                break;
+            }
             vp_painter.rect_filled(
                 r,
                 CornerRadius::same(3),
-                Color32::from_rgba_unmultiplied(0x0D, 0x11, 0x17, 0xBA),
+                Color32::from_rgba_unmultiplied(0x0D, 0x11, 0x17, 0xD0),
             );
             vp_painter.rect_stroke(
                 r,
                 CornerRadius::same(3),
-                Stroke::new(0.8, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 0x88)),
+                Stroke::new(0.9, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 0xB8)),
                 StrokeKind::Inside,
             );
             vp_painter.galley(r.min + pad, g, col);
@@ -240,9 +256,14 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
 
     // Top-right mode / active gizmo chip.
+    let vcam_preview = !app.mode_2d
+        && app.play_state == PlayState::Editing
+        && app.preview_virtual_camera
+        && app.active_vcam_pose.is_some();
     let badge_label = match app.play_state {
         PlayState::Playing => "● PIE ACTIVE".to_string(),
         PlayState::Paused => "❚❚ PIE PAUSED".to_string(),
+        PlayState::Editing if vcam_preview => "● VCAM PREVIEW".to_string(),
         PlayState::Editing => {
             let dim = if app.mode_2d { "2D" } else { "3D" };
             format!("{dim}  ·  {} ({})", app.gizmo_tool.label(), app.gizmo_space.label())
@@ -251,6 +272,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let badge_col = match app.play_state {
         PlayState::Playing => theme::ACCENT_GREEN,
         PlayState::Paused => theme::ACCENT_AMBER,
+        PlayState::Editing if vcam_preview => theme::ACCENT_GOLD,
         PlayState::Editing => theme::ACCENT_CYAN,
     };
     let badge_galley = vp_painter.layout_no_wrap(badge_label, FontId::proportional(11.0), badge_col);

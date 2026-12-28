@@ -9,15 +9,18 @@ use aether_audio::AudioEngine;
 use aether_core::{
     ConsoleLogBuffer, EngineTime, EntityGuid, FrameProfiler, InputState, KeyCode, SignalBus,
 };
+use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
-use aether_render::{RenderOptions, RenderStats, ShadingMode, ViewportCamera};
+use aether_render::{RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportCamera};
 use aether_scene::{
-    instantiate_prefab, load_prefab_ron, load_scene_ron, save_prefab_ron, save_scene_ron, Active,
-    BlueprintRef, CameraComponent, CameraProjection, CommandHistory, EditorCommand,
-    GlobalTransform, Light2D, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource,
-    Name, PrefabData, PrimitiveKind, RhaiScriptRef, Scene, SceneSnapshot, SequencePlayerRef,
-    SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
+    instantiate_prefab, load_prefab_ron, load_scene_ron, resolve_post_process, save_prefab_ron,
+    save_scene_ron, Active, BlueprintRef, CameraComponent, CameraProjection, CommandHistory,
+    EditorCommand, GlobalTransform, Light2D, LightComponent, LightKind, MaterialData, MeshRenderer,
+    MeshSource, Name, ParticleEmitterComponent, PostProcessVolume, PrefabData, PrimitiveKind,
+    ResolvedCameraPose, ResolvedPostProcess, RhaiScriptRef, Scene, SceneSnapshot,
+    SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform, VirtualCamera,
+    VirtualCameraBrain,
 };
 use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
@@ -28,6 +31,7 @@ use hecs::Entity;
 
 use crate::default_scene::{build_default_2d_scene, build_default_3d_scene};
 use crate::dock::{focus_tab, EditorTab, LayoutPreset};
+use crate::fx_panel::{FxEditorState, FxPreset};
 use crate::gizmo::{GizmoAxis, GizmoDragState, GizmoSpace, GizmoTool};
 use crate::host_bridge::EditorScriptHost;
 use crate::sequencer_panel::{apply_sequence_to_scene, emit_sequence_events, SequencerEditorState};
@@ -324,20 +328,35 @@ pub struct EditorApp {
 
     pub camera: ViewportCameraState,
     pub mode_2d: bool,
+    pub render_path: RenderPath,
     pub shading_mode: ShadingMode,
     pub show_grid: bool,
     pub enable_csm: bool,
     pub enable_ibl: bool,
     pub enable_ssao: bool,
     pub enable_bloom: bool,
+    pub enable_gi: bool,
+    pub gi_intensity: f32,
+    pub enable_volumetric_fog: bool,
+    pub override_fog_density: bool,
+    pub fog_density: f32,
+    pub enable_particles: bool,
+    pub enable_gpu_culling: bool,
     pub bloom_intensity: f32,
     pub ssao_strength: f32,
     pub debug_cascades: bool,
     pub elapsed_time: f32,
+    pub last_delta_time: f32,
+
+    // M3 Virtual Camera brain & preview state
+    pub preview_virtual_camera: bool,
+    pub virtual_camera_brain: VirtualCameraBrain,
+    pub active_vcam_pose: Option<ResolvedCameraPose>,
 
     pub dock_state: egui_dock::DockState<EditorTab>,
     pub current_preset: LayoutPreset,
     pub shader_graph_editor: ShaderGraphEditorState,
+    pub fx_editor: FxEditorState,
     pub blueprint_editor: BlueprintEditorState,
     pub script_editor: ScriptEditorState,
     pub sequencer_editor: SequencerEditorState,
@@ -346,8 +365,9 @@ pub struct EditorApp {
     pub content_state: ContentBrowserState,
     pub console_state: ConsoleState,
 
-    // M2 live caches & GPU bridge queues
+    // M2/M3 live caches & GPU bridge queues
     pub pending_material_graphs: Vec<(String, MaterialGraph)>,
+    pub pending_fx_systems: Vec<(String, FxSystemAsset)>,
     pub prefab_cache: HashMap<String, Option<PrefabData>>,
     pub prefab_variant_name: String,
     pub sequence_cache: HashMap<String, Option<SequenceAsset>>,
@@ -463,10 +483,13 @@ impl EditorApp {
             ));
         }
 
+        let fx_editor = FxEditorState::default();
+        let pending_fx_systems = vec![(fx_editor.path.clone(), fx_editor.asset.clone())];
+
         let sequencer_editor = init_sequencer_for_scene(&scene, &assets);
 
         let entity_count = scene.entity_count();
-        console.info("engine", "Aether Engine Studio v0.2.0 ready");
+        console.info("engine", "Aether Engine Studio v0.3.0 ready");
         console.info(
             "scene",
             format!("Active scene '{}' ({} entities)", scene.name, entity_count),
@@ -509,20 +532,34 @@ impl EditorApp {
 
             camera,
             mode_2d,
+            render_path: RenderPath::ForwardPlus,
             shading_mode: ShadingMode::Lit,
             show_grid: !mode_2d,
             enable_csm: true,
             enable_ibl: true,
             enable_ssao: true,
             enable_bloom: true,
+            enable_gi: true,
+            gi_intensity: 0.45,
+            enable_volumetric_fog: true,
+            override_fog_density: false,
+            fog_density: 0.008,
+            enable_particles: true,
+            enable_gpu_culling: true,
             bloom_intensity: 0.38,
             ssao_strength: 0.55,
             debug_cascades: false,
             elapsed_time: 0.0,
+            last_delta_time: 1.0 / 60.0,
+
+            preview_virtual_camera: false,
+            virtual_camera_brain: VirtualCameraBrain::new(),
+            active_vcam_pose: None,
 
             dock_state: LayoutPreset::DefaultStudio.build(),
             current_preset: LayoutPreset::DefaultStudio,
             shader_graph_editor,
+            fx_editor,
             blueprint_editor,
             script_editor,
             sequencer_editor,
@@ -532,6 +569,7 @@ impl EditorApp {
             console_state: ConsoleState::default(),
 
             pending_material_graphs,
+            pending_fx_systems,
             prefab_cache: HashMap::new(),
             prefab_variant_name: String::new(),
             sequence_cache: HashMap::new(),
@@ -562,6 +600,31 @@ impl EditorApp {
         self.status_toast = Some((msg.into(), 3.0));
     }
 
+    /// Returns the active rendering camera, routing through `VirtualCameraBrain` when PIE is
+    /// playing or `preview_virtual_camera` is enabled in 3D mode.
+    pub fn active_viewport_camera(&self) -> ViewportCamera {
+        if !self.mode_2d && (self.play_state == PlayState::Playing || self.preview_virtual_camera) {
+            if let Some(pose) = self.active_vcam_pose {
+                return ViewportCamera {
+                    position: pose.position,
+                    rotation: pose.rotation,
+                    fov_y_deg: pose.fov_y_deg,
+                    near: pose.near,
+                    far: pose.far,
+                    ortho: false,
+                    ortho_size: self.camera.ortho_size,
+                };
+            }
+        }
+        self.camera.to_viewport_camera()
+    }
+
+    /// Resolves scene [`PostProcessVolume`] components at the active viewport camera position.
+    pub fn resolved_post_process(&self) -> ResolvedPostProcess {
+        let cam_pos = self.active_viewport_camera().position;
+        resolve_post_process(&self.scene, cam_pos)
+    }
+
     pub fn render_options(&self) -> RenderOptions {
         let clear_color = if self.mode_2d {
             self.scene
@@ -571,6 +634,13 @@ impl EditorApp {
         } else {
             None
         };
+        let mut post_process = self.resolved_post_process();
+        if !self.enable_volumetric_fog {
+            post_process.fog_enabled = false;
+        }
+        if self.override_fog_density {
+            post_process.fog_density = self.fog_density.max(0.0);
+        }
         RenderOptions {
             show_grid: self.show_grid && !self.mode_2d,
             shading_mode: self.shading_mode,
@@ -585,6 +655,14 @@ impl EditorApp {
             ssao_strength: self.ssao_strength,
             elapsed_time: self.elapsed_time,
             debug_cascades: self.debug_cascades,
+            render_path: self.render_path,
+            enable_gi: self.enable_gi,
+            gi_intensity: self.gi_intensity,
+            enable_volumetric_fog: self.enable_volumetric_fog,
+            enable_particles: self.enable_particles,
+            enable_gpu_culling: self.enable_gpu_culling,
+            post_process,
+            delta_time: self.last_delta_time.clamp(0.0, 0.25),
         }
     }
 
@@ -613,6 +691,7 @@ impl EditorApp {
                 self.physics_2d.reset();
                 self.physics_3d.sync_from_scene(&self.scene);
                 self.physics_2d.sync_from_scene(&self.scene);
+                self.virtual_camera_brain.reset();
 
                 self.play_state = PlayState::Playing;
                 self.console.info("pie", "Play-in-Editor started (snapshot captured)");
@@ -655,15 +734,21 @@ impl EditorApp {
         self.pie_started_scripts.clear();
         self.signals.clear();
         self.audio.stop_all();
+        self.virtual_camera_brain.reset();
+        if !self.preview_virtual_camera {
+            self.active_vcam_pose = None;
+        }
         self.pie_elapsed = 0.0;
         self.play_state = PlayState::Editing;
         self.console.info("pie", "Play-in-Editor stopped (scene restored)");
     }
 
-    /// Advances live M2 systems (shaders, audio meters, skinning, sequencer), PIE simulation, profiler, and toasts.
+    /// Advances live M2/M3 systems (shaders, audio meters, skinning, sequencer, virtual cameras),
+    /// PIE simulation, profiler, and toasts.
     pub fn tick_frame(&mut self, raw_dt: f32) {
         self.time.tick(raw_dt);
         let dt = self.time.delta_secs;
+        self.last_delta_time = dt;
         self.elapsed_time += dt;
         self.audio.tick_meters(dt);
 
@@ -688,6 +773,13 @@ impl EditorApp {
         } else {
             self.time.accumulator = 0.0;
         }
+
+        if self.play_state == PlayState::Playing || self.preview_virtual_camera {
+            self.active_vcam_pose = self.virtual_camera_brain.evaluate(&self.scene, dt);
+        } else {
+            self.active_vcam_pose = None;
+        }
+
         self.profiler.record_frame_ms((raw_dt * 1000.0).clamp(0.1, 250.0));
         self.profiler.entity_count = self.scene.entity_count();
     }
@@ -1363,6 +1455,121 @@ impl EditorApp {
         }
     }
 
+    pub fn queue_current_fx_system(&mut self) {
+        self.pending_fx_systems.push((
+            self.fx_editor.path.clone(),
+            self.fx_editor.asset.clone(),
+        ));
+    }
+
+    pub fn open_fx_system(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() {
+            match FxSystemAsset::load_ron(&abs) {
+                Ok(asset) => {
+                    self.fx_editor.asset = asset;
+                    self.fx_editor.path = rel_path.to_string();
+                    if let Some(p) = FxPreset::from_name(&self.fx_editor.asset.name) {
+                        self.fx_editor.selected_preset = p;
+                    }
+                    self.fx_editor.dirty = false;
+                    self.fx_editor.last_error = None;
+                    self.fx_editor.status_msg = format!("Loaded {rel_path}");
+                    self.queue_current_fx_system();
+                    self.console.info("fx", format!("Opened '{rel_path}'"));
+                }
+                Err(err) => {
+                    let msg = format!("Load failed for '{rel_path}': {err}");
+                    self.fx_editor.last_error = Some(msg.clone());
+                    self.console.error("fx", msg);
+                }
+            }
+        } else {
+            let stem = Path::new(rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(rel_path)
+                .trim_end_matches(".fx.ron");
+            if let Some(preset) = FxPreset::from_name(stem) {
+                self.fx_editor.load_preset(preset);
+                if !rel_path.trim().is_empty() {
+                    self.fx_editor.path = rel_path.to_string();
+                }
+                self.queue_current_fx_system();
+            } else {
+                let msg = format!("FX asset '{rel_path}' not found on disk");
+                self.fx_editor.last_error = Some(msg.clone());
+                self.console.warn("fx", msg);
+            }
+        }
+        focus_tab(&mut self.dock_state, EditorTab::AetherFx);
+    }
+
+    pub fn save_fx_system(&mut self) {
+        let rel = if self.fx_editor.path.trim().is_empty() {
+            let slug = self
+                .fx_editor
+                .asset
+                .name
+                .trim()
+                .to_ascii_lowercase()
+                .replace(' ', "_");
+            format!("fx/{slug}.fx.ron")
+        } else {
+            self.fx_editor.path.clone()
+        };
+        let abs = self.assets.resolve_path(&rel);
+        match self.fx_editor.asset.save_ron(&abs) {
+            Ok(()) => {
+                self.fx_editor.path = rel.clone();
+                self.fx_editor.dirty = false;
+                self.fx_editor.last_error = None;
+                self.fx_editor.status_msg = format!("Saved {rel}");
+                let _ = self.assets.scan();
+                self.queue_current_fx_system();
+                self.console.info("fx", format!("Saved '{rel}'"));
+                self.set_toast(format!("Saved {rel}"));
+            }
+            Err(err) => {
+                let msg = format!("Save failed: {err}");
+                self.fx_editor.last_error = Some(msg.clone());
+                self.console.error("fx", msg);
+            }
+        }
+    }
+
+    pub fn assign_fx_to_selected(&mut self) {
+        let Some(entity) = self.selected_entity.filter(|&e| self.scene.is_alive(e)) else {
+            self.set_toast("Select an entity to assign FX");
+            return;
+        };
+        let before = SceneSnapshot::capture(&self.scene);
+        let existing = self
+            .scene
+            .world
+            .get::<&ParticleEmitterComponent>(entity)
+            .ok()
+            .map(|c| (*c).clone())
+            .unwrap_or_default();
+        let updated = ParticleEmitterComponent {
+            asset_path: self.fx_editor.path.clone(),
+            playing: true,
+            seed: existing.seed.max(1),
+            intensity_scale: existing.intensity_scale,
+            preset_fallback: Some(self.fx_editor.selected_preset.slug().to_string()),
+        };
+        let _ = self.scene.world.insert_one(entity, updated);
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Assign FX Emitter".to_string(),
+            before,
+            after,
+        });
+        self.queue_current_fx_system();
+        let name = self.entity_name(entity);
+        self.set_toast(format!("Assigned FX to {name}"));
+    }
+
     pub fn load_base_prefab_cached(&mut self, rel_path: &str) -> Option<PrefabData> {
         if let Some(cached) = self.prefab_cache.get(rel_path) {
             return cached.clone();
@@ -1379,6 +1586,8 @@ impl EditorApp {
         self.sequence_cache.clear();
         self.prefab_cache.clear();
         self.prefab_variant_name.clear();
+        self.virtual_camera_brain.reset();
+        self.active_vcam_pose = None;
         self.sequencer_editor = init_sequencer_for_scene(&self.scene, &self.assets);
     }
 
@@ -1577,6 +1786,7 @@ impl EditorApp {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
         self.scene.propagate_transforms();
@@ -1739,6 +1949,7 @@ impl EditorApp {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
         let _ = self.scene.world.insert_one(
@@ -1760,6 +1971,72 @@ impl EditorApp {
         });
         self.selected_entity = Some(e);
         self.set_toast("Spawned Rigged Biped");
+        e
+    }
+
+    pub fn spawn_post_process_volume(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("PostProcessVolume");
+        let _ = self.scene.world.insert_one(e, PostProcessVolume::default());
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add Post-Process Volume".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        self.set_toast("Created Post-Process Volume");
+        e
+    }
+
+    pub fn spawn_virtual_camera(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("VirtualCamera");
+        if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(e) {
+            let vc = self.camera.to_viewport_camera();
+            tf.position = vc.position;
+            tf.rotation = vc.rotation;
+        }
+        let _ = self.scene.world.insert_one(e, VirtualCamera::default());
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add Virtual Camera".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        self.set_toast("Created Virtual Camera");
+        e
+    }
+
+    pub fn spawn_fx_emitter(&mut self) -> Entity {
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("FxEmitter");
+        if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(e) {
+            tf.position = self.camera.pivot + Vec3::new(0.0, 0.75, 0.0);
+        }
+        let _ = self.scene.world.insert_one(
+            e,
+            ParticleEmitterComponent {
+                asset_path: self.fx_editor.path.clone(),
+                playing: true,
+                seed: 1,
+                intensity_scale: 1.0,
+                preset_fallback: Some(self.fx_editor.selected_preset.slug().to_string()),
+            },
+        );
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add FX Emitter".to_string(),
+            before,
+            after,
+        });
+        self.queue_current_fx_system();
+        self.selected_entity = Some(e);
+        self.set_toast("Created FX Emitter");
         e
     }
 
@@ -1873,6 +2150,7 @@ impl EditorApp {
                 material: MaterialData::default(),
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
         self.scene.propagate_transforms();

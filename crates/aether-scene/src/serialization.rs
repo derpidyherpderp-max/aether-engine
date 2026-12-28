@@ -3,8 +3,9 @@
 use crate::components::{
     Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, CameraComponent, Collider2DDesc,
     Collider3DDesc, GlobalTransform, LayerMask, Light2D, LightComponent, MeshRenderer, Name,
-    PrefabInstance, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef,
-    SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
+    ParticleEmitterComponent, PostProcessVolume, PrefabInstance, RhaiScriptRef, RigidBody2DDesc,
+    RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
+    VirtualCamera,
 };
 use crate::scene::{Scene, SceneError};
 use aether_core::{EntityGuid, FieldValue, Reflect};
@@ -68,6 +69,12 @@ pub struct SerializedEntity {
     pub skinned_mesh: Option<SkinnedMesh>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence_player: Option<SequencePlayerRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_process_volume: Option<PostProcessVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_camera: Option<VirtualCamera>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub particle_emitter: Option<ParticleEmitterComponent>,
 }
 
 /// Serializable full scene document (`.aether.ron`).
@@ -230,6 +237,21 @@ fn extract_entity(scene: &Scene, entity: Entity) -> Option<SerializedEntity> {
             .get::<&SequencePlayerRef>(entity)
             .ok()
             .map(|c| (*c).clone()),
+        post_process_volume: scene
+            .world
+            .get::<&PostProcessVolume>(entity)
+            .ok()
+            .map(|c| *c),
+        virtual_camera: scene
+            .world
+            .get::<&VirtualCamera>(entity)
+            .ok()
+            .map(|c| *c),
+        particle_emitter: scene
+            .world
+            .get::<&ParticleEmitterComponent>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
     })
 }
 
@@ -300,6 +322,15 @@ fn apply_entity_components(scene: &mut Scene, entity: Entity, record: Serialized
         let _ = scene.world.insert_one(entity, c);
     }
     if let Some(c) = record.sequence_player {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.post_process_volume {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.virtual_camera {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.particle_emitter {
         let _ = scene.world.insert_one(entity, c);
     }
 }

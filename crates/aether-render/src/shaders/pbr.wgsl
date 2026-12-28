@@ -1,12 +1,17 @@
-// Cook-Torrance GGX PBR shader with:
+// Cook-Torrance GGX PBR shader (Forward+) with:
 // - 3-cascade directional shadow maps (CSM) with 3x3 PCF
 // - Procedural cubemap IBL (diffuse irradiance + roughness-prefiltered specular)
 // - GPU skeletal skinning (up to 64 bone matrices)
 // - Dynamic MaterialGraph WGSL splice region
-// - Up to 16 directional/point/spot lights, selection rim, and shading modes (0..3)
+// - Clustered 64 directional/point/spot lights (16x9x24 grid, 16 lights/cluster)
+// - Shading modes: 0=Lit, 1=Wireframe, 2=Unlit, 3=Normals, 4=Meshlets, 5=GlobalIllumination
 
 const PI: f32 = 3.14159265359;
-const MAX_LIGHTS: u32 = 16u;
+const MAX_LIGHTS: u32 = 64u;
+const CLUSTER_X: u32 = 16u;
+const CLUSTER_Y: u32 = 9u;
+const CLUSTER_Z: u32 = 24u;
+const MAX_LIGHTS_PER_CLUSTER: u32 = 16u;
 const IBL_MAX_MIP: f32 = 4.0;
 
 struct CameraUniform {
@@ -16,24 +21,28 @@ struct CameraUniform {
     cascade_view_proj: array<mat4x4<f32>, 3>,
     cascade_splits: vec4<f32>,
     camera_pos: vec4<f32>,
-    params: vec4<f32>,      // x=far, y=aspect, z=mode_2d, w=has_clear_override
+    params: vec4<f32>,
     clear_color: vec4<f32>,
-    sun_dir: vec4<f32>,     // xyz=direction toward sun, w=has_shadow
-    features: vec4<f32>,    // x=enable_ibl, y=enable_ssao, z=enable_bloom, w=elapsed_time
-    post_params: vec4<f32>, // x=bloom_intensity, y=ssao_strength, z=debug_cascades, w=enable_csm
-    _pad: vec4<f32>,
+    sun_dir: vec4<f32>,
+    features: vec4<f32>,
+    post_params: vec4<f32>,
+    m3_features: vec4<f32>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    grade_params: vec4<f32>,
+    viewport_info: vec4<f32>,
 };
 
 struct GpuLight {
-    pos_type: vec4<f32>,    // xyz = world position, w = kind (0=dir, 1=point, 2=spot)
-    dir_range: vec4<f32>,   // xyz = direction light shines toward, w = range
-    color_int: vec4<f32>,   // xyz = linear RGB color, w = intensity
-    spot_params: vec4<f32>, // x = cos(inner), y = cos(outer), z = cast_shadows, w = unused
+    pos_type: vec4<f32>,
+    dir_range: vec4<f32>,
+    color_int: vec4<f32>,
+    spot_params: vec4<f32>,
 };
 
 struct LightBuffer {
     header: vec4<u32>,      // x = light_count, y = shading_mode, z = has_shadow_map, w = unused
-    lights: array<GpuLight, 16>,
+    lights: array<GpuLight, 64>,
 };
 
 struct ObjectUniform {
@@ -41,8 +50,8 @@ struct ObjectUniform {
     normal_matrix: mat4x4<f32>,
     base_color: vec4<f32>,
     emissive_strength: vec4<f32>,
-    mat_params: vec4<f32>,  // x = metallic, y = roughness, z = is_selected, w = unused
-    pick_info: vec4<u32>,   // x = pick_id, y = wireframe_line_mode, z = is_skinned, w = unused
+    mat_params: vec4<f32>,  // x = metallic, y = roughness, z = is_selected, w = lod_level_plus1
+    pick_info: vec4<u32>,   // x = pick_id, y = wireframe_line_mode, z = is_skinned, w = cluster_id
     _pad0: vec4<f32>,
     _pad1: vec4<f32>,
     _pad2: vec4<f32>,
@@ -67,6 +76,10 @@ var env_cube: texture_cube<f32>;
 var irradiance_cube: texture_cube<f32>;
 @group(0) @binding(6)
 var ibl_sampler: sampler;
+@group(0) @binding(7)
+var<storage, read> cluster_counts: array<u32>;
+@group(0) @binding(8)
+var<storage, read> cluster_indices: array<u32>;
 
 @group(1) @binding(0)
 var<uniform> obj: ObjectUniform;
@@ -164,6 +177,44 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return out;
 }
 
+fn hash_u32(val: u32) -> u32 {
+    var x = val + 0x7ED55D16u;
+    x = x ^ (x >> 16u);
+    x = x * 0x7FEB352Du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846CA68Bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> vec3<f32> {
+    let h6 = (h - floor(h)) * 6.0;
+    let sector = u32(floor(h6));
+    let f = h6 - f32(sector);
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    switch sector {
+        case 0u: { return vec3<f32>(v, t, p); }
+        case 1u: { return vec3<f32>(q, v, p); }
+        case 2u: { return vec3<f32>(p, v, t); }
+        case 3u: { return vec3<f32>(p, q, v); }
+        case 4u: { return vec3<f32>(t, p, v); }
+        default: { return vec3<f32>(v, p, q); }
+    }
+}
+
+fn cluster_debug_color(cluster_id: u32) -> vec3<f32> {
+    let h0 = hash_u32((cluster_id * 0x9E3779B1u) ^ 0xA3C59AC3u);
+    let h1 = hash_u32(h0 ^ 0x517CC1B7u);
+    let h2 = hash_u32(h1 ^ 0x85EBCA6Bu);
+    let inv = 1.0 / 4294967295.0;
+    let hue = f32(h0) * inv;
+    let sat = 0.52 + 0.20 * (f32(h1) * inv);
+    let val = 0.78 + 0.18 * (f32(h2) * inv);
+    return hsv_to_rgb(hue, sat, val);
+}
+
 fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
@@ -257,7 +308,6 @@ fn sample_shadow_csm(world_pos: vec3<f32>, n: vec3<f32>, l_dir: vec3<f32>) -> ve
     let dims = vec2<f32>(textureDimensions(shadow_map));
     let texel = 1.0 / max(dims, vec2<f32>(1.0));
 
-    // Unconditional textureSampleCompareLevel satisfies WGSL uniform control-flow rules.
     var sum = 0.0;
     for (var oy = -1; oy <= 1; oy = oy + 1) {
         for (var ox = -1; ox <= 1; ox = ox + 1) {
@@ -279,6 +329,21 @@ fn sample_shadow_csm(world_pos: vec3<f32>, n: vec3<f32>, l_dir: vec3<f32>) -> ve
                  && view_depth <= camera.cascade_splits.z;
     let enabled = lighting.header.z > 0u && camera.post_params.w > 0.5;
     return vec2<f32>(select(1.0, pcf, in_bounds && enabled), f32(cascade_idx));
+}
+
+fn compute_cluster_index(frag_px: vec2<f32>, world_pos: vec3<f32>) -> u32 {
+    let vp_size = max(camera.viewport_info.xy, vec2<f32>(1.0));
+    let uv = clamp(frag_px / vp_size, vec2<f32>(0.0), vec2<f32>(0.9999));
+    let cx = min(u32(uv.x * f32(CLUSTER_X)), CLUSTER_X - 1u);
+    let cy = min(u32(uv.y * f32(CLUSTER_Y)), CLUSTER_Y - 1u);
+
+    let near = max(camera.camera_pos.w, 0.01);
+    let far = max(camera.params.x, near + 0.1);
+    let view_z = max(-(camera.view * vec4<f32>(world_pos, 1.0)).z, near);
+    let z_norm = clamp(log(view_z / near) / max(log(far / near), 1e-4), 0.0, 0.9999);
+    let cz = min(u32(z_norm * f32(CLUSTER_Z)), CLUSTER_Z - 1u);
+
+    return (cz * CLUSTER_Y + cy) * CLUSTER_X + cx;
 }
 
 @fragment
@@ -306,7 +371,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let mode = lighting.header.y;
 
-    // Mode 1: Wireframe (real line rasterization when supported, procedural edge fallback otherwise).
+    // Mode 1: Wireframe.
     if mode == 1u {
         if obj.pick_info.y == 1u {
             let line_col = select(vec3<f32>(0.76, 0.86, 0.98), vec3<f32>(1.0, 0.62, 0.14), is_selected > 0.5);
@@ -337,11 +402,29 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
     }
 
-    // Mode 0: Full Cook-Torrance GGX PBR lighting.
-    var lo = vec3<f32>(0.0);
-    let count = min(lighting.header.x, MAX_LIGHTS);
+    // Mode 4: Meshlets / deterministic cluster debug visualization.
+    if mode == 4u {
+        let cell_hash = u32(floor(in.local_pos.x * 2.5 + 16.0)) * 73u
+                      + u32(floor(in.local_pos.y * 2.5 + 16.0)) * 151u
+                      + u32(floor(in.local_pos.z * 2.5 + 16.0)) * 283u;
+        let base_id = select(obj.pick_info.x * 37u + cell_hash, obj.pick_info.w, obj.mat_params.w > 0.5);
+        let c = cluster_debug_color(base_id);
+        let shade = 0.42 + 0.58 * max(dot(n, sun_l), 0.0);
+        return vec4<f32>(c * shade, 1.0);
+    }
 
-    for (var i: u32 = 0u; i < count; i = i + 1u) {
+    // Clustered 64-light GGX PBR evaluation.
+    let cluster_idx = compute_cluster_index(in.clip_pos.xy, in.world_pos);
+    let cluster_count = min(cluster_counts[cluster_idx], MAX_LIGHTS_PER_CLUSTER);
+    let cluster_base = cluster_idx * MAX_LIGHTS_PER_CLUSTER;
+    let total_lights = min(lighting.header.x, MAX_LIGHTS);
+
+    var lo = vec3<f32>(0.0);
+    for (var k: u32 = 0u; k < cluster_count; k = k + 1u) {
+        let i = cluster_indices[cluster_base + k];
+        if i >= total_lights {
+            continue;
+        }
         let light = lighting.lights[i];
         let kind = u32(light.pos_type.w + 0.5);
         let light_col = light.color_int.rgb * max(light.color_int.w, 0.0);
@@ -377,7 +460,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         lo += eval_brdf(n, v, l, albedo, metallic, roughness, light_col * attenuation * shadow);
     }
 
-    // Procedural cubemap IBL (unconditionally sampled via textureSampleLevel for uniform control flow).
     let refl = reflect(-v, n);
     let ibl_irrad = textureSampleLevel(irradiance_cube, ibl_sampler, n, 0.0).rgb;
     let ibl_prefiltered = textureSampleLevel(env_cube, ibl_sampler, refl, roughness * IBL_MAX_MIP).rgb;
@@ -391,7 +473,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let spec_att = 1.0 - roughness * 0.62;
         ambient = kd_ibl * albedo * ibl_irrad * 0.58 + fres_ibl * ibl_prefiltered * spec_att * 0.92;
     } else {
-        // Fallback analytical hemisphere ambient when IBL is toggled off.
         let hemi = n.y * 0.5 + 0.5;
         let sky_ambient = vec3<f32>(0.24, 0.34, 0.56);
         let ground_ambient = vec3<f32>(0.11, 0.095, 0.085);
@@ -405,7 +486,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     var color = ambient + lo + emissive;
 
-    // Optional cascade debug tint.
     if camera.post_params.z > 0.5 {
         var tint = vec3<f32>(0.25, 1.0, 0.35);
         if cascade_idx == 1u {
@@ -416,7 +496,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         color = mix(color, color * tint + tint * 0.14, 0.45);
     }
 
-    // Selection rim highlight tint.
     if is_selected > 0.5 {
         let rim = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.5);
         color += vec3<f32>(1.0, 0.56, 0.10) * rim * 1.65;

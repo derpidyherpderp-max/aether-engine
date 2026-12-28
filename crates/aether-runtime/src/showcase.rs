@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use aether_animation::{AnimStateMachine, SequenceAsset};
 use aether_assets::BUILTIN_RIGGED_BIPED;
 use aether_core::{EntityGuid, FieldValue};
+use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
 use aether_render::ViewportCamera;
 use aether_scene::serialization::pretty_config;
@@ -14,8 +15,9 @@ use aether_scene::{
     create_prefab_variant, instantiate_prefab, save_prefab_ron, AudioListenerTag, BlueprintRef,
     BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
     Collider3DShape, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
-    MeshSource, Name, PrefabData, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
-    Scene, SequencePlayerRef, SerializedScene, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
+    MeshSource, Name, ParticleEmitterComponent, PostProcessVolume, PrefabData, PrimitiveKind,
+    RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, SequencePlayerRef, SerializedScene,
+    SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform, VirtualCamera,
 };
 use aether_scripting::BlueprintGraph;
 use anyhow::{Context, Result};
@@ -23,6 +25,7 @@ use glam::{Quat, Vec2, Vec3};
 use uuid::Uuid;
 
 const DEMO_3D_CRYSTAL_MONOLITH_SEED: u128 = 0x1030;
+const DEMO_3D_HERO_BIPED_SEED: u128 = 0x1068;
 const DEMO_3D_ORBIT_LIGHT_SEED: u128 = 0x1081;
 
 /// Paths written by [`write_showcase_assets`].
@@ -40,6 +43,9 @@ pub struct ShowcaseAssetPaths {
     pub matgraph_procedural_checker: PathBuf,
     pub anim_biped: PathBuf,
     pub seq_showcase: PathBuf,
+    pub fx_plasma_sparks: PathBuf,
+    pub fx_ember_fountain: PathBuf,
+    pub fx_magic_aura: PathBuf,
 }
 
 /// Deterministic UUID generator so exported showcase assets stay byte-stable across runs.
@@ -122,6 +128,7 @@ pub fn build_physics_crate_prefab() -> PrefabData {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
     let _ = scene.world.insert_one(
@@ -178,13 +185,10 @@ pub fn build_gold_crate_variant_prefab() -> PrefabData {
 pub fn build_demo_3d_scene() -> Scene {
     let mut scene = Scene::new("Aether 3D PBR Showcase");
 
-    // Primary perspective camera angled slightly lower so the Rayleigh/Mie sky horizon crowns the arch.
-    let cam_pose = ViewportCamera::from_look_at(
-        Vec3::new(0.0, 3.85, 11.4),
-        Vec3::new(0.0, 1.85, 0.0),
-        Vec3::Y,
-        46.0,
-    );
+    // Primary perspective camera matching the hero VirtualCamera framing for balanced 1280x720 composition.
+    let hero_cam_pos = Vec3::new(0.0, 4.9, 12.6);
+    let hero_cam_target = Vec3::new(0.0, 1.5, 0.0);
+    let cam_pose = ViewportCamera::from_look_at(hero_cam_pos, hero_cam_target, Vec3::Y, 46.0);
     let main_cam = spawn_named(
         &mut scene,
         0x1001,
@@ -202,6 +206,59 @@ pub fn build_demo_3d_scene() -> Scene {
         },
     );
     let _ = scene.world.insert_one(main_cam, AudioListenerTag);
+
+    // Primary hero virtual camera (highest priority, active at startup).
+    let main_vcam = spawn_named(
+        &mut scene,
+        0x1002,
+        "MainHeroVCam",
+        Transform::from_pos_rot_scale(cam_pose.position, cam_pose.rotation, Vec3::ONE),
+    );
+    let _ = scene.world.insert_one(
+        main_vcam,
+        VirtualCamera {
+            priority: 10,
+            active: true,
+            fov_y_deg: 46.0,
+            near: 0.1,
+            far: 250.0,
+            follow_target: None,
+            follow_offset: Vec3::ZERO,
+            look_at_target: None,
+            damping: 0.0,
+            blend_time: 0.75,
+            shake_amplitude: 0.0,
+            shake_frequency: 8.0,
+        },
+    );
+
+    // Secondary close-up virtual camera targeting HeroBiped for smooth priority cut/blend demos.
+    let biped_pos = Vec3::new(-3.2, 0.0, 0.4);
+    let biped_vcam_pos = Vec3::new(-1.95, 1.15, 4.75);
+    let biped_vcam_pose = ViewportCamera::from_look_at(biped_vcam_pos, biped_pos, Vec3::Y, 54.0);
+    let biped_vcam = spawn_named(
+        &mut scene,
+        0x1003,
+        "BipedCloseUpVCam",
+        Transform::from_pos_rot_scale(biped_vcam_pose.position, biped_vcam_pose.rotation, Vec3::ONE),
+    );
+    let _ = scene.world.insert_one(
+        biped_vcam,
+        VirtualCamera {
+            priority: 5,
+            active: true,
+            fov_y_deg: 54.0,
+            near: 0.1,
+            far: 250.0,
+            follow_target: None,
+            follow_offset: Vec3::ZERO,
+            look_at_target: Some(stable_guid(DEMO_3D_HERO_BIPED_SEED)),
+            damping: 6.0,
+            blend_time: 0.75,
+            shake_amplitude: 0.0,
+            shake_frequency: 8.0,
+        },
+    );
 
     // Wide dark-slate visual floor sweeping cleanly to the horizon (y = 0.0).
     let floor = spawn_named(
@@ -225,6 +282,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: false,
             visible: true,
+            use_meshlets: false,
         },
     );
 
@@ -279,6 +337,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
 
@@ -304,6 +363,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
 
@@ -333,6 +393,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: false,
             visible: true,
+            use_meshlets: false,
         },
     );
 
@@ -377,6 +438,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
     let _ = scene.set_parent(crystal_shard, Some(crystal_root));
@@ -416,6 +478,7 @@ pub fn build_demo_3d_scene() -> Scene {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
         let _ = scene.set_parent(sat, Some(crystal_root));
@@ -483,6 +546,7 @@ pub fn build_demo_3d_scene() -> Scene {
                 },
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: true,
             },
         );
         let _ = scene.world.insert_one(
@@ -526,6 +590,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
     let _ = scene.world.insert_one(
@@ -568,6 +633,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
 
@@ -637,7 +703,7 @@ pub fn build_demo_3d_scene() -> Scene {
     // Stylized metallic-robot biped standing cleanly on y = 0.0 facing slightly toward the camera.
     let hero_biped = spawn_named(
         &mut scene,
-        0x1068,
+        DEMO_3D_HERO_BIPED_SEED,
         "HeroBiped",
         Transform::from_pos_rot_scale(
             Vec3::new(-3.2, 0.0, 0.4),
@@ -657,6 +723,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
     let _ = scene.world.insert_one(
@@ -697,6 +764,7 @@ pub fn build_demo_3d_scene() -> Scene {
                 material: arch_mat.clone(),
                 cast_shadows: true,
                 visible: true,
+                use_meshlets: false,
             },
         );
     }
@@ -717,6 +785,7 @@ pub fn build_demo_3d_scene() -> Scene {
             material: arch_mat,
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
 
@@ -744,6 +813,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: true,
         },
     );
 
@@ -770,6 +840,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: true,
             visible: true,
+            use_meshlets: true,
         },
     );
 
@@ -841,6 +912,7 @@ pub fn build_demo_3d_scene() -> Scene {
             },
             cast_shadows: false,
             visible: true,
+            use_meshlets: false,
         },
     );
     let _ = scene.set_parent(orbit_orb, Some(orbit_light));
@@ -871,6 +943,68 @@ pub fn build_demo_3d_scene() -> Scene {
             playing: true,
             looping: true,
             time: 0.0,
+        },
+    );
+
+    // Global post-processing volume tuning exposure, bloom, SSGI, volumetric fog, and color grading.
+    let post_process = spawn_named(&mut scene, 0x1091, "GlobalPostProcess", Transform::default());
+    let _ = scene.world.insert_one(
+        post_process,
+        PostProcessVolume {
+            is_global: true,
+            exposure: 1.05,
+            bloom_intensity: 0.42,
+            bloom_threshold: 0.95,
+            ssao_strength: 0.55,
+            ssgi_intensity: 0.48,
+            fog_enabled: true,
+            fog_density: 0.0085,
+            fog_color: [0.52, 0.65, 0.86],
+            fog_height_falloff: 0.20,
+            fog_scattering: 0.55,
+            vignette_intensity: 0.14,
+            chromatic_aberration: 0.0008,
+            saturation: 1.06,
+            contrast: 1.04,
+            temperature: 0.02,
+            tint: 0.0,
+            ..Default::default()
+        },
+    );
+
+    // Plasma sparks swirling around the central crystal monolith.
+    let crystal_sparks = spawn_named(
+        &mut scene,
+        0x1095,
+        "CrystalSparksFX",
+        Transform::from_position(Vec3::new(0.0, 1.35, 0.0)),
+    );
+    let _ = scene.world.insert_one(
+        crystal_sparks,
+        ParticleEmitterComponent {
+            asset_path: "fx/plasma_sparks.fx.ron".to_string(),
+            playing: true,
+            seed: 42,
+            intensity_scale: 1.0,
+            preset_fallback: Some("plasma_sparks".to_string()),
+        },
+    );
+
+    // Rising ember fountain beside the physics ramp.
+    let ember_fountain = spawn_named(
+        &mut scene,
+        0x1096,
+        "EmberFountainFX",
+        Transform::from_position(Vec3::new(3.6, 0.35, -1.6)),
+    );
+    let _ = scene.world.insert_one(
+        ember_fountain,
+        ParticleEmitterComponent {
+            asset_path: "fx/ember_fountain.fx.ron".to_string(),
+            playing: true,
+            seed: 77,
+            intensity_scale: 1.0,
+            preset_fallback: Some("ember_fountain".to_string()),
         },
     );
 
@@ -1515,8 +1649,8 @@ fn save_prefab_deterministic(prefab: &PrefabData, path: &Path) -> Result<()> {
     write_text_file(path, &sorted)
 }
 
-/// Writes all canonical M1 + M2 showcase scenes, Blueprint, Rhai scripts, material graphs,
-/// animation state machine, cinematic sequence, and prefabs under `assets_root`.
+/// Writes all canonical M1 + M2 + M3 showcase scenes, Blueprint, Rhai scripts, material graphs,
+/// animation state machine, cinematic sequence, FX particle systems, and prefabs under `assets_root`.
 pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let scene_3d = assets_root.join("scenes/demo_3d.aether.ron");
     let scene_2d = assets_root.join("scenes/demo_2d.aether.ron");
@@ -1530,6 +1664,9 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let matgraph_procedural_checker = assets_root.join("materials/procedural_checker.matgraph.ron");
     let anim_biped = assets_root.join("animations/biped_animator.anim.ron");
     let seq_showcase = assets_root.join("sequences/showcase_cinematic.seq.ron");
+    let fx_plasma_sparks = assets_root.join("fx/plasma_sparks.fx.ron");
+    let fx_ember_fountain = assets_root.join("fx/ember_fountain.fx.ron");
+    let fx_magic_aura = assets_root.join("fx/magic_aura.fx.ron");
 
     let bp = BlueprintGraph::demo_spin_and_bob();
     bp.save_ron(&blueprint_spin_bob)
@@ -1579,6 +1716,15 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
         .save_ron(&seq_showcase)
         .with_context(|| format!("write {}", seq_showcase.display()))?;
 
+    for (path, fx) in [
+        (&fx_plasma_sparks, FxSystemAsset::preset_plasma_sparks()),
+        (&fx_ember_fountain, FxSystemAsset::preset_ember_fountain()),
+        (&fx_magic_aura, FxSystemAsset::preset_magic_aura()),
+    ] {
+        fx.save_ron(path)
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+
     let s3d = build_demo_3d_scene();
     save_scene_deterministic(&s3d, &scene_3d)?;
 
@@ -1598,5 +1744,8 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
         matgraph_procedural_checker,
         anim_biped,
         seq_showcase,
+        fx_plasma_sparks,
+        fx_ember_fountain,
+        fx_magic_aura,
     })
 }

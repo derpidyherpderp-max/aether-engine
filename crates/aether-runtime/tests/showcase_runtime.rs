@@ -6,7 +6,9 @@ use aether_animation::{
     AnimStateMachine, InterpMode, Keyframe, KeyframeValue, SequenceAsset, TrackProperty,
 };
 use aether_core::{FieldValue, LogLevel};
+use aether_fx::FxSystemAsset;
 use aether_material::{compile_material_graph, MaterialGraph};
+use aether_render::{GpuContext, RenderPath, ShadingMode, ViewportRenderer};
 use aether_runtime::{
     detect_2d_mode, infer_assets_root, write_showcase_assets, GameRunner, RunnerConfig,
 };
@@ -15,7 +17,7 @@ use aether_scene::{
     Active, BlueprintRef, BodyType, CameraComponent, CameraProjection, Collider3DDesc,
     Collider3DShape, Light2D, Light2DKind, LightComponent, MaterialData, MeshRenderer,
     MeshSource, PrimitiveKind, RigidBody3DDesc, Scene, SequencePlayerRef, SkinnedMesh, Sprite2D,
-    Tilemap2D, Transform,
+    Tilemap2D, Transform, VirtualCamera,
 };
 use aether_scripting::{compile_blueprint, BlueprintGraph, BpNodeKind, RhaiScriptRuntime};
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -84,6 +86,7 @@ fn detect_2d_mode_handles_sprites_tilemaps_and_3d_meshes() {
             material: MaterialData::default(),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
     assert!(!detect_2d_mode(&tile_scene));
@@ -96,7 +99,7 @@ fn detect_2d_mode_handles_sprites_tilemaps_and_3d_meshes() {
 }
 
 #[test]
-fn committed_showcase_assets_load_compile_and_simulate_m2() {
+fn committed_showcase_assets_load_compile_and_simulate_m3() {
     let assets_root = showcase_assets_dir();
     assert!(
         assets_root.is_dir(),
@@ -145,6 +148,18 @@ fn committed_showcase_assets_load_compile_and_simulate_m2() {
     let seq = SequenceAsset::load_ron(assets_root.join("sequences/showcase_cinematic.seq.ron"))
         .expect("load showcase_cinematic.seq.ron");
     assert!(seq.duration > 0.0 && seq.tracks.len() >= 5);
+
+    // 5. Validate all 3 M3 particle system assets load cleanly.
+    for (rel, expected_name) in [
+        ("fx/plasma_sparks.fx.ron", "Plasma Sparks"),
+        ("fx/ember_fountain.fx.ron", "Ember Fountain"),
+        ("fx/magic_aura.fx.ron", "Magic Aura"),
+    ] {
+        let fx = FxSystemAsset::load_ron(assets_root.join(rel))
+            .unwrap_or_else(|e| panic!("load {rel}: {e}"));
+        assert_eq!(fx.name, expected_name);
+        assert!(fx.max_particles > 0 && !fx.modules.is_empty());
+    }
 
     // 5. Validate physics crate prefab & gold crate prefab variant.
     let prefab_path = assets_root.join("prefabs/physics_crate.prefab.ron");
@@ -245,6 +260,30 @@ fn committed_showcase_assets_load_compile_and_simulate_m2() {
         Some("materials/iridescent_metal.matgraph.ron")
     );
 
+    // Verify M3 meshlet flags on all expected curved showcase meshes.
+    for meshlet_name in [
+        "BackdropTorus",
+        "Sphere_MirrorChrome",
+        "Sphere_BrushedGold",
+        "Sphere_SatinCobalt",
+        "Sphere_MatteTerracotta",
+        "AccentCapsule",
+    ] {
+        let ent = runner_3d
+            .scene
+            .find_by_name(meshlet_name)
+            .unwrap_or_else(|| panic!("missing meshlet entity {meshlet_name}"));
+        assert!(
+            runner_3d
+                .scene
+                .world
+                .get::<&MeshRenderer>(ent)
+                .unwrap()
+                .use_meshlets,
+            "{meshlet_name} must have use_meshlets = true"
+        );
+    }
+
     let crystal_start_tf = *runner_3d.scene.world.get::<&Transform>(crystal).unwrap();
     let light_start_tf = *runner_3d.scene.world.get::<&Transform>(orbit_light).unwrap();
     let light_start_comp = *runner_3d
@@ -264,8 +303,22 @@ fn committed_showcase_assets_load_compile_and_simulate_m2() {
     assert_eq!(runner_3d.blueprint_instance_count(), 1);
     assert_eq!(runner_3d.rhai_binding_count(), 1);
     assert_eq!(runner_3d.loaded_material_graph_count(), 2);
+    assert_eq!(runner_3d.loaded_fx_system_count(), 2);
     assert_eq!(runner_3d.loaded_sequence_count(), 1);
     assert_eq!(runner_3d.active_anim_machine_count(), 1);
+
+    // MainHeroVCam (priority 10) must be active initially.
+    let main_vcam_ent = runner_3d
+        .scene
+        .find_by_name("MainHeroVCam")
+        .expect("MainHeroVCam entity");
+    let main_vcam_guid = runner_3d.scene.guid_of(main_vcam_ent).unwrap();
+    assert_eq!(runner_3d.active_virtual_camera_guid(), Some(main_vcam_guid));
+    assert!(
+        (runner_3d.active_camera().position - Vec3::new(0.0, 4.9, 12.6)).length() < 1e-3,
+        "expected MainHeroVCam framing at (0.0, 4.9, 12.6), got {:?}",
+        runner_3d.active_camera().position
+    );
 
     for _ in 0..30 {
         runner_3d.step_fixed(1.0 / 60.0);
@@ -359,9 +412,71 @@ fn committed_showcase_assets_load_compile_and_simulate_m2() {
         "expected sequence time near 0.5s after 30 frames, got {seq_time}"
     );
 
+    let post = runner_3d.resolved_post_process();
+    assert!((post.exposure - 1.05).abs() < 1e-4);
+    assert!((post.bloom_intensity - 0.42).abs() < 1e-4);
+    assert!((post.bloom_threshold - 0.95).abs() < 1e-4);
+    assert!((post.ssgi_intensity - 0.48).abs() < 1e-4);
+    assert!(post.fog_enabled);
+    assert!((post.fog_density - 0.0085).abs() < 1e-5);
+    assert!((post.saturation - 1.06).abs() < 1e-4);
+    assert!((post.contrast - 1.04).abs() < 1e-4);
+    assert!((post.temperature - 0.02).abs() < 1e-4);
+
     let render_opts = runner_3d.render_options();
-    assert!(render_opts.enable_csm && render_opts.enable_ibl && render_opts.enable_ssao && render_opts.enable_bloom);
+    assert!(
+        render_opts.enable_csm
+            && render_opts.enable_ibl
+            && render_opts.enable_ssao
+            && render_opts.enable_bloom
+            && render_opts.enable_gi
+            && render_opts.enable_volumetric_fog
+            && render_opts.enable_particles
+            && render_opts.enable_gpu_culling
+    );
+    assert!((render_opts.gi_intensity - 0.48).abs() < 1e-4);
+    assert_eq!(render_opts.post_process, post);
     assert!((render_opts.elapsed_time - 0.5).abs() < 0.05);
+    assert!(render_opts.delta_time > 0.0);
+
+    // Deactivating MainHeroVCam should smoothly transition to BipedCloseUpVCam (priority 5).
+    let biped_vcam_ent = runner_3d
+        .scene
+        .find_by_name("BipedCloseUpVCam")
+        .expect("BipedCloseUpVCam entity");
+    let biped_vcam_guid = runner_3d.scene.guid_of(biped_vcam_ent).unwrap();
+    let biped_guid = runner_3d.scene.guid_of(hero_biped).unwrap();
+    assert_eq!(
+        runner_3d
+            .scene
+            .world
+            .get::<&VirtualCamera>(biped_vcam_ent)
+            .unwrap()
+            .look_at_target,
+        Some(biped_guid)
+    );
+    runner_3d
+        .scene
+        .world
+        .get::<&mut VirtualCamera>(main_vcam_ent)
+        .unwrap()
+        .active = false;
+    runner_3d.step_fixed(1.0 / 60.0);
+    assert_eq!(runner_3d.active_virtual_camera_guid(), Some(biped_vcam_guid));
+
+    // Deactivating all VirtualCameras must fall back cleanly to MainCamera.
+    runner_3d
+        .scene
+        .world
+        .get::<&mut VirtualCamera>(biped_vcam_ent)
+        .unwrap()
+        .active = false;
+    runner_3d.step_fixed(1.0 / 60.0);
+    assert_eq!(runner_3d.active_virtual_camera_guid(), None);
+    assert!(
+        (runner_3d.active_camera().position - Vec3::new(0.0, 4.9, 12.6)).length() < 1e-3,
+        "fallback camera must match MainCamera"
+    );
 
     // 7. Run 2D showcase scene for 15 fixed frames.
     let scene_2d_path = assets_root.join("scenes/demo_2d.aether.ron");
@@ -472,6 +587,9 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&first.matgraph_procedural_checker).unwrap(),
         fs::read(&first.anim_biped).unwrap(),
         fs::read(&first.seq_showcase).unwrap(),
+        fs::read(&first.fx_plasma_sparks).unwrap(),
+        fs::read(&first.fx_ember_fountain).unwrap(),
+        fs::read(&first.fx_magic_aura).unwrap(),
     ];
 
     let second = write_showcase_assets(&tmp.0).expect("second export");
@@ -488,14 +606,18 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&second.matgraph_procedural_checker).unwrap(),
         fs::read(&second.anim_biped).unwrap(),
         fs::read(&second.seq_showcase).unwrap(),
+        fs::read(&second.fx_plasma_sparks).unwrap(),
+        fs::read(&second.fx_ember_fountain).unwrap(),
+        fs::read(&second.fx_magic_aura).unwrap(),
     ];
+    assert_eq!(first_bytes.len(), 15);
     for (idx, (a, b)) in first_bytes.iter().zip(second_bytes.iter()).enumerate() {
         assert_eq!(a, b, "exported showcase asset #{idx} was not byte-deterministic");
     }
 
     let reloaded_3d = load_scene_ron(&second.scene_3d).expect("reload 3D scene");
     let reloaded_2d = load_scene_ron(&second.scene_2d).expect("reload 2D scene");
-    assert!(reloaded_3d.entity_count() >= 22);
+    assert!(reloaded_3d.entity_count() >= 27);
     assert!(reloaded_2d.entity_count() >= 20);
 }
 
@@ -515,6 +637,7 @@ fn sequence_player_applies_all_tracks_and_emits_signals() {
             material: MaterialData::default(),
             cast_shadows: true,
             visible: true,
+            use_meshlets: false,
         },
     );
     let _ = scene.world.insert_one(actor, LightComponent::default());
@@ -691,4 +814,96 @@ fn blueprint_on_collision_event_fires_from_physics_signals() {
         .iter()
         .any(|e| e.message.contains("HIT!"));
     assert!(hit_logged, "expected EventOnCollision to fire and log HIT!");
+}
+
+#[test]
+fn headless_m3_deferred_forward_and_meshlets_render() {
+    let assets_root = showcase_assets_dir();
+    let scene_3d_path = assets_root.join("scenes/demo_3d.aether.ron");
+    let cfg = RunnerConfig {
+        scene_path: Some(scene_3d_path),
+        assets_root: Some(assets_root),
+        width: 320,
+        height: 180,
+        render_path: RenderPath::ForwardPlus,
+        shading_mode: ShadingMode::Lit,
+        ..Default::default()
+    };
+    let mut runner = GameRunner::from_config_headless(&cfg).expect("create M3 headless runner");
+    runner.start();
+    for _ in 0..8 {
+        runner.step_fixed(1.0 / 60.0);
+    }
+
+    let ctx = GpuContext::new_headless().expect("headless gpu context");
+    let mut renderer =
+        ViewportRenderer::new_headless(&ctx, cfg.width, cfg.height).expect("headless renderer");
+
+    // 1. Forward+ Lit render (also registers .matgraph.ron and .fx.ron assets into renderer).
+    runner.render_path = RenderPath::ForwardPlus;
+    runner.shading_mode = ShadingMode::Lit;
+    let forward_stats = runner.render_into(&mut renderer);
+    assert_eq!(runner.loaded_fx_system_count(), 2);
+    assert!(forward_stats.draw_calls > 0 && forward_stats.triangles > 0);
+    assert!(
+        forward_stats.meshlets_total > 0 && forward_stats.meshlets_visible > 0,
+        "expected visible meshlets in Forward+ render: {forward_stats:?}"
+    );
+    assert!(
+        forward_stats.active_particles > 0,
+        "expected active particles from CrystalSparksFX/EmberFountainFX: {forward_stats:?}"
+    );
+    assert!(
+        forward_stats.active_light_clusters > 0,
+        "expected active light clusters: {forward_stats:?}"
+    );
+    assert!(
+        forward_stats.logical_transient_resources > 0
+            && forward_stats.aliased_transient_slots > 0
+            && forward_stats.aliased_transient_slots <= forward_stats.logical_transient_resources,
+        "expected valid transient aliasing telemetry: {forward_stats:?}"
+    );
+    let forward_rgba = renderer.readback_rgba().expect("forward rgba readback");
+    assert_eq!(forward_rgba.len(), (cfg.width * cfg.height * 4) as usize);
+
+    // 2. Deferred Lit render.
+    runner.render_path = RenderPath::Deferred;
+    runner.shading_mode = ShadingMode::Lit;
+    let deferred_stats = runner.render_into(&mut renderer);
+    assert!(deferred_stats.meshlets_total > 0 && deferred_stats.meshlets_visible > 0);
+    assert!(deferred_stats.active_particles > 0);
+    let deferred_rgba = renderer.readback_rgba().expect("deferred rgba readback");
+    assert_eq!(deferred_rgba.len(), (cfg.width * cfg.height * 4) as usize);
+
+    // 3. Meshlets cluster visualization mode.
+    runner.render_path = RenderPath::ForwardPlus;
+    runner.shading_mode = ShadingMode::Meshlets;
+    let meshlet_stats = runner.render_into(&mut renderer);
+    assert!(meshlet_stats.meshlets_total > 0 && meshlet_stats.meshlets_visible > 0);
+    let meshlet_rgba = renderer.readback_rgba().expect("meshlets rgba readback");
+    assert_ne!(
+        forward_rgba, meshlet_rgba,
+        "Meshlets shading mode should differ visually from Lit"
+    );
+
+    // 4. Global Illumination visualization mode.
+    runner.shading_mode = ShadingMode::GlobalIllumination;
+    let _gi_stats = runner.render_into(&mut renderer);
+    let gi_rgba = renderer.readback_rgba().expect("gi rgba readback");
+    assert_ne!(
+        forward_rgba, gi_rgba,
+        "GI shading mode should differ visually from Lit"
+    );
+
+    // Ensure zero runtime errors or warnings from FX/material loading.
+    let warnings_or_errors: Vec<_> = runner
+        .logs
+        .entries()
+        .into_iter()
+        .filter(|e| e.level == LogLevel::Error || e.level == LogLevel::Warn)
+        .collect();
+    assert!(
+        warnings_or_errors.is_empty(),
+        "unexpected runtime warnings/errors: {warnings_or_errors:?}"
+    );
 }

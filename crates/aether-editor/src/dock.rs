@@ -9,6 +9,7 @@ pub enum EditorTab {
     Outliner,
     Inspector,
     ShaderGraph,
+    AetherFx,
     Blueprint,
     Script,
     Sequencer,
@@ -21,11 +22,12 @@ pub enum EditorTab {
 
 impl EditorTab {
     #[cfg(test)]
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Viewport,
         Self::Outliner,
         Self::Inspector,
         Self::ShaderGraph,
+        Self::AetherFx,
         Self::Blueprint,
         Self::Script,
         Self::Sequencer,
@@ -42,6 +44,7 @@ impl EditorTab {
             Self::Outliner => "Outliner",
             Self::Inspector => "Inspector",
             Self::ShaderGraph => "Shader Graph",
+            Self::AetherFx => "Aether FX",
             Self::Blueprint => "Blueprint",
             Self::Script => "Script",
             Self::Sequencer => "Sequencer",
@@ -60,6 +63,7 @@ impl EditorTab {
             "outliner" => Some(Self::Outliner),
             "inspector" => Some(Self::Inspector),
             "shader-graph" | "shadergraph" | "shader" => Some(Self::ShaderGraph),
+            "fx" | "aether-fx" | "aetherfx" | "particles" => Some(Self::AetherFx),
             "blueprint" => Some(Self::Blueprint),
             "script" => Some(Self::Script),
             "sequencer" | "timeline" => Some(Self::Sequencer),
@@ -80,16 +84,18 @@ pub enum LayoutPreset {
     DefaultStudio,
     Mode2D,
     ShaderStudio,
+    VfxLab,
     Cinematics,
     BlueprintWorkspace,
     WideViewport,
 }
 
 impl LayoutPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::DefaultStudio,
         Self::Mode2D,
         Self::ShaderStudio,
+        Self::VfxLab,
         Self::Cinematics,
         Self::BlueprintWorkspace,
         Self::WideViewport,
@@ -100,6 +106,7 @@ impl LayoutPreset {
             Self::DefaultStudio => "Default Studio",
             Self::Mode2D => "2D Mode",
             Self::ShaderStudio => "Shader Studio",
+            Self::VfxLab => "VFX Lab",
             Self::Cinematics => "Cinematics",
             Self::BlueprintWorkspace => "Blueprint Workspace",
             Self::WideViewport => "Wide Viewport",
@@ -133,6 +140,7 @@ impl LayoutPreset {
                     vec![
                         EditorTab::Tilemap,
                         EditorTab::ContentBrowser,
+                        EditorTab::AetherFx,
                         EditorTab::Sequencer,
                         EditorTab::AudioMixer,
                         EditorTab::Console,
@@ -141,6 +149,7 @@ impl LayoutPreset {
                 } else {
                     vec![
                         EditorTab::ContentBrowser,
+                        EditorTab::AetherFx,
                         EditorTab::Sequencer,
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
@@ -167,6 +176,7 @@ impl LayoutPreset {
                     vec![
                         EditorTab::Console,
                         EditorTab::ContentBrowser,
+                        EditorTab::AetherFx,
                         EditorTab::Outliner,
                         EditorTab::Sequencer,
                         EditorTab::Tilemap,
@@ -175,6 +185,31 @@ impl LayoutPreset {
                     ],
                 );
                 let [_shader, _vp] = tree.split_right(top_row, 0.56, vec![EditorTab::Viewport]);
+                state
+            }
+            Self::VfxLab => {
+                // Side-by-side AetherFX + live Viewport, Inspector right, tools in bottom dock.
+                let mut state = DockState::new(vec![EditorTab::AetherFx]);
+                let tree = state.main_surface_mut();
+                let [main_left, _inspector] =
+                    tree.split_right(NodeIndex::root(), 0.76, vec![EditorTab::Inspector]);
+                let [top_row, _bottom] = tree.split_below(
+                    main_left,
+                    0.72,
+                    vec![
+                        EditorTab::ContentBrowser,
+                        EditorTab::Outliner,
+                        EditorTab::ShaderGraph,
+                        EditorTab::Sequencer,
+                        EditorTab::Blueprint,
+                        EditorTab::Script,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
+                        EditorTab::Console,
+                        EditorTab::Profiler,
+                    ],
+                );
+                let [_fx, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
                 state
             }
             Self::Cinematics => {
@@ -196,6 +231,7 @@ impl LayoutPreset {
                     vec![
                         EditorTab::Sequencer,
                         EditorTab::AudioMixer,
+                        EditorTab::AetherFx,
                         EditorTab::ContentBrowser,
                         EditorTab::Tilemap,
                         EditorTab::Console,
@@ -223,6 +259,7 @@ impl LayoutPreset {
                     vec![
                         EditorTab::Console,
                         EditorTab::ContentBrowser,
+                        EditorTab::AetherFx,
                         EditorTab::Sequencer,
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
@@ -250,6 +287,7 @@ impl LayoutPreset {
                     vec![
                         EditorTab::Console,
                         EditorTab::ContentBrowser,
+                        EditorTab::AetherFx,
                         EditorTab::Sequencer,
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
@@ -282,7 +320,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn every_layout_preset_contains_all_twelve_tabs_exactly_once() {
+    fn every_layout_preset_contains_all_thirteen_tabs_exactly_once() {
+        assert_eq!(EditorTab::ALL.len(), 13);
+        assert_eq!(LayoutPreset::ALL.len(), 7);
         for preset in LayoutPreset::ALL {
             let state = preset.build();
             let tabs: Vec<EditorTab> = state.iter_all_tabs().map(|(_, &t)| t).collect();
@@ -310,6 +350,7 @@ mod tests {
         let mut state = LayoutPreset::DefaultStudio.build();
         for tab in [
             EditorTab::ShaderGraph,
+            EditorTab::AetherFx,
             EditorTab::Sequencer,
             EditorTab::Tilemap,
             EditorTab::AudioMixer,
@@ -325,6 +366,9 @@ mod tests {
     fn cli_tab_names_parse_cleanly() {
         assert_eq!(EditorTab::from_cli_name("viewport"), Some(EditorTab::Viewport));
         assert_eq!(EditorTab::from_cli_name("shader-graph"), Some(EditorTab::ShaderGraph));
+        assert_eq!(EditorTab::from_cli_name("fx"), Some(EditorTab::AetherFx));
+        assert_eq!(EditorTab::from_cli_name("aether-fx"), Some(EditorTab::AetherFx));
+        assert_eq!(EditorTab::from_cli_name("particles"), Some(EditorTab::AetherFx));
         assert_eq!(EditorTab::from_cli_name("sequencer"), Some(EditorTab::Sequencer));
         assert_eq!(EditorTab::from_cli_name("tilemap"), Some(EditorTab::Tilemap));
         assert_eq!(EditorTab::from_cli_name("audio-mixer"), Some(EditorTab::AudioMixer));
