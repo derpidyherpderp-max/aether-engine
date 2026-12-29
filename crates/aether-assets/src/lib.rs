@@ -2,6 +2,7 @@
 
 pub mod database;
 pub mod error;
+pub mod fbx;
 pub mod mesh;
 pub mod skinning;
 pub mod texture;
@@ -10,6 +11,7 @@ pub use database::{
     AssetChangeEvent, AssetEntry, AssetId, AssetKind, AssetMeta, AssetServer, HotReloadWatcher,
 };
 pub use error::AssetError;
+pub use fbx::{load_fbx, load_fbx_from_bytes};
 pub use mesh::{
     create_capsule, create_cube, create_cylinder, create_plane, create_quad, create_torus,
     create_uv_sphere, load_gltf, load_gltf_from_bytes, load_obj, load_obj_from_bytes, Aabb,
@@ -20,14 +22,16 @@ pub use skinning::{
     BUILTIN_RIGGED_BIPED,
 };
 pub use texture::{
-    checkerboard, flat_normal_1x1, load_texture, load_texture_from_bytes, uv_grid, white_1x1,
-    TextureData,
+    builtin_texture, checkerboard, flat_normal_1x1, load_texture, load_texture_from_bytes,
+    soft_circle_texture, soft_cloud_texture, soft_glow_texture, soft_hill_texture, uv_grid,
+    white_1x1, TextureData, BUILTIN_TEX_SOFT_CIRCLE, BUILTIN_TEX_SOFT_CLOUD,
+    BUILTIN_TEX_SOFT_GLOW, BUILTIN_TEX_SOFT_HILL,
 };
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1156,5 +1160,103 @@ f 1 2 3
             server.load_mesh("models/tri.obj"),
             Err(AssetError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn builtin_procedural_2d_textures_have_valid_silhouettes_and_cache() {
+        let hill = soft_hill_texture(64, 32);
+        assert_eq!((hill.width, hill.height), (64, 32));
+        // Top-center corner is transparent sky; bottom-center is solid grounded hill.
+        assert_eq!(hill.rgba[3], 0);
+        let bottom_mid = ((31 * 64 + 32) * 4 + 3) as usize;
+        assert!(hill.rgba[bottom_mid] > 200);
+
+        let cloud = soft_cloud_texture(64, 32);
+        assert_eq!(cloud.rgba[3], 0);
+        let cloud_mid = ((15 * 64 + 30) * 4 + 3) as usize;
+        assert!(cloud.rgba[cloud_mid] > 200);
+
+        let circle = soft_circle_texture(32);
+        assert_eq!(circle.rgba[3], 0);
+        let circle_mid = ((16 * 32 + 16) * 4 + 3) as usize;
+        assert!(circle.rgba[circle_mid] > 220);
+
+        let glow = soft_glow_texture(32);
+        assert_eq!(glow.rgba[3], 0);
+        let glow_mid = ((16 * 32 + 16) * 4 + 3) as usize;
+        assert!(glow.rgba[glow_mid] > 220);
+
+        let tmp = TempDir::new("aether_builtin_tex");
+        let mut server = AssetServer::new(&tmp.0);
+        assert!(server.has_asset(BUILTIN_TEX_SOFT_HILL));
+        assert!(server.has_asset(BUILTIN_TEX_SOFT_CLOUD));
+        assert!(server.has_asset(BUILTIN_TEX_SOFT_CIRCLE));
+        assert!(server.has_asset(BUILTIN_TEX_SOFT_GLOW));
+        let t1 = server
+            .load_texture(BUILTIN_TEX_SOFT_HILL, true)
+            .expect("load builtin hill");
+        let t2 = server
+            .load_texture(BUILTIN_TEX_SOFT_HILL, true)
+            .expect("load cached builtin hill");
+        assert!(std::sync::Arc::ptr_eq(&t1, &t2));
+    }
+
+    #[test]
+    fn ascii_fbx_loader_parses_quads_uvs_normals_and_rejects_binary() {
+        let fbx_ascii = r#"
+; FBX 7.4.0 project file
+Objects:  {
+    Geometry: 12345, "Geometry::QuadMesh", "Mesh" {
+        Vertices: *12 {
+            a: -1.0,0.0,-1.0, 1.0,0.0,-1.0, 1.0,0.0,1.0, -1.0,0.0,1.0
+        }
+        PolygonVertexIndex: *4 {
+            a: 0,1,2,-4
+        }
+        LayerElementNormal: 0 {
+            MappingInformationType: "ByPolygonVertex"
+            Normals: *12 {
+                a: 0.0,1.0,0.0, 0.0,1.0,0.0, 0.0,1.0,0.0, 0.0,1.0,0.0
+            }
+        }
+        LayerElementUV: 0 {
+            MappingInformationType: "ByPolygonVertex"
+            UV: *8 {
+                a: 0.0,0.0, 1.0,0.0, 1.0,1.0, 0.0,1.0
+            }
+        }
+    }
+}
+"#;
+        let mesh = load_fbx_from_bytes(fbx_ascii.as_bytes(), Path::new("quad.fbx"))
+            .expect("parse ascii fbx");
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert!((Vec3::from(mesh.vertices[0].normal) - Vec3::Y).length() < 1e-4);
+        assert_eq!(mesh.vertices[2].uv, [1.0, 1.0]);
+        assert_eq!(AssetKind::from_path(Path::new("prop.fbx")), AssetKind::Mesh);
+
+        // Load from mounted .aetherpak archive.
+        let tmp = TempDir::new("aether_fbx_pak");
+        let mut server = AssetServer::new(&tmp.0);
+        let mut builder = aether_pak::PakBuilder::new();
+        builder
+            .add_bytes(
+                "models/quad.fbx",
+                fbx_ascii.as_bytes(),
+                None,
+                "Mesh",
+                aether_pak::CompressionMethod::Store,
+            )
+            .expect("add fbx");
+        let (bytes, _) = builder.finish_to_vec().expect("pack fbx");
+        server.mount_pak_archive(aether_pak::PakArchive::from_bytes(bytes).expect("open pak"));
+        let pak_mesh = server.load_mesh("models/quad.fbx").expect("load fbx from pak");
+        assert_eq!(pak_mesh.indices.len(), 6);
+
+        // Binary FBX emits a helpful diagnostic error.
+        let bin_err = load_fbx_from_bytes(b"Kaydara FBX Binary  \0\x1a\0", Path::new("bin.fbx"))
+            .expect_err("binary fbx rejected");
+        assert!(bin_err.to_string().contains("binary FBX is not supported"));
     }
 }

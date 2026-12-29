@@ -240,25 +240,48 @@ impl EditorTabExtension for SceneStatsExtension {
             ("HEALTHY".to_string(), ACCENT_GREEN)
         };
 
-        // Header banner
+        // Compact two-row header banner that fits cleanly inside narrow dock columns.
         egui::Frame::NONE
             .fill(BG_HEADER)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 8))
+            .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Scene: {}", ctx.scene.name))
-                            .strong()
-                            .color(TEXT_PRIMARY),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Scene: {}", ctx.scene.name))
+                                .strong()
+                                .size(11.0)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .truncate(),
                     );
-                    ui.separator();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(
+                                badge_color.r(),
+                                badge_color.g(),
+                                badge_color.b(),
+                                36,
+                            ))
+                            .stroke(Stroke::new(1.0, badge_color))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(badge_text).small().strong().color(badge_color));
+                            });
+                    });
+                });
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
                             "{} entities ({} active)",
                             stats.total_entities, stats.active_entities
                         ))
+                        .small()
                         .color(TEXT_MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -276,32 +299,21 @@ impl EditorTabExtension for SceneStatsExtension {
                             ctx.commands
                                 .push(ExtensionCommand::Toast("Scene report logged.".to_string()));
                         }
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(
-                                badge_color.r(),
-                                badge_color.g(),
-                                badge_color.b(),
-                                36,
-                            ))
-                            .stroke(Stroke::new(1.0, badge_color))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(badge_text).small().strong().color(badge_color));
-                            });
                     });
                 });
             });
 
         ui.add_space(6.0);
 
-        // Component breakdown card
+        // Adaptive component breakdown card (4 columns wide, 2 columns narrow).
+        let use_four_cols = ui.available_width() >= 340.0;
         egui::Frame::NONE
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("Component Breakdown")
                         .small()
@@ -322,13 +334,32 @@ impl EditorTabExtension for SceneStatsExtension {
                     ("NavAgentComponent", stats.nav_agents),
                 ];
 
-                egui::Grid::new("aether_sdk_scene_stats_grid")
-                    .num_columns(4)
-                    .spacing([18.0, 4.0])
-                    .show(ui, |ui| {
-                        for chunk in rows.chunks(2) {
-                            for (label, count) in chunk {
-                                ui.label(RichText::new(*label).small().color(TEXT_MUTED));
+                if use_four_cols {
+                    egui::Grid::new("aether_sdk_scene_stats_grid_4")
+                        .num_columns(4)
+                        .spacing([14.0, 4.0])
+                        .show(ui, |ui| {
+                            for chunk in rows.chunks(2) {
+                                for (label, count) in chunk {
+                                    ui.label(RichText::new(*label).small().color(TEXT_MUTED));
+                                    ui.label(
+                                        RichText::new(count.to_string())
+                                            .small()
+                                            .monospace()
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        });
+                } else {
+                    egui::Grid::new("aether_sdk_scene_stats_grid_2")
+                        .num_columns(2)
+                        .spacing([12.0, 3.0])
+                        .show(ui, |ui| {
+                            for (label, count) in rows {
+                                ui.label(RichText::new(label).small().color(TEXT_MUTED));
                                 ui.label(
                                     RichText::new(count.to_string())
                                         .small()
@@ -336,10 +367,10 @@ impl EditorTabExtension for SceneStatsExtension {
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 );
+                                ui.end_row();
                             }
-                            ui.end_row();
-                        }
-                    });
+                        });
+                }
             });
 
         ui.add_space(6.0);

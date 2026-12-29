@@ -8,11 +8,16 @@ use std::sync::Arc;
 use glam::{Quat, Vec3};
 use kira::backend::mock::{MockBackend, MockBackendSettings};
 use kira::backend::Backend;
+use kira::effect::eq_filter::{EqFilterBuilder, EqFilterHandle, EqFilterKind};
+use kira::effect::filter::{FilterBuilder, FilterHandle, FilterMode};
+use kira::effect::reverb::{ReverbBuilder, ReverbHandle};
 use kira::listener::ListenerHandle;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
 use kira::sound::PlaybackState;
-use kira::track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle};
-use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, Tween};
+use kira::track::{
+    MainTrackBuilder, SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle,
+};
+use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, Mix, Tween};
 use thiserror::Error;
 
 const TEST_TONE_SAMPLE_RATE: u32 = 48_000;
@@ -20,6 +25,220 @@ const MIN_DB: f32 = -60.0;
 const MAX_DB: f32 = 6.0;
 const METER_DECAY_RATE: f32 = 6.0;
 const ACTIVE_VOICE_FLOOR: f32 = 0.35;
+
+/// Real-time per-bus DSP effect chain parameters (Low-Pass Filter, 3-band EQ, Stereo Reverb).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BusDspSettings {
+    pub lowpass_enabled: bool,
+    pub lowpass_cutoff_hz: f32,
+    pub lowpass_resonance: f32,
+    pub eq_low_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_high_db: f32,
+    pub reverb_mix: f32,
+    pub reverb_feedback: f32,
+    pub reverb_damping: f32,
+}
+
+impl Default for BusDspSettings {
+    fn default() -> Self {
+        Self::clean()
+    }
+}
+
+impl BusDspSettings {
+    /// Neutral bypass DSP configuration.
+    pub fn clean() -> Self {
+        Self {
+            lowpass_enabled: false,
+            lowpass_cutoff_hz: 18_000.0,
+            lowpass_resonance: 0.0,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            reverb_mix: 0.0,
+            reverb_feedback: 0.65,
+            reverb_damping: 0.35,
+        }
+    }
+
+    /// Lush hall/cathedral reverb preset with gentle bass lift.
+    pub fn cathedral_reverb() -> Self {
+        Self {
+            lowpass_enabled: false,
+            lowpass_cutoff_hz: 14_000.0,
+            lowpass_resonance: 0.05,
+            eq_low_db: 2.5,
+            eq_mid_db: -1.0,
+            eq_high_db: 1.5,
+            reverb_mix: 0.45,
+            reverb_feedback: 0.90,
+            reverb_damping: 0.22,
+        }
+    }
+
+    /// Muffled underwater low-pass filter preset with subtle ambience.
+    pub fn underwater_muffle() -> Self {
+        Self {
+            lowpass_enabled: true,
+            lowpass_cutoff_hz: 520.0,
+            lowpass_resonance: 0.35,
+            eq_low_db: 5.0,
+            eq_mid_db: -4.0,
+            eq_high_db: -12.0,
+            reverb_mix: 0.28,
+            reverb_feedback: 0.72,
+            reverb_damping: 0.68,
+        }
+    }
+
+    /// Mid-focused tactical radio comms preset.
+    pub fn radio_comms() -> Self {
+        Self {
+            lowpass_enabled: true,
+            lowpass_cutoff_hz: 2_800.0,
+            lowpass_resonance: 0.22,
+            eq_low_db: -14.0,
+            eq_mid_db: 6.5,
+            eq_high_db: -8.0,
+            reverb_mix: 0.06,
+            reverb_feedback: 0.35,
+            reverb_damping: 0.75,
+        }
+    }
+
+    /// Returns `true` when all active DSP stages are effectively neutral/bypassed.
+    pub fn is_clean(&self) -> bool {
+        !self.lowpass_enabled
+            && self.eq_low_db.abs() < 0.05
+            && self.eq_mid_db.abs() < 0.05
+            && self.eq_high_db.abs() < 0.05
+            && self.reverb_mix < 0.005
+    }
+
+    /// Clamps every field to finite, safe real-time audio ranges.
+    pub fn sanitized(self) -> Self {
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        Self {
+            lowpass_enabled: self.lowpass_enabled,
+            lowpass_cutoff_hz: finite_or(self.lowpass_cutoff_hz, 18_000.0).clamp(80.0, 20_000.0),
+            lowpass_resonance: finite_or(self.lowpass_resonance, 0.0).clamp(0.0, 0.95),
+            eq_low_db: finite_or(self.eq_low_db, 0.0).clamp(-18.0, 18.0),
+            eq_mid_db: finite_or(self.eq_mid_db, 0.0).clamp(-18.0, 18.0),
+            eq_high_db: finite_or(self.eq_high_db, 0.0).clamp(-18.0, 18.0),
+            reverb_mix: finite_or(self.reverb_mix, 0.0).clamp(0.0, 0.98),
+            reverb_feedback: finite_or(self.reverb_feedback, 0.65).clamp(0.0, 0.98),
+            reverb_damping: finite_or(self.reverb_damping, 0.35).clamp(0.0, 0.98),
+        }
+    }
+}
+
+struct BusDspHandles {
+    filter: FilterHandle,
+    eq_low: EqFilterHandle,
+    eq_mid: EqFilterHandle,
+    eq_high: EqFilterHandle,
+    reverb: ReverbHandle,
+}
+
+impl BusDspHandles {
+    fn attach_main(builder: &mut MainTrackBuilder) -> Self {
+        let filter = builder.add_effect(
+            FilterBuilder::new()
+                .mode(FilterMode::LowPass)
+                .cutoff(18_000.0)
+                .resonance(0.0)
+                .mix(Mix::DRY),
+        );
+        let eq_low = builder.add_effect(EqFilterBuilder::new(
+            EqFilterKind::LowShelf,
+            120.0,
+            Decibels(0.0),
+            0.707,
+        ));
+        let eq_mid = builder.add_effect(EqFilterBuilder::new(
+            EqFilterKind::Bell,
+            1_000.0,
+            Decibels(0.0),
+            1.0,
+        ));
+        let eq_high = builder.add_effect(EqFilterBuilder::new(
+            EqFilterKind::HighShelf,
+            6_000.0,
+            Decibels(0.0),
+            0.707,
+        ));
+        let reverb = builder.add_effect(
+            ReverbBuilder::new()
+                .feedback(0.65)
+                .damping(0.35)
+                .mix(Mix::DRY),
+        );
+        Self {
+            filter,
+            eq_low,
+            eq_mid,
+            eq_high,
+            reverb,
+        }
+    }
+
+    fn attach_sub(builder: &mut TrackBuilder) -> Self {
+        let filter = builder.add_effect(
+            FilterBuilder::new()
+                .mode(FilterMode::LowPass)
+                .cutoff(18_000.0)
+                .resonance(0.0)
+                .mix(Mix::DRY),
+        );
+        let eq_low = builder.add_effect(EqFilterBuilder::new(
+            EqFilterKind::LowShelf,
+            120.0,
+            Decibels(0.0),
+            0.707,
+        ));
+        let eq_mid = builder.add_effect(EqFilterBuilder::new(
+            EqFilterKind::Bell,
+            1_000.0,
+            Decibels(0.0),
+            1.0,
+        ));
+        let eq_high = builder.add_effect(EqFilterBuilder::new(
+            EqFilterKind::HighShelf,
+            6_000.0,
+            Decibels(0.0),
+            0.707,
+        ));
+        let reverb = builder.add_effect(
+            ReverbBuilder::new()
+                .feedback(0.65)
+                .damping(0.35)
+                .mix(Mix::DRY),
+        );
+        Self {
+            filter,
+            eq_low,
+            eq_mid,
+            eq_high,
+            reverb,
+        }
+    }
+
+    fn apply(&mut self, settings: BusDspSettings) {
+        let s = settings.sanitized();
+        let tween = Tween::default();
+        self.filter.set_cutoff(f64::from(s.lowpass_cutoff_hz), tween);
+        self.filter.set_resonance(f64::from(s.lowpass_resonance), tween);
+        self.filter
+            .set_mix(if s.lowpass_enabled { Mix::WET } else { Mix::DRY }, tween);
+        self.eq_low.set_gain(Decibels(s.eq_low_db), tween);
+        self.eq_mid.set_gain(Decibels(s.eq_mid_db), tween);
+        self.eq_high.set_gain(Decibels(s.eq_high_db), tween);
+        self.reverb.set_mix(Mix(s.reverb_mix), tween);
+        self.reverb.set_feedback(f64::from(s.reverb_feedback), tween);
+        self.reverb.set_damping(f64::from(s.reverb_damping), tween);
+    }
+}
 
 /// Logical mixer buses routed into Kira's main output track.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -83,22 +302,35 @@ struct ActiveMixer<B: Backend> {
     sfx_track: TrackHandle,
     music_track: TrackHandle,
     ui_track: TrackHandle,
+    bus_dsp_handles: [BusDspHandles; 4],
     listener: ListenerHandle,
     sounds: HashMap<SoundInstanceId, StaticSoundHandle>,
     spatial_tracks: HashMap<SoundInstanceId, SpatialTrackHandle>,
 }
 
 impl<B: Backend> ActiveMixer<B> {
-    fn from_manager(mut manager: AudioManager<B>) -> Result<Self, AudioError> {
+    fn from_manager(
+        mut manager: AudioManager<B>,
+        master_dsp: BusDspHandles,
+    ) -> Result<Self, AudioError> {
+        let mut sfx_builder = TrackBuilder::new();
+        let sfx_dsp = BusDspHandles::attach_sub(&mut sfx_builder);
         let sfx_track = manager
-            .add_sub_track(TrackBuilder::new())
+            .add_sub_track(sfx_builder)
             .map_err(|e| AudioError::ResourceLimit(e.to_string()))?;
+
+        let mut music_builder = TrackBuilder::new();
+        let music_dsp = BusDspHandles::attach_sub(&mut music_builder);
         let music_track = manager
-            .add_sub_track(TrackBuilder::new())
+            .add_sub_track(music_builder)
             .map_err(|e| AudioError::ResourceLimit(e.to_string()))?;
+
+        let mut ui_builder = TrackBuilder::new();
+        let ui_dsp = BusDspHandles::attach_sub(&mut ui_builder);
         let ui_track = manager
-            .add_sub_track(TrackBuilder::new())
+            .add_sub_track(ui_builder)
             .map_err(|e| AudioError::ResourceLimit(e.to_string()))?;
+
         let listener = manager
             .add_listener(Vec3::ZERO, Quat::IDENTITY)
             .map_err(|e| AudioError::ResourceLimit(e.to_string()))?;
@@ -107,6 +339,7 @@ impl<B: Backend> ActiveMixer<B> {
             sfx_track,
             music_track,
             ui_track,
+            bus_dsp_handles: [master_dsp, sfx_dsp, music_dsp, ui_dsp],
             listener,
             sounds: HashMap::new(),
             spatial_tracks: HashMap::new(),
@@ -122,6 +355,10 @@ impl<B: Backend> ActiveMixer<B> {
             AudioBus::Music => self.music_track.set_volume(db, tween),
             AudioBus::Ui => self.ui_track.set_volume(db, tween),
         }
+    }
+
+    fn set_bus_dsp(&mut self, bus: AudioBus, settings: BusDspSettings) {
+        self.bus_dsp_handles[bus.index()].apply(settings);
     }
 
     fn update_listener(&mut self, position: Vec3, rotation: Quat) {
@@ -216,10 +453,11 @@ enum AudioBackend {
     Mock(Box<ActiveMixer<MockBackend>>),
 }
 
-/// High-level Kira audio mixer supporting bus mixing, mute/solo, dB controls, metering, 3D spatial emitters, and headless fallback.
+/// High-level Kira audio mixer supporting bus mixing, mute/solo, dB controls, per-bus DSP, metering, 3D spatial emitters, and headless fallback.
 pub struct AudioEngine {
     backend: AudioBackend,
     bus_volumes: [f32; 4],
+    bus_dsp: [BusDspSettings; 4],
     mute: [bool; 4],
     solo: [bool; 4],
     meter_levels: [f32; 4],
@@ -240,11 +478,17 @@ impl AudioEngine {
     /// Initializes hardware audio via Kira's `DefaultBackend`, falling back cleanly to headless mode if unavailable.
     pub fn new() -> Self {
         let hardware_attempt = catch_unwind(AssertUnwindSafe(|| {
-            AudioManager::<DefaultBackend>::new(AudioManagerSettings::default())
+            let mut main_track_builder = MainTrackBuilder::new();
+            let master_dsp = BusDspHandles::attach_main(&mut main_track_builder);
+            let settings = AudioManagerSettings::<DefaultBackend> {
+                main_track_builder,
+                ..Default::default()
+            };
+            AudioManager::<DefaultBackend>::new(settings).map(|manager| (manager, master_dsp))
         }));
 
         match hardware_attempt {
-            Ok(Ok(manager)) => match ActiveMixer::from_manager(manager) {
+            Ok(Ok((manager, master_dsp))) => match ActiveMixer::from_manager(manager, master_dsp) {
                 Ok(mixer) => {
                     return Self::with_backend(AudioBackend::Hardware(Box::new(mixer)));
                 }
@@ -265,14 +509,17 @@ impl AudioEngine {
 
     /// Initializes a silent in-memory `MockBackend` with no OS audio device dependency.
     pub fn new_headless() -> Self {
+        let mut main_track_builder = MainTrackBuilder::new();
+        let master_dsp = BusDspHandles::attach_main(&mut main_track_builder);
         let settings = AudioManagerSettings::<MockBackend> {
             backend_settings: MockBackendSettings { sample_rate: 48_000 },
+            main_track_builder,
             ..Default::default()
         };
         let manager =
             AudioManager::<MockBackend>::new(settings).expect("mock audio backend always initializes");
-        let mixer =
-            ActiveMixer::from_manager(manager).expect("mock audio mixer always has capacity");
+        let mixer = ActiveMixer::from_manager(manager, master_dsp)
+            .expect("mock audio mixer always has capacity");
         Self::with_backend(AudioBackend::Mock(Box::new(mixer)))
     }
 
@@ -280,6 +527,7 @@ impl AudioEngine {
         Self {
             backend,
             bus_volumes: [1.0; 4],
+            bus_dsp: [BusDspSettings::clean(); 4],
             mute: [false; 4],
             solo: [false; 4],
             meter_levels: [0.0; 4],
@@ -289,6 +537,26 @@ impl AudioEngine {
             emitter_positions: HashMap::new(),
             next_id: 1,
         }
+    }
+
+    /// Returns the active DSP effect rack parameters for `bus`.
+    pub fn bus_dsp(&self, bus: AudioBus) -> BusDspSettings {
+        self.bus_dsp[bus.index()]
+    }
+
+    /// Updates and applies real-time Kira DSP effect parameters for `bus`.
+    pub fn set_bus_dsp(&mut self, bus: AudioBus, settings: BusDspSettings) {
+        let sanitized = settings.sanitized();
+        self.bus_dsp[bus.index()] = sanitized;
+        match &mut self.backend {
+            AudioBackend::Hardware(m) => m.set_bus_dsp(bus, sanitized),
+            AudioBackend::Mock(m) => m.set_bus_dsp(bus, sanitized),
+        }
+    }
+
+    /// Resets all DSP effects on `bus` to neutral bypass settings.
+    pub fn reset_bus_dsp(&mut self, bus: AudioBus) {
+        self.set_bus_dsp(bus, BusDspSettings::clean());
     }
 
     /// Returns `true` when running on the fallback headless mock backend.
@@ -824,5 +1092,51 @@ mod tests {
         assert!(matches!(missing, Err(AudioError::LoadFailed { .. })));
 
         let _ = fs::remove_file(wav);
+    }
+
+    #[test]
+    fn bus_dsp_presets_sanitization_and_playback() {
+        let mut audio = AudioEngine::new_headless();
+        for bus in AudioBus::ALL {
+            assert!(audio.bus_dsp(bus).is_clean());
+        }
+
+        // Clamping guards NaN/inf and out-of-range parameters.
+        audio.set_bus_dsp(
+            AudioBus::Master,
+            BusDspSettings {
+                lowpass_enabled: true,
+                lowpass_cutoff_hz: 10.0,
+                lowpass_resonance: 5.0,
+                eq_low_db: -50.0,
+                eq_mid_db: f32::NAN,
+                eq_high_db: 40.0,
+                reverb_mix: 2.0,
+                reverb_feedback: -1.0,
+                reverb_damping: f32::INFINITY,
+            },
+        );
+        let m = audio.bus_dsp(AudioBus::Master);
+        assert_eq!(m.lowpass_cutoff_hz, 80.0);
+        assert_eq!(m.lowpass_resonance, 0.95);
+        assert_eq!(m.eq_low_db, -18.0);
+        assert_eq!(m.eq_mid_db, 0.0);
+        assert_eq!(m.eq_high_db, 18.0);
+        assert_eq!(m.reverb_mix, 0.98);
+        assert_eq!(m.reverb_feedback, 0.0);
+        assert_eq!(m.reverb_damping, 0.35);
+        assert!(!m.is_clean());
+
+        // Presets apply cleanly across all buses and play tones without error.
+        audio.set_bus_dsp(AudioBus::Sfx, BusDspSettings::cathedral_reverb());
+        audio.set_bus_dsp(AudioBus::Music, BusDspSettings::underwater_muffle());
+        audio.set_bus_dsp(AudioBus::Ui, BusDspSettings::radio_comms());
+        assert!(audio.play_test_tone(AudioBus::Sfx, 440.0, 0.1).is_ok());
+        assert!(audio.play_test_tone(AudioBus::Music, 220.0, 0.1).is_ok());
+        assert!(audio.play_test_tone(AudioBus::Ui, 880.0, 0.1).is_ok());
+        audio.stop_all();
+
+        audio.reset_bus_dsp(AudioBus::Master);
+        assert!(audio.bus_dsp(AudioBus::Master).is_clean());
     }
 }

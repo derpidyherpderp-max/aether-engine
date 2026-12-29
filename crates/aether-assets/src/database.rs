@@ -11,12 +11,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::AssetError;
+use crate::fbx::{load_fbx, load_fbx_from_bytes};
 use crate::mesh::{load_gltf, load_gltf_from_bytes, load_obj, load_obj_from_bytes, MeshData};
 use crate::skinning::{
     create_rigged_biped, load_gltf_rigged, load_gltf_rigged_from_bytes, RiggedModelData,
     BUILTIN_RIGGED_BIPED,
 };
-use crate::texture::{load_texture, load_texture_from_bytes, TextureData};
+use crate::texture::{builtin_texture, load_texture, load_texture_from_bytes, TextureData};
 
 /// Persistent GUID assigned to each asset via its `.meta` sidecar file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,7 +145,7 @@ impl AssetKind {
             "wasm" | "wat" => Self::WasmScript,
             "so" | "dylib" | "dll" => Self::NativePlugin,
             "aetherpak" => Self::PakArchive,
-            "gltf" | "glb" | "obj" => Self::Mesh,
+            "gltf" | "glb" | "obj" | "fbx" => Self::Mesh,
             "png" | "jpg" | "jpeg" | "bmp" | "tga" => Self::Texture,
             "wav" | "ogg" | "mp3" | "flac" => Self::Audio,
             _ => Self::Unknown,
@@ -278,8 +279,11 @@ impl AssetServer {
             .map_err(|e| AssetError::InvalidData(format!("invalid UTF-8 in '{rel_or_abs}': {e}")))
     }
 
-    /// Returns `true` if `rel_or_abs` exists as a loose file on disk or inside any mounted pak.
+    /// Returns `true` if `rel_or_abs` is a built-in resource, exists as a loose file on disk, or lives in a mounted pak.
     pub fn has_asset(&self, rel_or_abs: &str) -> bool {
+        if rel_or_abs == BUILTIN_RIGGED_BIPED || builtin_texture(rel_or_abs, true).is_some() {
+            return true;
+        }
         if self.resolve_path(rel_or_abs).is_file() {
             return true;
         }
@@ -367,6 +371,14 @@ impl AssetServer {
                     load_obj_from_bytes(&bytes, &path)?
                 }
             }
+            "fbx" => {
+                if path.is_file() {
+                    load_fbx(&path)?
+                } else {
+                    let bytes = self.read_bytes(rel_or_abs)?;
+                    load_fbx_from_bytes(&bytes, &path)?
+                }
+            }
             "gltf" | "glb" => {
                 let mut parts = if path.is_file() {
                     load_gltf(&path)?
@@ -451,12 +463,22 @@ impl AssetServer {
         Ok(arc)
     }
 
-    /// Loads (or retrieves from cache) a texture as RGBA8 pixel data from disk or a mounted pak.
+    /// Loads (or retrieves from cache) a texture as RGBA8 pixel data from built-ins, disk, or a mounted pak.
     pub fn load_texture(
         &mut self,
         rel_or_abs: &str,
         srgb: bool,
     ) -> Result<Arc<TextureData>, AssetError> {
+        if let Some(builtin) = builtin_texture(rel_or_abs, srgb) {
+            let key = (PathBuf::from(rel_or_abs), srgb);
+            if let Some(cached) = self.texture_cache.get(&key) {
+                return Ok(Arc::clone(cached));
+            }
+            let tex = Arc::new(builtin);
+            self.texture_cache.insert(key, Arc::clone(&tex));
+            return Ok(tex);
+        }
+
         let path = self.resolve_path(rel_or_abs);
         let key = (path.clone(), srgb);
         if let Some(cached) = self.texture_cache.get(&key) {

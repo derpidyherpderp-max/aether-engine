@@ -1,6 +1,7 @@
 //! Aether Engine skeletal animation, state machines, blend trees, and keyframe sequencer crate.
 
 pub mod clip;
+pub mod ik;
 pub mod sequencer;
 pub mod skeleton;
 pub mod state_machine;
@@ -9,6 +10,10 @@ use ron::ser::PrettyConfig;
 use thiserror::Error;
 
 pub use clip::{AnimationClip, JointTrack};
+pub use ik::{
+    canonical_bone_name, retarget_clip, solve_fabrik_ik, solve_two_bone_ik, FabrikIkResult,
+    RetargetMap, TwoBoneIkResult,
+};
 pub use sequencer::{
     EvaluatedSample, InterpMode, Keyframe, KeyframeValue, SequenceAsset, SequencePlayer,
     SequenceTrack, TrackProperty,

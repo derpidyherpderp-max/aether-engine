@@ -972,3 +972,128 @@ fn multi_pie_prediction_disabled_and_lag_comp_disabled_toggle() {
     session.stop();
     assert!(!session.is_running());
 }
+
+#[test]
+fn rfc4231_hmac_sha256_and_rfc8439_chacha20_vectors_match() {
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let mac = aether_net::hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    let expected_mac: [u8; 32] = [
+        0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e,
+        0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+        0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83,
+        0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+    ];
+    assert_eq!(mac, expected_mac);
+
+    // RFC 8439 §2.4.2 Sunscreen encryption test vector.
+    let key: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ];
+    let nonce: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let mut buf = plaintext.to_vec();
+    aether_net::chacha20_apply(&key, 1, &nonce, &mut buf);
+    assert_eq!(
+        &buf[0..16],
+        &[
+            0x6e, 0x2e, 0x35, 0x9a, 0x25, 0x68, 0xf9, 0x80,
+            0x41, 0xba, 0x07, 0x28, 0xdd, 0x0d, 0x69, 0x81,
+        ]
+    );
+    // Symmetric decrypt restores exact plaintext.
+    aether_net::chacha20_apply(&key, 1, &nonce, &mut buf);
+    assert_eq!(buf.as_slice(), plaintext.as_slice());
+}
+
+#[test]
+fn auth_token_and_session_crypto_reject_tamper_expiry_and_replay() {
+    let token = aether_net::AuthToken::issue("secret-123", "Alice", 1_000, 60, 77);
+    assert!(token.verify("secret-123", 1_050));
+    assert!(!token.verify("secret-123", 1_061), "expired token rejected");
+    assert!(!token.verify("wrong-secret", 1_010), "wrong secret rejected");
+
+    let mut tampered = token.clone();
+    tampered.peer_name = "Mallory".to_string();
+    assert!(!tampered.verify("secret-123", 1_010));
+
+    let crypto = aether_net::SessionCrypto::from_shared_secret("aether-room-key");
+    let mut replay = aether_net::ReplayWindow::new();
+    let msg = b"replicating player transform";
+    let env = crypto.encrypt_payload(10, msg);
+
+    let (seq, dec) = crypto
+        .decrypt_payload(&env, Some(&mut replay))
+        .expect("decrypt fresh");
+    assert_eq!(seq, 10);
+    assert_eq!(dec, msg);
+    assert!(crypto.decrypt_payload(&env, Some(&mut replay)).is_err(), "replay rejected");
+
+    let mut bad = env.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xFF;
+    assert!(crypto.decrypt_payload(&bad, None).is_err(), "tampered MAC rejected");
+
+    // Backward-compatible RON deserialization without security field.
+    let legacy_ron = "(transport: UdpReliable, topology: DedicatedServer)";
+    let cfg: NetSessionConfig = ron::from_str(legacy_ron).expect("legacy net.ron parses");
+    assert!(!cfg.security.enabled);
+}
+
+#[test]
+fn stun_ipv4_ipv6_round_trip_and_loopback_udp_relay() {
+    let tx_id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let req = aether_net::build_stun_binding_request(tx_id);
+    assert_eq!(req.len(), 20);
+    assert_eq!(&req[8..20], &tx_id);
+
+    let v4_addr: std::net::SocketAddr = "203.0.113.42:54321".parse().unwrap();
+    let v4_resp = aether_net::build_stun_binding_response(tx_id, v4_addr);
+    assert_eq!(aether_net::parse_stun_binding_response(&v4_resp, &tx_id).unwrap(), v4_addr);
+
+    let v6_addr: std::net::SocketAddr = "[2001:db8::42]:40000".parse().unwrap();
+    let v6_resp = aether_net::build_stun_binding_response(tx_id, v6_addr);
+    assert_eq!(aether_net::parse_stun_binding_response(&v6_resp, &tx_id).unwrap(), v6_addr);
+
+    // Real loopback UDP relay forwarding between Peer(1) and Peer(2).
+    let mut relay = aether_net::UdpRelayServer::bind("127.0.0.1:0").expect("bind relay");
+    let relay_addr = relay.local_addr();
+    let sock_a = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind peer A");
+    let sock_b = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind peer B");
+    sock_a.set_nonblocking(true).unwrap();
+    sock_b.set_nonblocking(true).unwrap();
+
+    sock_a.send_to(&aether_net::encode_relay_register(PeerId(1)), relay_addr).unwrap();
+    sock_b.send_to(&aether_net::encode_relay_register(PeerId(2)), relay_addr).unwrap();
+    for _ in 0..10 {
+        relay.poll();
+        if relay.peer_count() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(relay.peer_count(), 2);
+
+    let fwd = aether_net::encode_relay_forward(PeerId(1), PeerId(2), b"hello relay");
+    sock_a.send_to(&fwd, relay_addr).unwrap();
+    let mut buf = [0u8; 256];
+    let mut got = None;
+    for _ in 0..20 {
+        relay.poll();
+        if let Ok((len, _)) = sock_b.recv_from(&mut buf) {
+            got = Some(buf[..len].to_vec());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let received = got.expect("peer B should receive relayed datagram");
+    let (from, to, payload) = aether_net::decode_relay_forward(&received).unwrap();
+    assert_eq!(from, PeerId(1));
+    assert_eq!(to, PeerId(2));
+    assert_eq!(payload, b"hello relay");
+    assert_eq!(relay.forwarded_packets(), 1);
+}

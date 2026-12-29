@@ -5415,11 +5415,16 @@ impl ViewportRenderer {
             }
         }
 
+        let sampler = if path.starts_with("builtin://") {
+            &self.clamp_sampler
+        } else {
+            &self.linear_sampler
+        };
         let gpu = upload_gpu_texture(
             &self.device,
             &self.queue,
             &self.texture_bgl,
-            &self.linear_sampler,
+            sampler,
             &cpu,
             path,
         );

@@ -12,7 +12,7 @@ pub use foliage::{
 };
 pub use heightmap::{
     build_terrain_chunk_mesh, build_terrain_mesh, BrushFalloff, SculptBrush, SculptBrushKind,
-    TerrainAsset, TerrainError, TerrainLayer,
+    TerrainAsset, TerrainError, TerrainHistory, TerrainLayer, TerrainSnapshot,
 };
 pub use spline::{Spline3D, SplineControlPoint, SplineKind};
 pub use voxel::{extract_surface_nets_mesh, VoxelBrushOp, VoxelVolume};
@@ -601,5 +601,87 @@ mod tests {
         assert_eq!(grid.stats().loaded_cells, 0);
         assert!(grid.unloaded_since_last().is_empty());
         assert!(!grid.cell_states().is_empty());
+    }
+
+    #[test]
+    fn hydraulic_and_thermal_erosion_and_brushes_behave_deterministically() {
+        let mut t1 = TerrainAsset::preset_highland_valley();
+        let mut t2 = t1.clone();
+        let orig = t1.heights.clone();
+
+        assert!(t1.erode_hydraulic(600, 42, 1.2));
+        assert!(t2.erode_hydraulic(600, 42, 1.2));
+        assert_eq!(t1.heights, t2.heights, "hydraulic erosion must be deterministic");
+        assert_ne!(t1.heights, orig);
+        assert!(t1.heights.iter().all(|h| h.is_finite() && *h >= 0.0 && *h <= t1.max_height));
+
+        // Build a sharp spike to verify thermal talus relaxation reduces peak height.
+        let mut spike = TerrainAsset::preset_highland_valley();
+        let center_idx = (spike.depth as usize / 2) * spike.width as usize + (spike.width as usize / 2);
+        spike.heights.fill(2.0);
+        spike.heights[center_idx] = 14.0;
+        assert!(spike.erode_thermal(10, 0.35, 0.4));
+        assert!(spike.heights[center_idx] < 14.0, "thermal erosion should lower steep spike");
+        assert!(spike.heights.iter().all(|h| h.is_finite() && *h >= 0.0 && *h <= spike.max_height));
+
+        // Brush-level erosion works cleanly.
+        let mut brushed = TerrainAsset::preset_highland_valley();
+        assert!(brushed.apply_brush(
+            Vec2::new(6.0, -4.0),
+            SculptBrush {
+                kind: SculptBrushKind::HydraulicErode,
+                radius: 8.0,
+                strength: 4.0,
+                falloff: BrushFalloff::Smoothstep,
+            },
+            0.25,
+        ));
+        assert!(brushed.apply_brush(
+            Vec2::new(-8.0, 2.0),
+            SculptBrush {
+                kind: SculptBrushKind::ThermalErode,
+                radius: 8.0,
+                strength: 4.0,
+                falloff: BrushFalloff::Smoothstep,
+            },
+            0.25,
+        ));
+    }
+
+    #[test]
+    fn terrain_history_undo_redo_restores_exact_state_and_caps_stack() {
+        let mut terrain = TerrainAsset::preset_highland_valley();
+        let mut history = TerrainHistory::new();
+        let snap0 = TerrainSnapshot::capture(&terrain);
+
+        history.push(snap0.clone());
+        terrain.apply_brush(
+            Vec2::ZERO,
+            SculptBrush {
+                kind: SculptBrushKind::Raise,
+                radius: 6.0,
+                strength: 6.0,
+                falloff: BrushFalloff::Smoothstep,
+            },
+            0.5,
+        );
+        let snap1 = TerrainSnapshot::capture(&terrain);
+        assert_ne!(snap0.heights, snap1.heights);
+
+        assert!(history.undo(&mut terrain));
+        assert_eq!(terrain.heights, snap0.heights);
+        assert_eq!(terrain.splat_weights, snap0.splat_weights);
+        assert!(history.can_redo());
+
+        assert!(history.redo(&mut terrain));
+        assert_eq!(terrain.heights, snap1.heights);
+        assert!(!history.can_redo());
+
+        for i in 0..40 {
+            let mut s = snap0.clone();
+            s.heights[0] = i as f32 * 0.1;
+            history.push(s);
+        }
+        assert_eq!(history.undo_len(), 32);
     }
 }

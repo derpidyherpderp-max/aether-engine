@@ -168,16 +168,34 @@ impl LayoutPreset {
             Self::DefaultStudio | Self::Mode2D => {
                 // Target widths: Outliner ~18%, Center ~56%, Inspector ~26%.
                 // Target heights in Center: top ~66%, bottom ~34%.
-                let mut state = DockState::new(vec![
-                    EditorTab::Viewport,
-                    EditorTab::ShaderGraph,
-                    EditorTab::Blueprint,
-                    EditorTab::Script,
-                    EditorTab::Terrain,
-                    EditorTab::BehaviorTree,
-                    EditorTab::UiDesigner,
-                    EditorTab::InputMap,
-                ]);
+                let top_tabs = if self == Self::Mode2D {
+                    vec![
+                        EditorTab::Viewport,
+                        EditorTab::ShaderGraph,
+                        EditorTab::AetherFx,
+                        EditorTab::Sequencer,
+                        EditorTab::Blueprint,
+                        EditorTab::Script,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
+                    ]
+                } else {
+                    vec![
+                        EditorTab::Viewport,
+                        EditorTab::ShaderGraph,
+                        EditorTab::AetherFx,
+                        EditorTab::Blueprint,
+                        EditorTab::Script,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
+                        EditorTab::Tilemap,
+                    ]
+                };
+                let mut state = DockState::new(top_tabs);
                 let tree = state.main_surface_mut();
                 let [center_left, _inspector] =
                     tree.split_right(NodeIndex::root(), 0.74, vec![EditorTab::Inspector]);
@@ -188,8 +206,6 @@ impl LayoutPreset {
                     vec![
                         EditorTab::Tilemap,
                         EditorTab::ContentBrowser,
-                        EditorTab::AetherFx,
-                        EditorTab::Sequencer,
                         EditorTab::AudioMixer,
                         EditorTab::Console,
                         EditorTab::Profiler,
@@ -201,9 +217,7 @@ impl LayoutPreset {
                 } else {
                     vec![
                         EditorTab::ContentBrowser,
-                        EditorTab::AetherFx,
                         EditorTab::Sequencer,
-                        EditorTab::Tilemap,
                         EditorTab::AudioMixer,
                         EditorTab::Console,
                         EditorTab::Profiler,

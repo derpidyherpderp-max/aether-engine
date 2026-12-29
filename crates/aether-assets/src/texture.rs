@@ -150,3 +150,172 @@ pub fn uv_grid(size: u32) -> TextureData {
         srgb: true,
     }
 }
+
+/// Built-in procedural smooth rolling hill silhouette texture (`builtin://soft_hill`).
+pub const BUILTIN_TEX_SOFT_HILL: &str = "builtin://soft_hill";
+/// Built-in procedural fluffy multi-lobe cloud texture (`builtin://soft_cloud`).
+pub const BUILTIN_TEX_SOFT_CLOUD: &str = "builtin://soft_cloud";
+/// Built-in procedural antialiased circle/coin texture (`builtin://soft_circle`).
+pub const BUILTIN_TEX_SOFT_CIRCLE: &str = "builtin://soft_circle";
+/// Built-in procedural smooth radial glow texture (`builtin://soft_glow`).
+pub const BUILTIN_TEX_SOFT_GLOW: &str = "builtin://soft_glow";
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Resolves a `builtin://` procedural 2D texture key into RGBA8 pixels.
+pub fn builtin_texture(key: &str, srgb: bool) -> Option<TextureData> {
+    let mut tex = match key {
+        BUILTIN_TEX_SOFT_HILL => soft_hill_texture(256, 128),
+        BUILTIN_TEX_SOFT_CLOUD => soft_cloud_texture(256, 128),
+        BUILTIN_TEX_SOFT_CIRCLE => soft_circle_texture(128),
+        BUILTIN_TEX_SOFT_GLOW => soft_glow_texture(128),
+        _ => return None,
+    };
+    tex.srgb = srgb;
+    Some(tex)
+}
+
+/// Generates a smooth domed rolling hill silhouette with antialiased crest and grounded bottom edge.
+pub fn soft_hill_texture(width: u32, height: u32) -> TextureData {
+    let width = width.max(2);
+    let height = height.max(2);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let aa_h = 2.5 / height as f32;
+
+    for y in 0..height {
+        // v = 0 at bottom (grounded), v = 1 at top of sprite quad.
+        let v = 1.0 - (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let nx = (u * 2.0 - 1.0).abs().min(1.0);
+            let dome = (1.0 - nx * nx).max(0.0).powf(1.35);
+            let crest = 0.08 + 0.84 * dome;
+            // Side shoulder fade near horizontal edges + smooth crest AA; bottom stays solid.
+            let crest_alpha = 1.0 - smoothstep(crest - aa_h, crest + aa_h, v);
+            let edge_alpha = smoothstep(0.0, 0.08, u) * smoothstep(1.0, 0.92, u);
+            let alpha = (crest_alpha * edge_alpha).clamp(0.0, 1.0);
+
+            // Subtle sunlit crest highlight to deeper valley base.
+            let h_frac = (v / crest.max(0.001)).clamp(0.0, 1.0);
+            let shade = 0.72 + 0.34 * h_frac;
+            let c = (shade * 255.0).clamp(0.0, 255.0) as u8;
+            let a = (alpha * 255.0).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[c, c, c, a]);
+        }
+    }
+
+    TextureData {
+        width,
+        height,
+        rgba,
+        srgb: true,
+    }
+}
+
+/// Generates a soft multi-lobe fluffy cloud texture with a flatter base and antialiased edge.
+pub fn soft_cloud_texture(width: u32, height: u32) -> TextureData {
+    let width = width.max(2);
+    let height = height.max(2);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+
+    // (cx, cy, rx, ry) in normalized [0..1] space with y=0 at bottom.
+    let lobes: [(f32, f32, f32, f32); 4] = [
+        (0.28, 0.42, 0.21, 0.26),
+        (0.46, 0.56, 0.23, 0.33),
+        (0.64, 0.50, 0.20, 0.27),
+        (0.76, 0.39, 0.17, 0.22),
+    ];
+
+    for y in 0..height {
+        let v = 1.0 - (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let mut min_sdf = f32::MAX;
+            for (cx, cy, rx, ry) in lobes {
+                let dx = (u - cx) / rx;
+                let dy = (v - cy) / ry;
+                let sdf = (dx * dx + dy * dy).sqrt() - 1.0;
+                min_sdf = min_sdf.min(sdf);
+            }
+            // Gently flatten the cloud underside.
+            let base_cut = 0.24 - v;
+            let sdf = min_sdf.max(base_cut * 3.0);
+            let alpha = 1.0 - smoothstep(-0.08, 0.08, sdf);
+            let shade = 0.88 + 0.12 * smoothstep(0.24, 0.82, v);
+            let c = (shade * 255.0).clamp(0.0, 255.0) as u8;
+            let a = (alpha * 255.0).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[c, c, c, a]);
+        }
+    }
+
+    TextureData {
+        width,
+        height,
+        rgba,
+        srgb: true,
+    }
+}
+
+/// Generates a crisp antialiased disc with a subtle upper-left highlight for coins and pickups.
+pub fn soft_circle_texture(size: u32) -> TextureData {
+    let size = size.max(2);
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    let aa = 2.0 / size as f32;
+
+    for y in 0..size {
+        let v = 1.0 - (y as f32 + 0.5) / size as f32;
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32;
+            let dx = u - 0.5;
+            let dy = v - 0.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let alpha = 1.0 - smoothstep(0.45 - aa, 0.45 + aa, dist);
+            let rim = 1.0 - smoothstep(0.32, 0.45, dist) * 0.25;
+            let spec_dx = u - 0.37;
+            let spec_dy = v - 0.65;
+            let spec = 1.0 - smoothstep(0.0, 0.16, (spec_dx * spec_dx + spec_dy * spec_dy).sqrt());
+            let shade = (rim * 0.90 + 0.22 * spec).clamp(0.0, 1.0);
+            let c = (shade * 255.0).clamp(0.0, 255.0) as u8;
+            let a = (alpha * 255.0).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[c, c, c, a]);
+        }
+    }
+
+    TextureData {
+        width: size,
+        height: size,
+        rgba,
+        srgb: true,
+    }
+}
+
+/// Generates a pure white smooth cubic radial glow sprite tinted cleanly by `Sprite2D::color`.
+pub fn soft_glow_texture(size: u32) -> TextureData {
+    let size = size.max(2);
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+
+    for y in 0..size {
+        let v = (y as f32 + 0.5) / size as f32;
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32;
+            let dx = u - 0.5;
+            let dy = v - 0.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let falloff = 1.0 - smoothstep(0.0, 0.5, dist);
+            let alpha = (falloff * falloff).clamp(0.0, 1.0);
+            let a = (alpha * 255.0).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[255, 255, 255, a]);
+        }
+    }
+
+    TextureData {
+        width: size,
+        height: size,
+        rgba,
+        srgb: true,
+    }
+}

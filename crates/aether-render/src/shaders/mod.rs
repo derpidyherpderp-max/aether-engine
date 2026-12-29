@@ -119,3 +119,74 @@ pub fn validate_wgsl(name: &str, source: &str) -> Result<(), RenderError> {
         })?;
     Ok(())
 }
+
+/// Output metrics produced by [`validate_wgsl_cross_backend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderPortabilityReport {
+    pub name: String,
+    pub spirv_words: usize,
+    pub hlsl_bytes: usize,
+    pub msl_bytes: usize,
+}
+
+/// Parses, validates (WebGPU core capabilities), and compiles a WGSL shader to
+/// SPIR-V (Vulkan), HLSL (DirectX 12), and MSL (Metal) to catch driver/backend portability issues.
+pub fn validate_wgsl_cross_backend(
+    name: &str,
+    source: &str,
+) -> Result<ShaderPortabilityReport, RenderError> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| RenderError::ShaderParse {
+        name: name.to_string(),
+        message: e.emit_to_string(source),
+    })?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    let info = validator
+        .validate(&module)
+        .map_err(|e| RenderError::ShaderValidation {
+            name: name.to_string(),
+            message: e.emit_to_string(source),
+        })?;
+
+    let spv_opts = naga::back::spv::Options::default();
+    let spirv_words = naga::back::spv::write_vec(&module, &info, &spv_opts, None)
+        .map_err(|e| RenderError::ShaderValidation {
+            name: name.to_string(),
+            message: format!("SPIR-V backend failed: {e}"),
+        })?
+        .len();
+
+    let mut hlsl_buf = String::new();
+    let hlsl_opts = naga::back::hlsl::Options::default();
+    let hlsl_pipe_opts = naga::back::hlsl::PipelineOptions::default();
+    let mut hlsl_writer =
+        naga::back::hlsl::Writer::new(&mut hlsl_buf, &hlsl_opts, &hlsl_pipe_opts);
+    hlsl_writer
+        .write(&module, &info, None)
+        .map_err(|e| RenderError::ShaderValidation {
+            name: name.to_string(),
+            message: format!("HLSL backend failed: {e}"),
+        })?;
+    let hlsl_bytes = hlsl_buf.len();
+
+    let msl_opts = naga::back::msl::Options {
+        lang_version: (2, 1),
+        ..Default::default()
+    };
+    let msl_pipe_opts = naga::back::msl::PipelineOptions::default();
+    let (msl_src, _) = naga::back::msl::write_string(&module, &info, &msl_opts, &msl_pipe_opts)
+        .map_err(|e| RenderError::ShaderValidation {
+            name: name.to_string(),
+            message: format!("MSL backend failed: {e}"),
+        })?;
+    let msl_bytes = msl_src.len();
+
+    Ok(ShaderPortabilityReport {
+        name: name.to_string(),
+        spirv_words,
+        hlsl_bytes,
+        msl_bytes,
+    })
+}

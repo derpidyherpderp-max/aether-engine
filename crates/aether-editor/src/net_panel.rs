@@ -45,6 +45,7 @@ pub struct NetEditorState {
 
     pub status_msg: String,
     pub last_error: Option<String>,
+    pub security: aether_net::SessionSecurityConfig,
     presence_accum: f32,
     demo_peer_target_pos: Vec3,
     demo_peer_ping_count: u32,
@@ -76,6 +77,7 @@ impl Default for NetEditorState {
             demo_walk_phase: 0.0,
             status_msg: "Idle — click '+ Demo Co-Dev Peer' or 'Start Multi-Client PIE'.".to_string(),
             last_error: None,
+            security: aether_net::SessionSecurityConfig::default(),
             presence_accum: 0.0,
             demo_peer_target_pos: Vec3::new(0.0, 1.5, 0.0),
             demo_peer_ping_count: 0,
@@ -660,6 +662,13 @@ fn draw_codev_column(app: &mut EditorApp, ui: &mut egui::Ui) {
                 egui::vec2((ui.available_width() - 4.0).max(80.0), 20.0),
                 TextEdit::singleline(&mut app.net_editor.address),
             );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut app.net_editor.security.enabled,
+                RichText::new("ChaCha20+HMAC").size(10.0),
+            );
+            theme::badge(ui, "STUN / Relay Ready", theme::ACCENT_TEAL);
         });
 
         ui.add_space(2.0);

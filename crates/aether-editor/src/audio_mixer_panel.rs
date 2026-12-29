@@ -1,8 +1,9 @@
 //! DAW-style vertical Audio Mixer panel with dB faders, live VU meters, Mute/Solo, and audition tones.
 
-use aether_audio::AudioBus;
+use aether_audio::{AudioBus, BusDspSettings};
 use egui::{
-    Button, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, StrokeKind,
+    Align, Button, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
+    Slider, Stroke, StrokeKind,
 };
 
 use crate::state::EditorApp;
@@ -167,7 +168,7 @@ fn draw_fader(
     );
 }
 
-/// Renders the Audio Mixer dock tab.
+/// Renders the Audio Mixer dock tab with DAW channel strips and real-time Bus DSP Rack.
 pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let is_headless = app.audio.is_headless();
     let total_voices = app.audio.active_voice_count();
@@ -175,7 +176,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     theme::header_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Audio Mixer")
+                RichText::new("Audio Mixer & DSP Rack")
                     .strong()
                     .color(theme::TEXT_PRIMARY)
                     .size(12.0),
@@ -199,7 +200,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 },
             );
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let stop_btn = Button::new(
                     RichText::new("■ Stop All")
                         .color(if total_voices > 0 {
@@ -228,22 +229,64 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     ui.add_space(5.0);
 
-    let avail_h = (ui.available_height() - 10.0).max(120.0);
-    let fader_h = (avail_h - 118.0).clamp(56.0, 220.0);
-    // Account for 4 cards * (16px horizontal margin + 2px stroke) + 3 gaps * 8px + 12px outer padding.
-    let n = AudioBus::ALL.len() as f32;
-    let strip_w = ((ui.available_width() - (n * 18.0 + (n - 1.0) * 8.0 + 16.0)) / n).clamp(96.0, 176.0);
+    let avail_w = ui.available_width().max(320.0);
+    let avail_h = (ui.available_height() - 6.0).max(160.0);
+    let fader_h = (avail_h - 134.0).clamp(52.0, 210.0);
+    let wide = avail_w >= 760.0;
 
-    egui::ScrollArea::horizontal()
+    if wide {
+        let gap = 8.0;
+        let rack_w = (avail_w * 0.36).clamp(290.0, 420.0);
+        let strips_w = (avail_w - rack_w - gap).max(360.0);
+        let col_layout = Layout::top_down(Align::Min);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(egui::vec2(strips_w, avail_h), col_layout, |ui| {
+                ui.set_max_width(strips_w);
+                draw_channel_strips(app, ui, strips_w, fader_h, total_voices);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(rack_w, avail_h), col_layout, |ui| {
+                ui.set_max_width(rack_w);
+                ScrollArea::vertical()
+                    .id_salt("audio_dsp_rack_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| draw_dsp_rack(app, ui));
+            });
+        });
+    } else {
+        ScrollArea::vertical()
+            .id_salt("audio_mixer_stacked_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                draw_channel_strips(app, ui, avail_w, fader_h.min(140.0), total_voices);
+                ui.add_space(6.0);
+                draw_dsp_rack(app, ui);
+            });
+    }
+}
+
+fn draw_channel_strips(
+    app: &mut EditorApp,
+    ui: &mut egui::Ui,
+    container_w: f32,
+    fader_h: f32,
+    total_voices: usize,
+) {
+    let n = AudioBus::ALL.len() as f32;
+    let strip_w = ((container_w - (n * 18.0 + (n - 1.0) * 8.0 + 10.0)) / n).clamp(96.0, 152.0);
+
+    ScrollArea::horizontal()
         .id_salt("audio_mixer_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.x = 8.0;
 
                 for bus in AudioBus::ALL {
                     let accent = bus_accent(bus);
+                    let selected = app.selected_audio_bus == bus;
+                    let dsp_active = !app.audio.bus_dsp(bus).is_clean();
                     let mut db = app.audio.bus_db(bus);
                     let muted = app.audio.is_bus_muted(bus);
                     let soloed = app.audio.is_bus_soloed(bus);
@@ -256,13 +299,19 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                     let freq = audition_freq_hz(bus);
 
                     egui::Frame::NONE
-                        .fill(theme::BG_CARD)
+                        .fill(if selected {
+                            Color32::from_rgb(0x28, 0x31, 0x45)
+                        } else {
+                            theme::BG_CARD
+                        })
                         .stroke(Stroke::new(
-                            1.0,
+                            if selected { 1.4 } else { 1.0 },
                             if soloed {
                                 theme::ACCENT_GOLD
                             } else if muted {
                                 theme::ACCENT_RED
+                            } else if selected {
+                                accent
                             } else {
                                 theme::BORDER_SUBTLE
                             },
@@ -272,30 +321,38 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .show(ui, |ui| {
                             ui.set_width(strip_w);
                             ui.vertical_centered(|ui| {
-                                // Channel strip title + accent bar
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("▌").color(accent).strong());
-                                    ui.label(
-                                        RichText::new(bus.label())
+                                    let title_btn = Button::new(
+                                        RichText::new(format!("▌ {}", bus.label()))
                                             .strong()
-                                            .size(12.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
+                                            .size(11.5)
+                                            .color(if selected { accent } else { theme::TEXT_PRIMARY }),
+                                    )
+                                    .frame(false);
+                                    if ui
+                                        .add(title_btn)
+                                        .on_hover_text("Select bus for DSP Rack")
+                                        .clicked()
+                                    {
+                                        app.selected_audio_bus = bus;
+                                    }
                                     ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        Layout::right_to_left(Align::Center),
                                         |ui| {
                                             theme::badge(
                                                 ui,
                                                 &format!("{voices}"),
                                                 if voices > 0 { accent } else { theme::TEXT_DIM },
                                             );
+                                            if dsp_active {
+                                                theme::badge(ui, "DSP", theme::ACCENT_TEAL);
+                                            }
                                         },
                                     );
                                 });
 
                                 ui.add_space(4.0);
 
-                                // Custom DAW vertical fader + segmented VU peak meter
                                 let before_db = db;
                                 ui.horizontal(|ui| {
                                     let pad = ((ui.available_width() - 68.0) * 0.5).max(4.0);
@@ -324,7 +381,6 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
 
                                 ui.add_space(4.0);
 
-                                // Mute / Solo row
                                 ui.horizontal(|ui| {
                                     let bw = ((ui.available_width() - 6.0) * 0.5).max(34.0);
                                     let m_btn = Button::new(
@@ -374,10 +430,9 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
 
                                 ui.add_space(4.0);
 
-                                // Test tone audition button
                                 let tone_btn = Button::new(
                                     RichText::new(format!("♪ Test {freq:.0} Hz"))
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(accent),
                                 )
                                 .fill(Color32::from_rgba_unmultiplied(
@@ -397,6 +452,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 ))
                                 .min_size(egui::vec2(ui.available_width(), 22.0));
                                 if ui.add(tone_btn).clicked() {
+                                    app.selected_audio_bus = bus;
                                     match app.audio.play_test_tone(bus, freq, 0.45) {
                                         Ok(_) => {
                                             app.console.info(
@@ -414,4 +470,195 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             });
         });
+}
+
+fn draw_dsp_rack(app: &mut EditorApp, ui: &mut egui::Ui) {
+    let active_bus = app.selected_audio_bus;
+    let accent = bus_accent(active_bus);
+    let mut settings = app.audio.bus_dsp(active_bus);
+    let mut dirty = false;
+
+    theme::card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("▌").color(theme::ACCENT_TEAL).strong());
+            ui.label(
+                RichText::new(format!("Bus DSP Rack · {}", active_bus.label()))
+                    .strong()
+                    .size(11.5)
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let badge_text = if settings.is_clean() { "BYPASS" } else { "ACTIVE" };
+                let badge_col = if settings.is_clean() {
+                    theme::TEXT_DIM
+                } else {
+                    theme::ACCENT_TEAL
+                };
+                theme::badge(ui, badge_text, badge_col);
+            });
+        });
+
+        ui.add_space(4.0);
+
+        // Bus selector pills
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for bus in AudioBus::ALL {
+                let b_col = bus_accent(bus);
+                let is_sel = bus == active_bus;
+                let btn = Button::new(
+                    RichText::new(bus.label())
+                        .size(10.0)
+                        .color(if is_sel { Color32::WHITE } else { theme::TEXT_MUTED }),
+                )
+                .fill(if is_sel {
+                    Color32::from_rgba_unmultiplied(b_col.r(), b_col.g(), b_col.b(), 0x45)
+                } else {
+                    theme::BG_INPUT
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if is_sel { b_col } else { theme::BORDER_SUBTLE },
+                ));
+                if ui.add(btn).clicked() {
+                    app.selected_audio_bus = bus;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // One-click DSP presets
+        ui.label(RichText::new("Presets").size(10.0).color(theme::TEXT_DIM));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (label, preset) in [
+                ("Clean", BusDspSettings::clean()),
+                ("Cathedral", BusDspSettings::cathedral_reverb()),
+                ("Underwater", BusDspSettings::underwater_muffle()),
+                ("Radio", BusDspSettings::radio_comms()),
+            ] {
+                if ui.small_button(label).clicked() {
+                    settings = preset;
+                    dirty = true;
+                }
+            }
+        });
+
+        ui.separator();
+
+        // 3-Band Parametric EQ
+        ui.label(
+            RichText::new("3-Band Parametric EQ")
+                .size(10.5)
+                .strong()
+                .color(accent),
+        );
+        ui.spacing_mut().slider_width = (ui.available_width() - 108.0).clamp(80.0, 180.0);
+        egui::Grid::new("audio_dsp_eq_grid")
+            .num_columns(2)
+            .spacing([8.0, 3.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Low 120 Hz").size(10.0).color(theme::TEXT_MUTED));
+                dirty |= ui
+                    .add(Slider::new(&mut settings.eq_low_db, -18.0..=18.0).suffix(" dB").fixed_decimals(1))
+                    .changed();
+                ui.end_row();
+                ui.label(RichText::new("Mid 1 kHz").size(10.0).color(theme::TEXT_MUTED));
+                dirty |= ui
+                    .add(Slider::new(&mut settings.eq_mid_db, -18.0..=18.0).suffix(" dB").fixed_decimals(1))
+                    .changed();
+                ui.end_row();
+                ui.label(RichText::new("High 6 kHz").size(10.0).color(theme::TEXT_MUTED));
+                dirty |= ui
+                    .add(Slider::new(&mut settings.eq_high_db, -18.0..=18.0).suffix(" dB").fixed_decimals(1))
+                    .changed();
+                ui.end_row();
+            });
+
+        ui.separator();
+
+        // Low-Pass Filter
+        ui.horizontal(|ui| {
+            dirty |= ui
+                .checkbox(&mut settings.lowpass_enabled, "Low-Pass Filter")
+                .changed();
+        });
+        egui::Grid::new("audio_dsp_lp_grid")
+            .num_columns(2)
+            .spacing([8.0, 3.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Cutoff").size(10.0).color(theme::TEXT_MUTED));
+                dirty |= ui
+                    .add_enabled(
+                        settings.lowpass_enabled,
+                        Slider::new(&mut settings.lowpass_cutoff_hz, 80.0..=20_000.0)
+                            .logarithmic(true)
+                            .suffix(" Hz")
+                            .fixed_decimals(0),
+                    )
+                    .changed();
+                ui.end_row();
+                ui.label(RichText::new("Resonance").size(10.0).color(theme::TEXT_MUTED));
+                dirty |= ui
+                    .add_enabled(
+                        settings.lowpass_enabled,
+                        Slider::new(&mut settings.lowpass_resonance, 0.0..=0.95).fixed_decimals(2),
+                    )
+                    .changed();
+                ui.end_row();
+            });
+
+        ui.separator();
+
+        // Stereo Reverb
+        ui.label(
+            RichText::new("Stereo Reverb")
+                .size(10.5)
+                .strong()
+                .color(theme::ACCENT_VIOLET),
+        );
+        egui::Grid::new("audio_dsp_reverb_grid")
+            .num_columns(2)
+            .spacing([8.0, 3.0])
+            .show(ui, |ui| {
+                let mut mix_pct = settings.reverb_mix * 100.0;
+                ui.label(RichText::new("Mix").size(10.0).color(theme::TEXT_MUTED));
+                if ui
+                    .add(Slider::new(&mut mix_pct, 0.0..=98.0).suffix(" %").fixed_decimals(0))
+                    .changed()
+                {
+                    settings.reverb_mix = mix_pct / 100.0;
+                    dirty = true;
+                }
+                ui.end_row();
+
+                let mut fb_pct = settings.reverb_feedback * 100.0;
+                ui.label(RichText::new("Feedback").size(10.0).color(theme::TEXT_MUTED));
+                if ui
+                    .add(Slider::new(&mut fb_pct, 0.0..=98.0).suffix(" %").fixed_decimals(0))
+                    .changed()
+                {
+                    settings.reverb_feedback = fb_pct / 100.0;
+                    dirty = true;
+                }
+                ui.end_row();
+
+                let mut damp_pct = settings.reverb_damping * 100.0;
+                ui.label(RichText::new("Damping").size(10.0).color(theme::TEXT_MUTED));
+                if ui
+                    .add(Slider::new(&mut damp_pct, 0.0..=98.0).suffix(" %").fixed_decimals(0))
+                    .changed()
+                {
+                    settings.reverb_damping = damp_pct / 100.0;
+                    dirty = true;
+                }
+                ui.end_row();
+            });
+    });
+
+    if dirty {
+        app.audio.set_bus_dsp(active_bus, settings);
+    }
 }

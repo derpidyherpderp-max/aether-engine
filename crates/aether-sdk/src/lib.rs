@@ -4,6 +4,7 @@ pub mod builtins;
 pub mod error;
 pub mod gizmo_ext;
 pub mod importer_ext;
+pub mod manifest;
 pub mod registry;
 pub mod tab_ext;
 
@@ -14,5 +15,6 @@ pub use builtins::{
 pub use error::SdkError;
 pub use gizmo_ext::{GizmoDrawCommand, GizmoDrawContext, GizmoDrawList, ViewportGizmoExtension};
 pub use importer_ext::{AssetImporterExtension, ImportedAssetOutput};
+pub use manifest::{discover_manifests, ExtensionManifest};
 pub use registry::{EditorExtensionRegistry, ExtensionKind, ExtensionMeta};
 pub use tab_ext::{EditorTabExtension, ExtensionCommand, ExtensionUiContext};

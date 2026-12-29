@@ -10,6 +10,7 @@ aether-scene.workspace = true
 aether-assets.workspace = true
 egui = { workspace = true, features = ["default_fonts"] }
 glam.workspace = true
+ron.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

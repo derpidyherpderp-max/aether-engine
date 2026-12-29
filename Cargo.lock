@@ -382,6 +382,7 @@ dependencies = [
  "aether-scene",
  "egui",
  "glam 0.34.4",
+ "ron",
  "serde",
  "thiserror 2.0.27",
  "tracing",

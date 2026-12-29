@@ -1,6 +1,9 @@
 //! Deterministic, well-lit genre starter scene builders.
 
-use aether_assets::BUILTIN_RIGGED_BIPED;
+use aether_assets::{
+    BUILTIN_RIGGED_BIPED, BUILTIN_TEX_SOFT_CIRCLE, BUILTIN_TEX_SOFT_CLOUD, BUILTIN_TEX_SOFT_GLOW,
+    BUILTIN_TEX_SOFT_HILL,
+};
 use aether_core::EntityGuid;
 use aether_scene::{
     AudioListenerTag, BehaviorTreeRef, BodyType, CameraComponent, CameraProjection,
@@ -890,11 +893,26 @@ fn spawn_sprite(
     color: [f32; 4],
     z_order: i32,
 ) -> Entity {
+    spawn_textured_sprite(scene, ns, seed, name, pos, size, color, z_order, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_textured_sprite(
+    scene: &mut Scene,
+    ns: u128,
+    seed: u128,
+    name: &str,
+    pos: Vec3,
+    size: Vec2,
+    color: [f32; 4],
+    z_order: i32,
+    texture: Option<&str>,
+) -> Entity {
     let e = spawn_named(scene, ns, seed, name, Transform::from_position(pos));
     let _ = scene.world.insert_one(
         e,
         Sprite2D {
-            texture: None,
+            texture: texture.map(str::to_string),
             color,
             size,
             pivot: Vec2::splat(0.5),
@@ -949,16 +967,61 @@ fn build_platformer_2d_scene() -> Scene {
         },
     );
 
-    // Background sky clouds and distant hills (pure Sprite2D, negative z_order).
+    // Background sky clouds and distant curved rolling hills using built-in procedural textures.
     let backdrop = [
-        ("Cloud_Left", Vec3::new(-7.4, 4.4, 0.0), Vec2::new(3.6, 1.0), [0.95, 0.98, 1.0, 0.88], -6),
-        ("Cloud_Center", Vec3::new(0.8, 5.1, 0.0), Vec2::new(4.4, 1.1), [0.96, 0.99, 1.0, 0.84], -6),
-        ("Cloud_Right", Vec3::new(7.6, 4.0, 0.0), Vec2::new(3.2, 0.95), [0.95, 0.98, 1.0, 0.86], -6),
-        ("DistantHill_Left", Vec3::new(-5.8, -2.0, 0.0), Vec2::new(7.5, 4.2), [0.28, 0.56, 0.64, 0.55], -4),
-        ("DistantHill_Right", Vec3::new(5.4, -1.6, 0.0), Vec2::new(8.2, 5.0), [0.24, 0.50, 0.60, 0.50], -4),
+        (
+            "Cloud_Left",
+            Vec3::new(-7.4, 4.4, 0.0),
+            Vec2::new(3.8, 1.45),
+            [0.95, 0.98, 1.0, 0.92],
+            -6,
+            BUILTIN_TEX_SOFT_CLOUD,
+        ),
+        (
+            "Cloud_Center",
+            Vec3::new(0.8, 5.1, 0.0),
+            Vec2::new(4.6, 1.65),
+            [0.96, 0.99, 1.0, 0.88],
+            -6,
+            BUILTIN_TEX_SOFT_CLOUD,
+        ),
+        (
+            "Cloud_Right",
+            Vec3::new(7.6, 4.0, 0.0),
+            Vec2::new(3.4, 1.38),
+            [0.95, 0.98, 1.0, 0.90],
+            -6,
+            BUILTIN_TEX_SOFT_CLOUD,
+        ),
+        (
+            "DistantHill_Left",
+            Vec3::new(-5.8, -2.2, 0.0),
+            Vec2::new(9.5, 4.8),
+            [0.30, 0.58, 0.68, 0.72],
+            -4,
+            BUILTIN_TEX_SOFT_HILL,
+        ),
+        (
+            "DistantHill_Right",
+            Vec3::new(5.4, -1.9, 0.0),
+            Vec2::new(10.2, 5.4),
+            [0.24, 0.50, 0.62, 0.68],
+            -4,
+            BUILTIN_TEX_SOFT_HILL,
+        ),
     ];
-    for (idx, (name, pos, size, color, z_order)) in backdrop.into_iter().enumerate() {
-        spawn_sprite(&mut scene, NS, 0x0010 + idx as u128, name, pos, size, color, z_order);
+    for (idx, (name, pos, size, color, z_order, tex)) in backdrop.into_iter().enumerate() {
+        spawn_textured_sprite(
+            &mut scene,
+            NS,
+            0x0010 + idx as u128,
+            name,
+            pos,
+            size,
+            color,
+            z_order,
+            Some(tex),
+        );
     }
 
     // Multi-tier beveled auto-tiled Tilemap2D (28x14, tile_size 0.75 => 21.0 x 10.5 world units).
@@ -1115,7 +1178,7 @@ fn build_platformer_2d_scene() -> Scene {
         );
     }
 
-    // Golden coin pickups placed cleanly along the jump arc and platforms.
+    // Golden round coin pickups placed cleanly along the jump arc and platforms.
     let coin_coords = [
         (7u32, tile_top_y(5) + 0.55),
         (9u32, tile_top_y(5) + 0.55),
@@ -1124,15 +1187,16 @@ fn build_platformer_2d_scene() -> Scene {
         (20u32, tile_top_y(5) + 0.55),
     ];
     for (idx, (col, y)) in coin_coords.into_iter().enumerate() {
-        let coin = spawn_sprite(
+        let coin = spawn_textured_sprite(
             &mut scene,
             NS,
             0x0040 + idx as u128,
             &format!("Coin_{idx}"),
             Vec3::new(tile_center_x(col), y, 0.0),
-            Vec2::splat(0.44),
+            Vec2::splat(0.46),
             [1.0, 0.84, 0.14, 1.0],
             5,
+            Some(BUILTIN_TEX_SOFT_CIRCLE),
         );
         let _ = scene.world.insert_one(coin, Tag("coin".to_string()));
         let _ = scene.world.insert_one(
@@ -1146,7 +1210,7 @@ fn build_platformer_2d_scene() -> Scene {
         );
     }
 
-    // Warm glowing Light2D torch sconces.
+    // Warm glowing Light2D torch sconces with soft radial glow halos.
     let torch_coords = [
         (1u32, tile_top_y(1) + 0.9),
         (15u32, tile_top_y(1) + 0.9),
@@ -1154,6 +1218,17 @@ fn build_platformer_2d_scene() -> Scene {
     ];
     for (idx, (col, y)) in torch_coords.into_iter().enumerate() {
         let pos = Vec3::new(tile_center_x(col), y, 0.0);
+        spawn_textured_sprite(
+            &mut scene,
+            NS,
+            0x0054 + idx as u128,
+            &format!("TorchGlow_{idx}"),
+            pos,
+            Vec2::splat(1.4),
+            [1.0, 0.72, 0.24, 0.55],
+            1,
+            Some(BUILTIN_TEX_SOFT_GLOW),
+        );
         spawn_sprite(
             &mut scene,
             NS,
@@ -1176,9 +1251,9 @@ fn build_platformer_2d_scene() -> Scene {
             Light2D {
                 kind: Light2DKind::Point,
                 color: [1.0, 0.68, 0.26],
-                intensity: 2.4,
-                radius: 5.5,
-                falloff: 1.5,
+                intensity: 1.5,
+                radius: 4.5,
+                falloff: 1.8,
                 cast_shadows: true,
             },
         );

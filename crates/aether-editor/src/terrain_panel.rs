@@ -8,8 +8,8 @@ use aether_assets::MeshData;
 use aether_terrain::{
     build_terrain_mesh, default_foliage_palette, extract_surface_nets_mesh, scatter_foliage,
     BrushFalloff, CellState, FoliageInstance, FoliageKind, FoliageSpecies, GpuFoliageInstance,
-    SculptBrush, SculptBrushKind, Spline3D, TerrainAsset, VoxelBrushOp, VoxelVolume,
-    WorldPartitionConfig, WorldPartitionGrid,
+    SculptBrush, SculptBrushKind, Spline3D, TerrainAsset, TerrainHistory, TerrainSnapshot,
+    VoxelBrushOp, VoxelVolume, WorldPartitionConfig, WorldPartitionGrid,
 };
 use egui::{
     Align2, Button, Color32, ColorImage, ComboBox, CornerRadius, DragValue, FontId, Pos2, Rect,
@@ -39,6 +39,10 @@ pub struct TerrainEditorState {
     pub brush_strength: f32,
     pub brush_falloff: BrushFalloff,
     pub flatten_height: f32,
+    pub erosion_droplets: u32,
+    pub thermal_iterations: u32,
+    pub history: TerrainHistory,
+    pub stroke_undo_captured: bool,
     pub show_splat_overlay: bool,
     pub terrain_dirty: bool,
     pub voxel_dirty: bool,
@@ -99,6 +103,10 @@ impl Default for TerrainEditorState {
             brush_strength: 3.5,
             brush_falloff: BrushFalloff::Smoothstep,
             flatten_height: 4.5,
+            erosion_droplets: 800,
+            thermal_iterations: 12,
+            history: TerrainHistory::new(),
+            stroke_undo_captured: false,
             show_splat_overlay: true,
             terrain_dirty: true,
             voxel_dirty: true,
@@ -133,8 +141,76 @@ impl TerrainEditorState {
         }
     }
 
+    /// Captures a pre-edit terrain snapshot onto the bounded undo stack.
+    pub fn capture_undo_snapshot(&mut self) {
+        self.history.push(TerrainSnapshot::capture(&self.terrain));
+    }
+
+    /// Reverts the most recent terrain sculpt, splat, road carve, or erosion change.
+    pub fn undo_terrain(&mut self) -> bool {
+        if self.history.undo(&mut self.terrain) {
+            self.terrain_dirty = true;
+            self.preview_dirty = true;
+            self.dirty_file = true;
+            self.force_preview_in_viewport = true;
+            self.status_msg = format!("Undo terrain edit ({} left)", self.history.undo_len());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-applies the most recently undone terrain edit.
+    pub fn redo_terrain(&mut self) -> bool {
+        if self.history.redo(&mut self.terrain) {
+            self.terrain_dirty = true;
+            self.preview_dirty = true;
+            self.dirty_file = true;
+            self.force_preview_in_viewport = true;
+            self.status_msg = format!("Redo terrain edit ({} left)", self.history.redo_len());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Runs a full-terrain droplet hydraulic erosion pass with undo support.
+    pub fn run_hydraulic_erosion(&mut self) -> bool {
+        let snap = TerrainSnapshot::capture(&self.terrain);
+        let droplets = self.erosion_droplets.max(50);
+        if self.terrain.erode_hydraulic(droplets, self.foliage_seed, 1.15) {
+            self.history.push(snap);
+            self.terrain_dirty = true;
+            self.preview_dirty = true;
+            self.dirty_file = true;
+            self.force_preview_in_viewport = true;
+            self.status_msg = format!("Ran hydraulic erosion ({droplets} droplets)");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Runs a full-terrain thermal talus relaxation pass with undo support.
+    pub fn run_thermal_erosion(&mut self) -> bool {
+        let snap = TerrainSnapshot::capture(&self.terrain);
+        let iterations = self.thermal_iterations.max(1);
+        if self.terrain.erode_thermal(iterations, 0.42, 0.35) {
+            self.history.push(snap);
+            self.terrain_dirty = true;
+            self.preview_dirty = true;
+            self.dirty_file = true;
+            self.force_preview_in_viewport = true;
+            self.status_msg = format!("Ran thermal erosion ({iterations} iterations)");
+            true
+        } else {
+            false
+        }
+    }
+
     /// Resets the terrain, road, voxel arch, and foliage to the deterministic presets.
     pub fn reset_valley(&mut self) {
+        self.capture_undo_snapshot();
         self.terrain = TerrainAsset::preset_highland_valley();
         self.voxel = VoxelVolume::preset_stone_arch_cave();
         self.road = Spline3D::preset_valley_road(&self.terrain);
@@ -219,6 +295,7 @@ impl TerrainEditorState {
 
     /// Conforms the road spline to terrain elevation and carves a smooth dirt roadbed into the heightmap.
     pub fn conform_and_carve_road(&mut self) {
+        self.capture_undo_snapshot();
         self.road.conform_to_terrain(&self.terrain, 0.06);
         self.road.carve_into_terrain(&mut self.terrain, 3.0, 1);
         self.rescatter_foliage();
@@ -347,6 +424,8 @@ fn brush_kind_matches(a: SculptBrushKind, b: SculptBrushKind) -> bool {
             | (SculptBrushKind::Smooth, SculptBrushKind::Smooth)
             | (SculptBrushKind::Flatten(_), SculptBrushKind::Flatten(_))
             | (SculptBrushKind::Noise, SculptBrushKind::Noise)
+            | (SculptBrushKind::HydraulicErode, SculptBrushKind::HydraulicErode)
+            | (SculptBrushKind::ThermalErode, SculptBrushKind::ThermalErode)
     ) || matches!((a, b), (SculptBrushKind::PaintSplat(x), SculptBrushKind::PaintSplat(y)) if x == y)
 }
 
@@ -410,6 +489,23 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                     .clicked()
                 {
                     save_requested = true;
+                }
+                ui.separator();
+                let can_redo = app.terrain_editor.history.can_redo();
+                if ui
+                    .add_enabled(can_redo, Button::new(RichText::new("Redo").size(10.5)).small())
+                    .on_hover_text("Redo terrain sculpt or erosion")
+                    .clicked()
+                {
+                    app.terrain_editor.redo_terrain();
+                }
+                let can_undo = app.terrain_editor.history.can_undo();
+                if ui
+                    .add_enabled(can_undo, Button::new(RichText::new("Undo").size(10.5)).small())
+                    .on_hover_text("Undo terrain sculpt or erosion")
+                    .clicked()
+                {
+                    app.terrain_editor.undo_terrain();
                 }
             });
         });
@@ -486,12 +582,14 @@ fn show_sculpt_card(state: &mut TerrainEditorState, ui: &mut egui::Ui) {
         });
         ui.add_space(4.0);
 
-        let tools: [(&str, SculptBrushKind, Color32); 5] = [
+        let tools: [(&str, SculptBrushKind, Color32); 7] = [
             ("Raise", SculptBrushKind::Raise, theme::ACCENT_GREEN),
             ("Lower", SculptBrushKind::Lower, theme::ACCENT_RED),
             ("Smooth", SculptBrushKind::Smooth, theme::ACCENT_CYAN),
             ("Flatten", SculptBrushKind::Flatten(state.flatten_height), theme::ACCENT_AMBER),
             ("Noise", SculptBrushKind::Noise, theme::ACCENT_VIOLET),
+            ("Hydraulic", SculptBrushKind::HydraulicErode, theme::ACCENT_TEAL),
+            ("Thermal", SculptBrushKind::ThermalErode, theme::ACCENT_GOLD),
         ];
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -512,6 +610,42 @@ fn show_sculpt_card(state: &mut TerrainEditorState, ui: &mut egui::Ui) {
                 if ui.add(btn).clicked() {
                     state.brush_kind = kind;
                 }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("Erosion Passes").size(10.0).color(theme::TEXT_DIM));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(format!("Hydraulic ({})", state.erosion_droplets))
+                            .size(10.0)
+                            .color(theme::ACCENT_TEAL),
+                    )
+                    .fill(theme::BG_INPUT)
+                    .stroke(Stroke::new(1.0, theme::ACCENT_TEAL)),
+                )
+                .on_hover_text("Simulate water droplets carving gullies across the terrain")
+                .clicked()
+            {
+                state.run_hydraulic_erosion();
+            }
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(format!("Thermal ({})", state.thermal_iterations))
+                            .size(10.0)
+                            .color(theme::ACCENT_GOLD),
+                    )
+                    .fill(theme::BG_INPUT)
+                    .stroke(Stroke::new(1.0, theme::ACCENT_GOLD)),
+                )
+                .on_hover_text("Relax steep slopes downhill via talus erosion")
+                .clicked()
+            {
+                state.run_thermal_erosion();
             }
         });
 
@@ -590,6 +724,7 @@ fn show_sculpt_card(state: &mut TerrainEditorState, ui: &mut egui::Ui) {
                 state.preview_dirty = true;
             }
             if ui.small_button("Auto Splats").clicked() {
+                state.capture_undo_snapshot();
                 state.terrain.recompute_auto_splats();
                 state.terrain_dirty = true;
                 state.preview_dirty = true;
@@ -776,8 +911,12 @@ fn show_heightmap_canvas(
             ));
         }
 
-        // Interactive click-drag sculpting.
+        // Interactive click-drag sculpting with single undo snapshot per stroke.
         if (response.clicked() || response.dragged()) && response.interact_pointer_pos().is_some() {
+            if !state.stroke_undo_captured {
+                state.capture_undo_snapshot();
+                state.stroke_undo_captured = true;
+            }
             if let Some(pos) = response.interact_pointer_pos() {
                 let u = (pos.x - canvas_rect.left()) / canvas_rect.width();
                 let v = (pos.y - canvas_rect.top()) / canvas_rect.height();
@@ -786,6 +925,8 @@ fn show_heightmap_canvas(
                     state.force_preview_in_viewport = true;
                 }
             }
+        } else if !response.dragged() {
+            state.stroke_undo_captured = false;
         }
 
         // Brush cursor ring.
@@ -979,5 +1120,34 @@ mod tests {
 
         let rgba = ed.render_preview_rgba();
         assert_eq!(rgba.len(), PREVIEW_RES * PREVIEW_RES * 4);
+    }
+
+    #[test]
+    fn erosion_and_undo_redo_round_trip() {
+        let mut ed = TerrainEditorState::default();
+        let baseline = ed.terrain.heights.clone();
+
+        ed.capture_undo_snapshot();
+        ed.brush_kind = SculptBrushKind::Raise;
+        assert!(ed.apply_sculpt_at_uv(0.5, 0.5, 0.3));
+        let sculpted = ed.terrain.heights.clone();
+        assert_ne!(sculpted, baseline);
+
+        assert!(ed.run_hydraulic_erosion());
+        let eroded = ed.terrain.heights.clone();
+        assert_ne!(eroded, sculpted);
+
+        assert!(ed.run_thermal_erosion());
+        assert_ne!(ed.terrain.heights, eroded);
+
+        assert!(ed.undo_terrain());
+        assert_eq!(ed.terrain.heights, eroded);
+        assert!(ed.undo_terrain());
+        assert_eq!(ed.terrain.heights, sculpted);
+        assert!(ed.undo_terrain());
+        assert_eq!(ed.terrain.heights, baseline);
+
+        assert!(ed.redo_terrain());
+        assert_eq!(ed.terrain.heights, sculpted);
     }
 }

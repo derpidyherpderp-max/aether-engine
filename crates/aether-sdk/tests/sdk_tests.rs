@@ -826,3 +826,65 @@ fn registry_import_bytes_dispatches_case_insensitive_and_errors_properly() {
         .expect_err("missing extension rejected");
     assert!(matches!(err, SdkError::UnsupportedFormat(ref name) if name == "README"));
 }
+
+#[test]
+fn extension_manifest_round_trip_discovery_and_semver_compat() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("aether_sdk_manifest_{}_{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let catalog = aether_sdk::ExtensionManifest::sample_catalog();
+    assert_eq!(catalog.len(), 4);
+    for entry in &catalog {
+        assert!(entry.is_compatible_with_engine("1.0.1"));
+        assert!(entry.is_compatible_with_engine("1.2.0"));
+        assert!(entry.is_compatible_with_engine("2.0.0"));
+        assert!(!entry.is_compatible_with_engine("0.9.0"));
+        let path = dir.join(format!("{}.aetherext.ron", entry.id));
+        entry.save_ron(&path).expect("save manifest");
+        let loaded = aether_sdk::ExtensionManifest::load_ron(&path).expect("load manifest");
+        assert_eq!(&loaded, entry);
+    }
+
+    let discovered = aether_sdk::discover_manifests(&dir);
+    assert_eq!(discovered.len(), 4);
+    assert!(discovered.windows(2).all(|w| w[0].id <= w[1].id));
+
+    let future = aether_sdk::ExtensionManifest {
+        min_engine_version: "2.3.0".to_string(),
+        ..catalog[0].clone()
+    };
+    assert!(!future.is_compatible_with_engine("1.0.1"));
+    assert!(future.is_compatible_with_engine("2.3.0"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scene_stats_renders_cleanly_in_narrow_360px_column() {
+    let (scene, cam, _) = make_healthy_scene();
+    let mut registry = EditorExtensionRegistry::with_builtins();
+    let egui_ctx = egui::Context::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(360.0, 260.0),
+        )),
+        ..Default::default()
+    };
+    let mut rendered = false;
+    let mut commands = Vec::new();
+    let mut output = egui_ctx.run_ui(raw_input, |ui| {
+        let mut ctx = ExtensionUiContext {
+            scene: &scene,
+            selected_entity: Some(cam),
+            camera_pivot: Vec3::ZERO,
+            commands: &mut commands,
+        };
+        rendered = registry.render_tab("aether.scene_stats", &mut ctx, ui);
+    });
+    output.textures_delta.clear();
+    assert!(rendered);
+}

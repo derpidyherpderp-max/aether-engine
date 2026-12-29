@@ -149,13 +149,14 @@ pub fn dock_style(style: &Style) -> egui_dock::Style {
     ds.tab_bar.inner_margin = Margin::symmetric(4, 2);
     ds.tab_bar.hline_color = BORDER_SUBTLE;
     ds.tab_bar.corner_radius = CornerRadius::same(3);
+    ds.tab_bar.show_scroll_bar_on_overflow = true;
 
     ds.tab.tab_body.bg_fill = BG_PANEL;
     ds.tab.tab_body.inner_margin = Margin::same(4);
     ds.tab.tab_body.stroke = Stroke::new(1.0, BORDER_SUBTLE);
     ds.tab.tab_body.corner_radius = CornerRadius::same(3);
     ds.tab.hline_below_active_tab_name = false;
-    ds.tab.spacing = 2.0;
+    ds.tab.spacing = 1.0;
 
     let top_round = CornerRadius {
         nw: 4,

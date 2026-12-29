@@ -14,7 +14,7 @@ pub mod viewport;
 
 pub use aether_core::GpuPassTiming;
 pub use camera::ViewportCamera;
-pub use context::GpuContext;
+pub use context::{GpuCapabilities, GpuContext};
 pub use error::RenderError;
 pub use gpu_profiler::GpuTimestampProfiler;
 pub use graph::{
@@ -22,7 +22,8 @@ pub use graph::{
 };
 pub use ibl::{f32_to_f16, IblEnvironment, IBL_ENV_MIPS, IBL_ENV_SIZE, IBL_IRRADIANCE_SIZE};
 pub use shaders::{
-    splice_material_graph_wgsl, validate_wgsl, ALL_SHADERS, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL,
+    splice_material_graph_wgsl, validate_wgsl, validate_wgsl_cross_backend,
+    ShaderPortabilityReport, ALL_SHADERS, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL,
     CLUSTERED_LIGHTS_WGSL, DEFERRED_LIGHTING_WGSL, FOLIAGE_WGSL, GBUFFER_WGSL, GPU_CULL_WGSL,
     GRID_WGSL, HIZ_BUILD_WGSL, MESHLET_WGSL, PARTICLES_RENDER_WGSL, PARTICLES_SIM_WGSL, PBR_WGSL,
     PICKING_WGSL, SHADOW_WGSL, SKY_WGSL, SPRITE2D_WGSL, SSAO_WGSL, SSGI_SDFGI_WGSL, TONEMAP_WGSL,
@@ -1965,6 +1966,38 @@ mod tests {
                     "{path:?}: expected RenderStats.gpu_hardware_timestamps == true"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn all_22_wgsl_shaders_compile_to_spirv_hlsl_and_msl() {
+        assert_eq!(ALL_SHADERS.len(), 22);
+        for &(name, source) in ALL_SHADERS {
+            let report = validate_wgsl_cross_backend(name, source)
+                .unwrap_or_else(|e| panic!("cross-backend compile failed for {name}: {e}"));
+            assert!(report.spirv_words > 0, "{name}: empty SPIR-V output");
+            assert!(report.hlsl_bytes > 0, "{name}: empty HLSL output");
+            assert!(report.msl_bytes > 0, "{name}: empty MSL output");
+        }
+    }
+
+    #[test]
+    fn material_graph_presets_compile_to_spirv_hlsl_and_msl() {
+        let presets = [
+            ("plasma_energy", MaterialGraph::preset_plasma_energy()),
+            ("iridescent_metal", MaterialGraph::preset_iridescent_metal()),
+            ("procedural_checker", MaterialGraph::preset_procedural_checker()),
+        ];
+        for (name, graph) in presets {
+            let compiled = compile_material_graph(&graph)
+                .unwrap_or_else(|e| panic!("material graph compile failed for {name}: {e:?}"));
+            let spliced = splice_material_graph_wgsl(&compiled.wgsl_eval_block)
+                .unwrap_or_else(|e| panic!("material graph splice failed for {name}: {e}"));
+            let report = validate_wgsl_cross_backend(name, &spliced)
+                .unwrap_or_else(|e| panic!("cross-backend compile failed for preset {name}: {e}"));
+            assert!(report.spirv_words > 0, "{name}: empty SPIR-V output");
+            assert!(report.hlsl_bytes > 0, "{name}: empty HLSL output");
+            assert!(report.msl_bytes > 0, "{name}: empty MSL output");
         }
     }
 }

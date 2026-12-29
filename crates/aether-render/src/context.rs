@@ -4,6 +4,18 @@ use std::sync::Arc;
 
 use crate::error::RenderError;
 
+/// Capability snapshot describing the active `wgpu` adapter and enabled device features.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuCapabilities {
+    pub adapter_name: String,
+    pub backend: wgpu::Backend,
+    pub device_type: wgpu::DeviceType,
+    pub supports_wireframe: bool,
+    pub supports_timestamps: bool,
+    pub max_texture_dimension_2d: u32,
+    pub max_storage_buffers_per_shader_stage: u32,
+}
+
 /// Owns or shares the core `wgpu` handles used by viewports, editors, and headless renders.
 #[derive(Clone, Debug)]
 pub struct GpuContext {
@@ -48,10 +60,13 @@ impl GpuContext {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
 
+        let adapter_limits = adapter.limits();
+        let required_limits = wgpu::Limits::default().using_resolution(adapter_limits);
+
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("aether-render headless device"),
             required_features,
-            required_limits: wgpu::Limits::default(),
+            required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -81,6 +96,22 @@ impl GpuContext {
             queue,
             adapter_name: info.name,
             backend: info.backend,
+        }
+    }
+
+    /// Returns a capability snapshot derived from the active adapter and device.
+    pub fn capabilities(&self) -> GpuCapabilities {
+        let info = self.adapter.get_info();
+        let limits = self.device.limits();
+        let features = self.device.features();
+        GpuCapabilities {
+            adapter_name: info.name,
+            backend: info.backend,
+            device_type: info.device_type,
+            supports_wireframe: features.contains(wgpu::Features::POLYGON_MODE_LINE),
+            supports_timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
+            max_texture_dimension_2d: limits.max_texture_dimension_2d,
+            max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
         }
     }
 }

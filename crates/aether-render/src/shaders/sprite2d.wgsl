@@ -157,7 +157,8 @@ fn fs_main(in: SpriteVsOut) -> @location(0) vec4<f32> {
                 let radius = max(l.pos_kind.w, 0.001);
                 if dist < radius {
                     let norm_d = clamp(1.0 - dist / radius, 0.0, 1.0);
-                    var atten = pow(norm_d, max(l.params.x, 0.05));
+                    let edge_fade = smoothstep(0.0, 0.22, norm_d);
+                    var atten = pow(norm_d, max(l.params.x, 0.05)) * edge_fade;
                     if kind == 1u {
                         let to_frag = diff / max(dist, 1e-5);
                         let dir = vec2<f32>(l.params.y, l.params.z);

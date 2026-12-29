@@ -84,6 +84,11 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                     &format!("{tab_count}T · {gizmo_count}G · {imp_count}I"),
                     theme::ACCENT_VIOLET,
                 );
+                let compat_count = aether_sdk::ExtensionManifest::sample_catalog()
+                    .iter()
+                    .filter(|m| m.is_compatible_with_engine(aether_templates::ENGINE_VERSION))
+                    .count();
+                theme::badge(ui, &format!("{compat_count} CATALOG"), theme::ACCENT_TEAL);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(ref err) = app.extensions_editor.last_error {
                         ui.label(RichText::new(err).size(10.0).color(theme::ACCENT_RED));
@@ -586,36 +591,29 @@ fn draw_tab_host_column(app: &mut EditorApp, ui: &mut egui::Ui, body_height: Opt
                     .color(theme::TEXT_MUTED),
             );
         } else {
-            let host_min_w = ui.available_width().max(520.0);
-            ScrollArea::horizontal()
-                .id_salt("ext_tab_host_hscroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_width(host_min_w);
-                    let mut ext_ctx = ExtensionUiContext {
-                        scene: &app.scene,
-                        selected_entity: app.selected_entity,
-                        camera_pivot: app.camera.pivot,
-                        commands: &mut emitted_commands,
-                    };
-                    was_rendered = app.extensions.render_tab(&active_id, &mut ext_ctx, ui);
-                    if !was_rendered {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!("Extension '{active_id}' is disabled."))
-                                    .size(10.5)
-                                    .color(theme::ACCENT_AMBER),
-                            );
-                            ui.add_space(4.0);
-                            if ui.button("Enable Tab").clicked() {
-                                app.extensions.set_enabled(&active_id, true);
-                                app.extensions_editor.last_status =
-                                    format!("Enabled tab '{active_id}'");
-                                app.extensions_editor.last_error = None;
-                            }
-                        });
+            let mut ext_ctx = ExtensionUiContext {
+                scene: &app.scene,
+                selected_entity: app.selected_entity,
+                camera_pivot: app.camera.pivot,
+                commands: &mut emitted_commands,
+            };
+            was_rendered = app.extensions.render_tab(&active_id, &mut ext_ctx, ui);
+            if !was_rendered {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("Extension '{active_id}' is disabled."))
+                            .size(10.5)
+                            .color(theme::ACCENT_AMBER),
+                    );
+                    ui.add_space(4.0);
+                    if ui.button("Enable Tab").clicked() {
+                        app.extensions.set_enabled(&active_id, true);
+                        app.extensions_editor.last_status =
+                            format!("Enabled tab '{active_id}'");
+                        app.extensions_editor.last_error = None;
                     }
                 });
+            }
         }
     });
 

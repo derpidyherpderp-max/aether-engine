@@ -37,6 +37,8 @@ pub enum SculptBrushKind {
     Smooth,
     Flatten(f32),
     Noise,
+    HydraulicErode,
+    ThermalErode,
     PaintSplat(u8),
 }
 
@@ -392,7 +394,10 @@ impl TerrainAsset {
             return false;
         }
 
-        let snapshot = if matches!(brush.kind, SculptBrushKind::Smooth) {
+        let snapshot = if matches!(
+            brush.kind,
+            SculptBrushKind::Smooth | SculptBrushKind::ThermalErode | SculptBrushKind::HydraulicErode
+        ) {
             Some(self.heights.clone())
         } else {
             None
@@ -481,6 +486,62 @@ impl TerrainAsset {
                             changed = true;
                         }
                     }
+                    SculptBrushKind::HydraulicErode => {
+                        // Localized slope-driven gully carving & ridge rounding inside brush circle.
+                        let src = snapshot.as_ref().expect("snapshot created for HydraulicErode");
+                        let old = src[idx];
+                        let x0 = ix.saturating_sub(1);
+                        let x1 = (ix + 1).min(w - 1);
+                        let z0 = iz.saturating_sub(1);
+                        let z1 = (iz + 1).min(d - 1);
+                        let mut min_n = old;
+                        let mut max_n = old;
+                        for nz in z0..=z1 {
+                            for nx in x0..=x1 {
+                                let nh = src[nz * w + nx];
+                                min_n = min_n.min(nh);
+                                max_n = max_n.max(nh);
+                            }
+                        }
+                        let slope = (max_n - min_n) / self.cell_size.max(0.01);
+                        let channel = (old - min_n) - (max_n - old) * 0.35;
+                        let delta = -channel.max(-0.5) * slope.min(2.0) * 0.14 * brush.strength * falloff * dt;
+                        let next = (old + delta).clamp(0.0, self.max_height);
+                        self.heights[idx] = next;
+                        if (next - old).abs() > 1e-6 {
+                            changed = true;
+                        }
+                    }
+                    SculptBrushKind::ThermalErode => {
+                        // Localized talus relaxation inside brush circle.
+                        let src = snapshot.as_ref().expect("snapshot created for ThermalErode");
+                        let old = src[idx];
+                        let talus = 0.45 * self.cell_size;
+                        let x0 = ix.saturating_sub(1);
+                        let x1 = (ix + 1).min(w - 1);
+                        let z0 = iz.saturating_sub(1);
+                        let z1 = (iz + 1).min(d - 1);
+                        let mut transfer = 0.0_f32;
+                        for nz in z0..=z1 {
+                            for nx in x0..=x1 {
+                                if nx == ix && nz == iz {
+                                    continue;
+                                }
+                                let diff = old - src[nz * w + nx];
+                                if diff > talus {
+                                    transfer += diff - talus;
+                                } else if -diff > talus {
+                                    transfer -= (-diff) - talus;
+                                }
+                            }
+                        }
+                        let step = (transfer * 0.12 * brush.strength * falloff * dt).clamp(-0.6, 0.6);
+                        let next = (old - step).clamp(0.0, self.max_height);
+                        self.heights[idx] = next;
+                        if (next - old).abs() > 1e-6 {
+                            changed = true;
+                        }
+                    }
                     SculptBrushKind::PaintSplat(layer) => {
                         let target_ch = (layer as usize).min(3);
                         let alpha = (brush.strength * falloff * dt).clamp(0.0, 1.0);
@@ -501,6 +562,356 @@ impl TerrainAsset {
         }
 
         changed
+    }
+
+    /// Runs a deterministic droplet-based hydraulic erosion pass over the heightfield.
+    ///
+    /// Returns `true` if any height cell changed by more than `1e-6`.
+    pub fn erode_hydraulic(&mut self, droplets: u32, seed: u64, strength: f32) -> bool {
+        if !self.is_valid_grid() || droplets == 0 || !strength.is_finite() || strength <= 0.0 {
+            return false;
+        }
+        let w = self.width as usize;
+        let d = self.depth as usize;
+        if w < 3 || d < 3 {
+            return false;
+        }
+        let max_x = (w - 2) as f32;
+        let max_z = (d - 2) as f32;
+        let strength = strength.clamp(0.05, 4.0);
+
+        let before = self.heights.clone();
+        let inertia = 0.25_f32;
+        let capacity_factor = 4.0 * strength;
+        let min_capacity = 0.01_f32;
+        let erode_speed = 0.25_f32;
+        let deposit_speed = 0.25_f32;
+        let evaporate_speed = 0.02_f32;
+        let gravity = 4.0_f32;
+        let max_steps = 48usize;
+
+        let mut rng = seed.max(0x9E37_79B9_7F4A_7C15);
+        let mut next_u01 = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        for _ in 0..droplets {
+            let mut px = 1.0 + next_u01() * (max_x - 1.0);
+            let mut pz = 1.0 + next_u01() * (max_z - 1.0);
+            let mut dir_x = 0.0_f32;
+            let mut dir_z = 0.0_f32;
+            let mut speed = 1.0_f32;
+            let mut water = 1.0_f32;
+            let mut sediment = 0.0_f32;
+
+            for _ in 0..max_steps {
+                let ix = (px.floor() as usize).clamp(0, w - 2);
+                let iz = (pz.floor() as usize).clamp(0, d - 2);
+                let fx = px - ix as f32;
+                let fz = pz - iz as f32;
+
+                let idx00 = iz * w + ix;
+                let h00 = self.heights[idx00];
+                let h10 = self.heights[idx00 + 1];
+                let h01 = self.heights[idx00 + w];
+                let h11 = self.heights[idx00 + w + 1];
+
+                let grad_x = (h10 - h00) * (1.0 - fz) + (h11 - h01) * fz;
+                let grad_z = (h01 - h00) * (1.0 - fx) + (h11 - h10) * fx;
+                let old_h = h00 * (1.0 - fx) * (1.0 - fz)
+                    + h10 * fx * (1.0 - fz)
+                    + h01 * (1.0 - fx) * fz
+                    + h11 * fx * fz;
+
+                dir_x = dir_x * inertia - grad_x * (1.0 - inertia);
+                dir_z = dir_z * inertia - grad_z * (1.0 - inertia);
+                let len = (dir_x * dir_x + dir_z * dir_z).sqrt();
+                if len < 1e-6 {
+                    break;
+                }
+                dir_x /= len;
+                dir_z /= len;
+
+                let next_x = px + dir_x;
+                let next_z = pz + dir_z;
+                if next_x < 1.0 || next_x > max_x || next_z < 1.0 || next_z > max_z {
+                    break;
+                }
+
+                let nix = (next_x.floor() as usize).clamp(0, w - 2);
+                let niz = (next_z.floor() as usize).clamp(0, d - 2);
+                let nfx = next_x - nix as f32;
+                let nfz = next_z - niz as f32;
+                let nidx00 = niz * w + nix;
+                let new_h = self.heights[nidx00] * (1.0 - nfx) * (1.0 - nfz)
+                    + self.heights[nidx00 + 1] * nfx * (1.0 - nfz)
+                    + self.heights[nidx00 + w] * (1.0 - nfx) * nfz
+                    + self.heights[nidx00 + w + 1] * nfx * nfz;
+                let delta_h = new_h - old_h;
+
+                let capacity = (-delta_h).max(0.0) * speed * water * capacity_factor + min_capacity;
+                if sediment > capacity || delta_h > 0.0 {
+                    let deposit = if delta_h > 0.0 {
+                        delta_h.min(sediment)
+                    } else {
+                        (sediment - capacity) * deposit_speed
+                    };
+                    sediment -= deposit;
+                    self.heights[idx00] = (self.heights[idx00] + deposit * (1.0 - fx) * (1.0 - fz))
+                        .clamp(0.0, self.max_height);
+                    self.heights[idx00 + 1] = (self.heights[idx00 + 1] + deposit * fx * (1.0 - fz))
+                        .clamp(0.0, self.max_height);
+                    self.heights[idx00 + w] = (self.heights[idx00 + w] + deposit * (1.0 - fx) * fz)
+                        .clamp(0.0, self.max_height);
+                    self.heights[idx00 + w + 1] = (self.heights[idx00 + w + 1] + deposit * fx * fz)
+                        .clamp(0.0, self.max_height);
+                } else {
+                    let erode = ((capacity - sediment) * erode_speed)
+                        .min((-delta_h).max(0.0) * 0.99)
+                        .max(0.0);
+                    if erode > 0.0 {
+                        // 3x3 weighted erosion brush to prevent harsh single-cell pitting.
+                        let x0 = ix.saturating_sub(1);
+                        let x1 = (ix + 1).min(w - 1);
+                        let z0 = iz.saturating_sub(1);
+                        let z1 = (iz + 1).min(d - 1);
+                        let mut weight_sum = 0.0_f32;
+                        for nz in z0..=z1 {
+                            for nx in x0..=x1 {
+                                let dx = nx as f32 - px;
+                                let dz = nz as f32 - pz;
+                                weight_sum += (1.5 - (dx * dx + dz * dz).sqrt()).max(0.0);
+                            }
+                        }
+                        if weight_sum > 1e-5 {
+                            for nz in z0..=z1 {
+                                for nx in x0..=x1 {
+                                    let dx = nx as f32 - px;
+                                    let dz = nz as f32 - pz;
+                                    let wt = (1.5 - (dx * dx + dz * dz).sqrt()).max(0.0) / weight_sum;
+                                    let cell = nz * w + nx;
+                                    self.heights[cell] =
+                                        (self.heights[cell] - erode * wt).clamp(0.0, self.max_height);
+                                }
+                            }
+                            sediment += erode;
+                        }
+                    }
+                }
+
+                speed = (speed * speed - delta_h * gravity).max(0.01).sqrt().min(12.0);
+                water *= 1.0 - evaporate_speed;
+                px = next_x;
+                pz = next_z;
+            }
+        }
+
+        let mut changed = false;
+        let total = w * d;
+        if self.splat_weights.len() != total {
+            self.splat_weights.resize(total, [1.0, 0.0, 0.0, 0.0]);
+        }
+        for i in 0..total {
+            let diff = before[i] - self.heights[i];
+            if diff.abs() > 1e-6 {
+                changed = true;
+                if diff > 0.02 {
+                    // Expose rocky layer slightly along carved gullies.
+                    let blend = (diff * 1.4).clamp(0.0, 0.35);
+                    let mut wt = self.splat_weights[i];
+                    for (c, v) in wt.iter_mut().enumerate() {
+                        let goal = if c == 2 { 1.0 } else { 0.0 };
+                        *v += (goal - *v) * blend;
+                    }
+                    self.splat_weights[i] = normalize_splat(wt);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Runs an iterative 8-neighbor thermal talus-relaxation pass over the heightfield.
+    ///
+    /// Slopes steeper than `talus_angle` (radians) shed material downhill at `rate` per iteration.
+    pub fn erode_thermal(&mut self, iterations: u32, talus_angle: f32, rate: f32) -> bool {
+        if !self.is_valid_grid() || iterations == 0 || !talus_angle.is_finite() || !rate.is_finite() {
+            return false;
+        }
+        let w = self.width as usize;
+        let d = self.depth as usize;
+        let rate = rate.clamp(0.01, 0.5);
+        let tan_talus = talus_angle.clamp(0.05, 1.45).tan();
+        let cardinal_talus = tan_talus * self.cell_size;
+        let diag_talus = cardinal_talus * std::f32::consts::SQRT_2;
+
+        let mut changed = false;
+        let mut next = self.heights.clone();
+
+        const OFFSETS: [(isize, isize, bool); 8] = [
+            (-1, 0, false),
+            (1, 0, false),
+            (0, -1, false),
+            (0, 1, false),
+            (-1, -1, true),
+            (1, -1, true),
+            (-1, 1, true),
+            (1, 1, true),
+        ];
+
+        for _ in 0..iterations {
+            next.copy_from_slice(&self.heights);
+            for iz in 0..d {
+                for ix in 0..w {
+                    let idx = iz * w + ix;
+                    let h = self.heights[idx];
+                    let mut excess_sum = 0.0_f32;
+                    let mut max_excess = 0.0_f32;
+                    let mut excesses = [(0usize, 0.0_f32); 8];
+                    let mut count = 0usize;
+
+                    for (dx, dz, is_diag) in OFFSETS {
+                        let nx = ix as isize + dx;
+                        let nz = iz as isize + dz;
+                        if nx < 0 || nz < 0 || nx >= w as isize || nz >= d as isize {
+                            continue;
+                        }
+                        let nidx = nz as usize * w + nx as usize;
+                        let diff = h - self.heights[nidx];
+                        let talus = if is_diag { diag_talus } else { cardinal_talus };
+                        if diff > talus {
+                            let excess = diff - talus;
+                            excess_sum += excess;
+                            max_excess = max_excess.max(excess);
+                            excesses[count] = (nidx, excess);
+                            count += 1;
+                        }
+                    }
+
+                    if count > 0 && excess_sum > 1e-6 {
+                        let moved = rate * max_excess;
+                        next[idx] -= moved;
+                        for &(nidx, excess) in &excesses[..count] {
+                            next[nidx] += moved * (excess / excess_sum);
+                        }
+                    }
+                }
+            }
+            for i in 0..next.len() {
+                let clamped = next[i].clamp(0.0, self.max_height);
+                if (clamped - self.heights[i]).abs() > 1e-6 {
+                    changed = true;
+                }
+                self.heights[i] = clamped;
+            }
+        }
+
+        changed
+    }
+}
+
+/// Captures a lightweight undo/redo snapshot of terrain heights and splat weights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainSnapshot {
+    pub heights: Vec<f32>,
+    pub splat_weights: Vec<[f32; 4]>,
+}
+
+impl TerrainSnapshot {
+    /// Captures the current heightfield and splat weights from `terrain`.
+    pub fn capture(terrain: &TerrainAsset) -> Self {
+        Self {
+            heights: terrain.heights.clone(),
+            splat_weights: terrain.splat_weights.clone(),
+        }
+    }
+
+    /// Applies this snapshot back onto `terrain`.
+    pub fn apply_to(&self, terrain: &mut TerrainAsset) {
+        terrain.heights.clone_from(&self.heights);
+        terrain.splat_weights.clone_from(&self.splat_weights);
+    }
+}
+
+/// Maximum number of terrain undo states retained by [`TerrainHistory`].
+pub const MAX_TERRAIN_HISTORY: usize = 32;
+
+/// Bounded undo/redo stack for heightmap sculpting, splat painting, and erosion passes.
+#[derive(Clone, Debug, Default)]
+pub struct TerrainHistory {
+    undo_stack: Vec<TerrainSnapshot>,
+    redo_stack: Vec<TerrainSnapshot>,
+}
+
+impl TerrainHistory {
+    /// Creates an empty terrain history stack.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a pre-edit snapshot, clearing any redo states and capping history at 32 entries.
+    pub fn push(&mut self, snapshot: TerrainSnapshot) {
+        if self.undo_stack.len() >= MAX_TERRAIN_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snapshot);
+        self.redo_stack.clear();
+    }
+
+    /// Restores the most recent undo snapshot onto `terrain`, pushing the previous state to redo.
+    pub fn undo(&mut self, terrain: &mut TerrainAsset) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = TerrainSnapshot::capture(terrain);
+        if self.redo_stack.len() >= MAX_TERRAIN_HISTORY {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(current);
+        prev.apply_to(terrain);
+        true
+    }
+
+    /// Re-applies the most recently undone snapshot onto `terrain`.
+    pub fn redo(&mut self, terrain: &mut TerrainAsset) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = TerrainSnapshot::capture(terrain);
+        if self.undo_stack.len() >= MAX_TERRAIN_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(current);
+        next.apply_to(terrain);
+        true
+    }
+
+    /// Returns `true` if at least one undo state is available.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns `true` if at least one redo state is available.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Number of stored undo snapshots.
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of stored redo snapshots.
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Clears both undo and redo stacks.
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 }
 

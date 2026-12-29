@@ -59,7 +59,7 @@ aether-templates = { path = "crates/aether-templates" }
 
 # Graphics, Windowing & Studio UI (aligned to egui-wgpu 0.38.1 -> wgpu ^30.0)
 wgpu = "30.0.2"
-naga = { version = "30.0.2", features = ["wgsl-in"] }
+naga = { version = "30.0.2", features = ["wgsl-in", "spv-out", "hlsl-out", "msl-out", "glsl-out"] }
 winit = "0.30.13"
 egui = "0.38.1"
 egui-wgpu = "0.38.1"

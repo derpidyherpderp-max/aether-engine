@@ -358,6 +358,8 @@ pub struct NetSessionConfig {
     pub enable_prediction: bool,
     pub enable_lag_compensation: bool,
     pub emulation: NetEmulationConfig,
+    #[serde(default)]
+    pub security: crate::security::SessionSecurityConfig,
 }
 
 impl Default for NetSessionConfig {
@@ -382,6 +384,7 @@ impl NetSessionConfig {
             enable_prediction: true,
             enable_lag_compensation: true,
             emulation: NetEmulationConfig::default(),
+            security: crate::security::SessionSecurityConfig::default(),
         }
     }
 
