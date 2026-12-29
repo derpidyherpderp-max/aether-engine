@@ -594,7 +594,8 @@ impl ApplicationHandler for EditorWindowApp {
         };
 
         let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone()));
-        desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        desc.backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
         let instance = wgpu::Instance::new(desc);
 
         let surface = match instance.create_surface(window.clone()) {
@@ -791,20 +792,35 @@ impl ApplicationHandler for EditorWindowApp {
                     .profiler
                     .record_scope("UI", t_ui.elapsed().as_secs_f32() * 1000.0);
 
+                for (id, deltas) in &full_output.textures_delta.set {
+                    for delta in deltas {
+                        gfx.egui_renderer
+                            .update_texture(&gfx.device, &gfx.queue, *id, delta);
+                    }
+                }
+
                 let frame = match gfx.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
                     wgpu::CurrentSurfaceTexture::Outdated => {
+                        for id in &full_output.textures_delta.free {
+                            gfx.egui_renderer.free_texture(id);
+                        }
                         full_output.textures_delta.clear();
                         gfx.surface.configure(&gfx.device, &gfx.surface_config);
                         self.app.profiler.end_span();
                         self.app.profiler.end_frame();
+                        gfx.window.request_redraw();
                         return;
                     }
                     _ => {
+                        for id in &full_output.textures_delta.free {
+                            gfx.egui_renderer.free_texture(id);
+                        }
                         full_output.textures_delta.clear();
                         self.app.profiler.end_span();
                         self.app.profiler.end_frame();
+                        gfx.window.request_redraw();
                         return;
                     }
                 };
@@ -816,13 +832,6 @@ impl ApplicationHandler for EditorWindowApp {
                     size_in_pixels: [gfx.surface_config.width, gfx.surface_config.height],
                     pixels_per_point: full_output.pixels_per_point,
                 };
-
-                for (id, deltas) in &full_output.textures_delta.set {
-                    for delta in deltas {
-                        gfx.egui_renderer
-                            .update_texture(&gfx.device, &gfx.queue, *id, delta);
-                    }
-                }
 
                 let mut encoder =
                     gfx.device

@@ -16,11 +16,12 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    /// Initializes a headless `wgpu` context across Vulkan and OpenGL, retrying with a
+    /// Initializes a headless `wgpu` context across Vulkan, Metal, DX12, and OpenGL, retrying with a
     /// software fallback adapter (such as Mesa Lavapipe) when no hardware adapter is available.
     pub fn new_headless() -> Result<Self, RenderError> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        desc.backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
         let instance = wgpu::Instance::new(desc);
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
