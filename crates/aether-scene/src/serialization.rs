@@ -1,11 +1,12 @@
 //! RON scene/prefab serialization, prefab instantiation with overrides, and PIE snapshots.
 
 use crate::components::{
-    Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, CameraComponent, Collider2DDesc,
-    Collider3DDesc, GlobalTransform, LayerMask, Light2D, LightComponent, MeshRenderer, Name,
-    ParticleEmitterComponent, PostProcessVolume, PrefabInstance, RhaiScriptRef, RigidBody2DDesc,
-    RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
-    VirtualCamera,
+    Active, AudioListenerTag, AudioSourceDesc, BehaviorTreeRef, BlueprintRef, CameraComponent,
+    Collider2DDesc, Collider3DDesc, FsmRef, GlobalTransform, LayerMask, Light2D, LightComponent,
+    MeshRenderer, Name, NavAgentComponent, ParticleEmitterComponent, PostProcessVolume,
+    PrefabInstance, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef,
+    SkinnedMesh, SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D, Transform,
+    UiCanvasComponent, VirtualCamera, VoxelTerrainComponent, WorldPartitionComponent,
 };
 use crate::scene::{Scene, SceneError};
 use aether_core::{EntityGuid, FieldValue, Reflect};
@@ -75,6 +76,22 @@ pub struct SerializedEntity {
     pub virtual_camera: Option<VirtualCamera>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub particle_emitter: Option<ParticleEmitterComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<TerrainComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voxel_terrain: Option<VoxelTerrainComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline: Option<SplineComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_partition: Option<WorldPartitionComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_agent: Option<NavAgentComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior_tree_ref: Option<BehaviorTreeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsm_ref: Option<FsmRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_canvas: Option<UiCanvasComponent>,
 }
 
 /// Serializable full scene document (`.aether.ron`).
@@ -252,6 +269,46 @@ fn extract_entity(scene: &Scene, entity: Entity) -> Option<SerializedEntity> {
             .get::<&ParticleEmitterComponent>(entity)
             .ok()
             .map(|c| (*c).clone()),
+        terrain: scene
+            .world
+            .get::<&TerrainComponent>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        voxel_terrain: scene
+            .world
+            .get::<&VoxelTerrainComponent>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        spline: scene
+            .world
+            .get::<&SplineComponent>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        world_partition: scene
+            .world
+            .get::<&WorldPartitionComponent>(entity)
+            .ok()
+            .map(|c| *c),
+        nav_agent: scene
+            .world
+            .get::<&NavAgentComponent>(entity)
+            .ok()
+            .map(|c| *c),
+        behavior_tree_ref: scene
+            .world
+            .get::<&BehaviorTreeRef>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        fsm_ref: scene
+            .world
+            .get::<&FsmRef>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        ui_canvas: scene
+            .world
+            .get::<&UiCanvasComponent>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
     })
 }
 
@@ -331,6 +388,30 @@ fn apply_entity_components(scene: &mut Scene, entity: Entity, record: Serialized
         let _ = scene.world.insert_one(entity, c);
     }
     if let Some(c) = record.particle_emitter {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.terrain {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.voxel_terrain {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.spline {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.world_partition {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.nav_agent {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.behavior_tree_ref {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.fsm_ref {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.ui_canvas {
         let _ = scene.world.insert_one(entity, c);
     }
 }

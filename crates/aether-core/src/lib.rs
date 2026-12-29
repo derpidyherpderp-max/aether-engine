@@ -2,6 +2,7 @@
 
 pub mod id;
 pub mod input;
+pub mod input_map;
 pub mod profiler;
 pub mod reflect;
 pub mod schedule;
@@ -13,7 +14,11 @@ pub use hecs;
 pub use uuid;
 
 pub use id::EntityGuid;
-pub use input::{InputState, KeyCode, MouseButton};
+pub use input::{GamepadAxis, GamepadButton, InputState, KeyCode, MouseButton};
+pub use input_map::{
+    binding_display_label, ActionKind, AxisDir, InputActionDef, InputBinding, InputConflict,
+    InputMap, InputMapError,
+};
 pub use profiler::{ConsoleLogBuffer, FrameProfiler, LogEntry, LogLevel, ScopeGuard};
 pub use reflect::{FieldMeta, FieldValue, FieldWidget, Reflect, TypeRegistration, TypeRegistry};
 pub use schedule::{Schedule, Stage, SystemAccess, SystemContext};

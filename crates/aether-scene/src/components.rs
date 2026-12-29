@@ -2149,3 +2149,693 @@ impl Default for ParticleEmitterComponent {
         }
     }
 }
+
+/// Terrain component referencing a `.terrain.ron` heightfield/biome asset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerrainComponent {
+    pub asset_path: String,
+    pub cast_shadows: bool,
+    pub enable_foliage: bool,
+    pub foliage_seed: u64,
+    pub foliage_density: f32,
+    pub show_splines: bool,
+}
+
+impl Default for TerrainComponent {
+    fn default() -> Self {
+        Self {
+            asset_path: String::new(),
+            cast_shadows: true,
+            enable_foliage: true,
+            foliage_seed: 1,
+            foliage_density: 1.0,
+            show_splines: true,
+        }
+    }
+}
+
+const TERRAIN_COMPONENT_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("asset_path", FieldWidget::AssetPath("terrain.ron"), false),
+    FieldMeta::new("cast_shadows", FieldWidget::Default, false),
+    FieldMeta::new("enable_foliage", FieldWidget::Default, false),
+    FieldMeta::new("foliage_seed", FieldWidget::Default, false),
+    FieldMeta::new(
+        "foliage_density",
+        FieldWidget::Slider { min: 0.0, max: 4.0 },
+        false,
+    ),
+    FieldMeta::new("show_splines", FieldWidget::Default, false),
+];
+
+impl Reflect for TerrainComponent {
+    fn type_name(&self) -> &'static str {
+        "TerrainComponent"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        TERRAIN_COMPONENT_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "asset_path" => Some(FieldValue::String(self.asset_path.clone())),
+            "cast_shadows" => Some(FieldValue::Bool(self.cast_shadows)),
+            "enable_foliage" => Some(FieldValue::Bool(self.enable_foliage)),
+            "foliage_seed" => Some(FieldValue::Int(self.foliage_seed as i64)),
+            "foliage_density" => Some(FieldValue::Float(self.foliage_density)),
+            "show_splines" => Some(FieldValue::Bool(self.show_splines)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "asset_path" => match value {
+                FieldValue::String(s) => {
+                    self.asset_path = s;
+                    true
+                }
+                _ => false,
+            },
+            "cast_shadows" => match value {
+                FieldValue::Bool(v) => {
+                    self.cast_shadows = v;
+                    true
+                }
+                _ => false,
+            },
+            "enable_foliage" => match value {
+                FieldValue::Bool(v) => {
+                    self.enable_foliage = v;
+                    true
+                }
+                _ => false,
+            },
+            "foliage_seed" => match value {
+                FieldValue::Int(v) => {
+                    self.foliage_seed = v.max(0) as u64;
+                    true
+                }
+                _ => false,
+            },
+            "foliage_density" => match value {
+                FieldValue::Float(v) => {
+                    self.foliage_density = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "show_splines" => match value {
+                FieldValue::Bool(v) => {
+                    self.show_splines = v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Procedural voxel terrain component.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoxelTerrainComponent {
+    pub visible: bool,
+    pub preset: String,
+    pub voxel_size: f32,
+    pub seed: u64,
+}
+
+impl Default for VoxelTerrainComponent {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            preset: "default".to_string(),
+            voxel_size: 1.0,
+            seed: 1,
+        }
+    }
+}
+
+const VOXEL_TERRAIN_COMPONENT_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("visible", FieldWidget::Default, false),
+    FieldMeta::new("preset", FieldWidget::Default, false),
+    FieldMeta::new("voxel_size", FieldWidget::DragSpeed(0.1), false),
+    FieldMeta::new("seed", FieldWidget::Default, false),
+];
+
+impl Reflect for VoxelTerrainComponent {
+    fn type_name(&self) -> &'static str {
+        "VoxelTerrainComponent"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        VOXEL_TERRAIN_COMPONENT_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "visible" => Some(FieldValue::Bool(self.visible)),
+            "preset" => Some(FieldValue::String(self.preset.clone())),
+            "voxel_size" => Some(FieldValue::Float(self.voxel_size)),
+            "seed" => Some(FieldValue::Int(self.seed as i64)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "visible" => match value {
+                FieldValue::Bool(v) => {
+                    self.visible = v;
+                    true
+                }
+                _ => false,
+            },
+            "preset" => match value {
+                FieldValue::String(s) => {
+                    self.preset = s;
+                    true
+                }
+                _ => false,
+            },
+            "voxel_size" => match value {
+                FieldValue::Float(v) => {
+                    self.voxel_size = v.max(0.05);
+                    true
+                }
+                _ => false,
+            },
+            "seed" => match value {
+                FieldValue::Int(v) => {
+                    self.seed = v.max(0) as u64;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Editable 3D spline component used for roads, rivers, fences, or terrain shaping.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplineComponent {
+    pub name: String,
+    pub closed: bool,
+    pub width: f32,
+    pub kind: String,
+    pub points: Vec<[f32; 3]>,
+    pub conform_to_terrain: bool,
+}
+
+impl Default for SplineComponent {
+    fn default() -> Self {
+        Self {
+            name: "Spline".to_string(),
+            closed: false,
+            width: 4.0,
+            kind: "road".to_string(),
+            points: Vec::new(),
+            conform_to_terrain: true,
+        }
+    }
+}
+
+const SPLINE_COMPONENT_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("name", FieldWidget::Default, false),
+    FieldMeta::new("closed", FieldWidget::Default, false),
+    FieldMeta::new("width", FieldWidget::DragSpeed(0.1), false),
+    FieldMeta::new("kind", FieldWidget::Default, false),
+    FieldMeta::new("conform_to_terrain", FieldWidget::Default, false),
+    FieldMeta::new("point_count", FieldWidget::Default, true),
+];
+
+impl Reflect for SplineComponent {
+    fn type_name(&self) -> &'static str {
+        "SplineComponent"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        SPLINE_COMPONENT_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "name" => Some(FieldValue::String(self.name.clone())),
+            "closed" => Some(FieldValue::Bool(self.closed)),
+            "width" => Some(FieldValue::Float(self.width)),
+            "kind" => Some(FieldValue::String(self.kind.clone())),
+            "conform_to_terrain" => Some(FieldValue::Bool(self.conform_to_terrain)),
+            "point_count" => Some(FieldValue::Int(self.points.len() as i64)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "name" => match value {
+                FieldValue::String(s) => {
+                    self.name = s;
+                    true
+                }
+                _ => false,
+            },
+            "closed" => match value {
+                FieldValue::Bool(v) => {
+                    self.closed = v;
+                    true
+                }
+                _ => false,
+            },
+            "width" => match value {
+                FieldValue::Float(v) => {
+                    self.width = v.max(0.05);
+                    true
+                }
+                _ => false,
+            },
+            "kind" => match value {
+                FieldValue::String(s) => {
+                    self.kind = s;
+                    true
+                }
+                _ => false,
+            },
+            "conform_to_terrain" => match value {
+                FieldValue::Bool(v) => {
+                    self.conform_to_terrain = v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Open-world streaming cell configuration component.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorldPartitionComponent {
+    pub cell_size: f32,
+    pub load_radius: f32,
+    pub unload_radius: f32,
+    pub enabled: bool,
+}
+
+impl Default for WorldPartitionComponent {
+    fn default() -> Self {
+        Self {
+            cell_size: 64.0,
+            load_radius: 192.0,
+            unload_radius: 256.0,
+            enabled: true,
+        }
+    }
+}
+
+const WORLD_PARTITION_COMPONENT_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("cell_size", FieldWidget::DragSpeed(1.0), false),
+    FieldMeta::new("load_radius", FieldWidget::DragSpeed(1.0), false),
+    FieldMeta::new("unload_radius", FieldWidget::DragSpeed(1.0), false),
+    FieldMeta::new("enabled", FieldWidget::Default, false),
+];
+
+impl Reflect for WorldPartitionComponent {
+    fn type_name(&self) -> &'static str {
+        "WorldPartitionComponent"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        WORLD_PARTITION_COMPONENT_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "cell_size" => Some(FieldValue::Float(self.cell_size)),
+            "load_radius" => Some(FieldValue::Float(self.load_radius)),
+            "unload_radius" => Some(FieldValue::Float(self.unload_radius)),
+            "enabled" => Some(FieldValue::Bool(self.enabled)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "cell_size" => match value {
+                FieldValue::Float(v) => {
+                    self.cell_size = v.max(1.0);
+                    true
+                }
+                _ => false,
+            },
+            "load_radius" => match value {
+                FieldValue::Float(v) => {
+                    self.load_radius = v.max(0.0);
+                    self.unload_radius = self.unload_radius.max(self.load_radius);
+                    true
+                }
+                _ => false,
+            },
+            "unload_radius" => match value {
+                FieldValue::Float(v) => {
+                    self.unload_radius = v.max(self.load_radius);
+                    true
+                }
+                _ => false,
+            },
+            "enabled" => match value {
+                FieldValue::Bool(v) => {
+                    self.enabled = v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Navigation agent parameters for pathfinding on a navmesh.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NavAgentComponent {
+    pub radius: f32,
+    pub height: f32,
+    pub max_speed: f32,
+    pub acceleration: f32,
+    pub target: Option<[f32; 3]>,
+    pub active: bool,
+}
+
+impl Default for NavAgentComponent {
+    fn default() -> Self {
+        Self {
+            radius: 0.4,
+            height: 1.8,
+            max_speed: 4.5,
+            acceleration: 12.0,
+            target: None,
+            active: true,
+        }
+    }
+}
+
+const NAV_AGENT_COMPONENT_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("radius", FieldWidget::DragSpeed(0.02), false),
+    FieldMeta::new("height", FieldWidget::DragSpeed(0.05), false),
+    FieldMeta::new("max_speed", FieldWidget::DragSpeed(0.1), false),
+    FieldMeta::new("acceleration", FieldWidget::DragSpeed(0.25), false),
+    FieldMeta::new("target", FieldWidget::Default, false),
+    FieldMeta::new("active", FieldWidget::Default, false),
+];
+
+fn parse_optional_vec3(s: &str) -> Option<Option<[f32; 3]>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    let mut parts = trimmed.split(',').map(str::trim);
+    let x = parts.next()?.parse::<f32>().ok()?;
+    let y = parts.next()?.parse::<f32>().ok()?;
+    let z = parts.next()?.parse::<f32>().ok()?;
+    if parts.next().is_some() || !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return None;
+    }
+    Some(Some([x, y, z]))
+}
+
+impl Reflect for NavAgentComponent {
+    fn type_name(&self) -> &'static str {
+        "NavAgentComponent"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        NAV_AGENT_COMPONENT_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "radius" => Some(FieldValue::Float(self.radius)),
+            "height" => Some(FieldValue::Float(self.height)),
+            "max_speed" => Some(FieldValue::Float(self.max_speed)),
+            "acceleration" => Some(FieldValue::Float(self.acceleration)),
+            "target" => Some(match self.target {
+                Some(t) => FieldValue::Vec3(Vec3::from_array(t)),
+                None => FieldValue::String(String::new()),
+            }),
+            "active" => Some(FieldValue::Bool(self.active)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "radius" => match value {
+                FieldValue::Float(v) => {
+                    self.radius = v.max(0.05);
+                    true
+                }
+                _ => false,
+            },
+            "height" => match value {
+                FieldValue::Float(v) => {
+                    self.height = v.max(0.1);
+                    true
+                }
+                _ => false,
+            },
+            "max_speed" => match value {
+                FieldValue::Float(v) => {
+                    self.max_speed = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "acceleration" => match value {
+                FieldValue::Float(v) => {
+                    self.acceleration = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            "target" => match value {
+                FieldValue::Vec3(v) => {
+                    self.target = Some(v.to_array());
+                    true
+                }
+                FieldValue::String(s) => match parse_optional_vec3(&s) {
+                    Some(t) => {
+                        self.target = t;
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            },
+            "active" => match value {
+                FieldValue::Bool(v) => {
+                    self.active = v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Reference to a behavior tree asset (`.bt.ron`) attached to an entity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BehaviorTreeRef {
+    pub path: String,
+    pub enabled: bool,
+}
+
+impl Default for BehaviorTreeRef {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+const BEHAVIOR_TREE_REF_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("path", FieldWidget::AssetPath("bt.ron"), false),
+    FieldMeta::new("enabled", FieldWidget::Default, false),
+];
+
+impl Reflect for BehaviorTreeRef {
+    fn type_name(&self) -> &'static str {
+        "BehaviorTreeRef"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        BEHAVIOR_TREE_REF_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "path" => Some(FieldValue::String(self.path.clone())),
+            "enabled" => Some(FieldValue::Bool(self.enabled)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "path" => match value {
+                FieldValue::String(s) => {
+                    self.path = s;
+                    true
+                }
+                _ => false,
+            },
+            "enabled" => match value {
+                FieldValue::Bool(v) => {
+                    self.enabled = v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Reference to a finite state machine asset (`.fsm.ron`) attached to an entity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FsmRef {
+    pub path: String,
+    pub enabled: bool,
+}
+
+impl Default for FsmRef {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+const FSM_REF_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("path", FieldWidget::AssetPath("fsm.ron"), false),
+    FieldMeta::new("enabled", FieldWidget::Default, false),
+];
+
+impl Reflect for FsmRef {
+    fn type_name(&self) -> &'static str {
+        "FsmRef"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        FSM_REF_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "path" => Some(FieldValue::String(self.path.clone())),
+            "enabled" => Some(FieldValue::Bool(self.enabled)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "path" => match value {
+                FieldValue::String(s) => {
+                    self.path = s;
+                    true
+                }
+                _ => false,
+            },
+            "enabled" => match value {
+                FieldValue::Bool(v) => {
+                    self.enabled = v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// UI canvas component referencing a `.ui.ron` document asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiCanvasComponent {
+    pub asset_path: String,
+    pub enabled: bool,
+    pub sort_order: i32,
+}
+
+impl Default for UiCanvasComponent {
+    fn default() -> Self {
+        Self {
+            asset_path: String::new(),
+            enabled: true,
+            sort_order: 0,
+        }
+    }
+}
+
+const UI_CANVAS_COMPONENT_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("asset_path", FieldWidget::AssetPath("ui.ron"), false),
+    FieldMeta::new("enabled", FieldWidget::Default, false),
+    FieldMeta::new("sort_order", FieldWidget::Default, false),
+];
+
+impl Reflect for UiCanvasComponent {
+    fn type_name(&self) -> &'static str {
+        "UiCanvasComponent"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        UI_CANVAS_COMPONENT_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "asset_path" => Some(FieldValue::String(self.asset_path.clone())),
+            "enabled" => Some(FieldValue::Bool(self.enabled)),
+            "sort_order" => Some(FieldValue::Int(i64::from(self.sort_order))),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "asset_path" => match value {
+                FieldValue::String(s) => {
+                    self.asset_path = s;
+                    true
+                }
+                _ => false,
+            },
+            "enabled" => match value {
+                FieldValue::Bool(v) => {
+                    self.enabled = v;
+                    true
+                }
+                _ => false,
+            },
+            "sort_order" => match value {
+                FieldValue::Int(v) => {
+                    self.sort_order = v as i32;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}

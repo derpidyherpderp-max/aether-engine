@@ -1,7 +1,8 @@
 use aether_core::{
-    ConsoleLogBuffer, EngineTime, EntityGuid, FieldMeta, FieldValue, FieldWidget, FrameProfiler,
-    InputState, KeyCode, LogLevel, MouseButton, Reflect, Schedule, SignalBus, SignalEvent,
-    SignalPayload, Stage, SystemAccess, SystemContext, TypeRegistry,
+    binding_display_label, ActionKind, AxisDir, ConsoleLogBuffer, EngineTime, EntityGuid,
+    FieldMeta, FieldValue, FieldWidget, FrameProfiler, GamepadAxis, GamepadButton, InputActionDef,
+    InputBinding, InputMap, InputState, KeyCode, LogLevel, MouseButton, Reflect, Schedule,
+    SignalBus, SignalEvent, SignalPayload, Stage, SystemAccess, SystemContext, TypeRegistry,
 };
 use glam::{Vec2, Vec3};
 use hecs::{Entity, World};
@@ -370,4 +371,199 @@ fn input_state_edge_tracking_and_string_lookup() {
     assert!(input.key_just_released(KeyCode::W));
     input.set_mouse_button(MouseButton::Left, false);
     assert!(input.mouse_button_just_released(MouseButton::Left));
+}
+
+#[test]
+fn gamepad_state_buttons_axes_and_frame_edges() {
+    let mut input = InputState::new();
+    input.set_gamepad_button(0, GamepadButton::South, true);
+    input.set_gamepad_button(1, GamepadButton::Start, true);
+    input.set_gamepad_axis(0, GamepadAxis::LeftX, 1.5);
+    input.set_gamepad_axis(0, GamepadAxis::LeftY, f32::NAN);
+
+    assert!(input.gamepad_button_down(0, GamepadButton::South));
+    assert!(input.gamepad_button_just_pressed(0, GamepadButton::South));
+    assert!(!input.gamepad_button_down(1, GamepadButton::South));
+    assert!(input.gamepad_button_just_pressed(1, GamepadButton::Start));
+    assert_eq!(input.gamepad_axis(0, GamepadAxis::LeftX), 1.0);
+    assert_eq!(input.gamepad_axis(0, GamepadAxis::LeftY), 0.0);
+    assert_eq!(input.gamepad_axis(1, GamepadAxis::LeftX), 0.0);
+
+    // Repeating pressed=true after begin_frame must not re-fire just_pressed.
+    input.begin_frame();
+    input.set_gamepad_button(0, GamepadButton::South, true);
+    assert!(input.gamepad_button_down(0, GamepadButton::South));
+    assert!(!input.gamepad_button_just_pressed(0, GamepadButton::South));
+
+    input.set_gamepad_button(0, GamepadButton::South, false);
+    assert!(!input.gamepad_button_down(0, GamepadButton::South));
+    assert!(input.gamepad_button_just_released(0, GamepadButton::South));
+
+    input.begin_frame();
+    assert!(!input.gamepad_button_just_released(0, GamepadButton::South));
+}
+
+#[test]
+fn input_map_preset_keyboard_mouse_gamepad_deadzone_and_composites() {
+    let map = InputMap::preset_default_gameplay();
+    assert!(map.find_conflicts().is_empty());
+    for expected in ["Move", "Look", "Jump", "Sprint", "Interact", "Fire", "Pause"] {
+        assert!(map.get_action(expected).is_some(), "missing preset action {expected}");
+    }
+
+    // Keyboard 2D movement + diagonal normalization.
+    let mut input = InputState::new();
+    input.set_key(KeyCode::W, true);
+    input.set_key(KeyCode::D, true);
+    let diag = map.action_axis_2d("Move", &input);
+    assert!((diag.length() - 1.0).abs() < 1e-4);
+    assert!(diag.x > 0.7 && diag.y > 0.7);
+    assert!(map.action_pressed("Move", &input));
+    assert!(map.action_just_pressed("Move", &input));
+
+    // Opposite keys cancel out.
+    input.set_key(KeyCode::S, true);
+    input.set_key(KeyCode::A, true);
+    assert_eq!(map.action_axis_2d("Move", &input), Vec2::ZERO);
+
+    // Release WASD and drive movement with Arrow keys.
+    input.begin_frame();
+    input.set_key(KeyCode::W, false);
+    input.set_key(KeyCode::S, false);
+    input.set_key(KeyCode::A, false);
+    input.set_key(KeyCode::D, false);
+    assert!(map.action_just_released("Move", &input));
+    input.set_key(KeyCode::Left, true);
+    assert_eq!(map.action_axis_2d("Move", &input), Vec2::new(-1.0, 0.0));
+    input.set_key(KeyCode::Left, false);
+
+    // Gamepad stick deadzone filtering and rescaling.
+    input.begin_frame();
+    input.set_gamepad_axis(0, GamepadAxis::LeftX, 0.12);
+    assert_eq!(map.action_axis_2d("Move", &input), Vec2::ZERO);
+    input.set_gamepad_axis(0, GamepadAxis::LeftX, 0.575);
+    let scaled_x = map.action_axis_2d("Move", &input).x;
+    assert!((scaled_x - 0.5).abs() < 1e-4, "got {scaled_x}");
+    input.set_gamepad_axis(0, GamepadAxis::RightY, -1.0);
+    assert_eq!(map.action_axis_2d("Look", &input), Vec2::new(0.0, -1.0));
+
+    // Digital actions via keyboard, mouse, gamepad button, and trigger axis.
+    input.begin_frame();
+    input.set_key(KeyCode::Space, true);
+    input.set_mouse_button(MouseButton::Left, true);
+    input.set_gamepad_button(0, GamepadButton::West, true);
+    input.set_gamepad_button(0, GamepadButton::Start, true);
+    input.set_gamepad_button(0, GamepadButton::LeftThumb, true);
+    assert!(map.action_just_pressed("Jump", &input));
+    assert!(map.action_just_pressed("Fire", &input));
+    assert!(map.action_just_pressed("Interact", &input));
+    assert!(map.action_just_pressed("Pause", &input));
+    assert!(map.action_just_pressed("Sprint", &input));
+
+    input.begin_frame();
+    input.set_mouse_button(MouseButton::Left, false);
+    assert!(!map.action_pressed("Fire", &input));
+    input.set_gamepad_axis(0, GamepadAxis::RightTrigger, 0.2);
+    assert!(!map.action_pressed("Fire", &input));
+    assert!(!map.action_just_pressed("Fire", &input));
+    input.set_gamepad_axis(0, GamepadAxis::RightTrigger, 0.8);
+    assert!(map.action_pressed("Fire", &input));
+    assert!(map.action_just_pressed("Fire", &input));
+
+    input.begin_frame();
+    assert!(!map.action_just_pressed("Fire", &input));
+    input.set_gamepad_axis(0, GamepadAxis::RightTrigger, 0.1);
+    assert!(!map.action_pressed("Fire", &input));
+    assert!(map.action_just_released("Fire", &input));
+    assert_eq!(map.action_axis_1d("Missing", &input), 0.0);
+    assert_eq!(map.action_axis_2d("Missing", &input), Vec2::ZERO);
+    assert!(!map.action_pressed("Missing", &input));
+}
+
+#[test]
+fn input_map_composite_1d_rebind_conflicts_labels_and_ron_round_trip() {
+    let mut map = InputMap::preset_default_gameplay();
+    map.add_action(InputActionDef {
+        name: "Throttle".to_string(),
+        kind: ActionKind::Axis1D,
+        bindings: vec![InputBinding::Composite1D {
+            negative: Box::new(InputBinding::Key(KeyCode::Q)),
+            positive: Box::new(InputBinding::Key(KeyCode::R)),
+        }],
+    });
+    assert!(map.get_action("Throttle").is_some());
+
+    let mut input = InputState::new();
+    input.set_key(KeyCode::R, true);
+    assert_eq!(map.action_axis_1d("Throttle", &input), 1.0);
+    input.set_key(KeyCode::Q, true);
+    assert_eq!(map.action_axis_1d("Throttle", &input), 0.0);
+    input.set_key(KeyCode::R, false);
+    assert_eq!(map.action_axis_1d("Throttle", &input), -1.0);
+
+    // Direct negative GamepadAxis in Axis1D returns negative value.
+    assert!(map.add_binding(
+        "Throttle",
+        InputBinding::GamepadAxis {
+            gamepad: 0,
+            axis: GamepadAxis::LeftTrigger,
+            direction: AxisDir::Negative,
+            deadzone: 0.1,
+        },
+    ));
+    input.set_key(KeyCode::Q, false);
+    input.set_gamepad_axis(0, GamepadAxis::LeftTrigger, -0.55);
+    assert!((map.action_axis_1d("Throttle", &input) + 0.5).abs() < 1e-4);
+
+    // Rebinding creates a detectable conflict (including against composite leaves).
+    assert!(!map.rebind_primary("NoSuchAction", InputBinding::Key(KeyCode::F)));
+    assert!(map.rebind_primary("Interact", InputBinding::Key(KeyCode::W)));
+    let conflicts = map.find_conflicts();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].binding_label, "W");
+    assert_eq!(
+        conflicts[0].actions,
+        vec!["Interact".to_string(), "Move".to_string()]
+    );
+
+    // Clear and rebind empty action.
+    assert!(map.clear_bindings("Interact"));
+    assert!(map.find_conflicts().is_empty());
+    assert!(map.rebind_primary("Interact", InputBinding::Key(KeyCode::F)));
+    assert_eq!(map.get_action("Interact").unwrap().bindings.len(), 1);
+    assert!(map.remove_action("Throttle"));
+    assert!(!map.remove_action("Throttle"));
+
+    // Display labels.
+    assert_eq!(InputMap::binding_display_label(&InputBinding::Key(KeyCode::Space)), "Space");
+    assert_eq!(
+        InputMap::binding_display_label(&InputBinding::Mouse(MouseButton::Right)),
+        "Mouse Right"
+    );
+    assert_eq!(
+        InputMap::binding_display_label(&InputBinding::GamepadButton {
+            gamepad: 0,
+            button: GamepadButton::South,
+        }),
+        "Pad0 South"
+    );
+    assert_eq!(
+        binding_display_label(&InputBinding::GamepadAxis {
+            gamepad: 1,
+            axis: GamepadAxis::LeftX,
+            direction: AxisDir::Negative,
+            deadzone: 0.2,
+        }),
+        "Pad1 LeftX-"
+    );
+
+    // RON disk round-trip.
+    let path = std::env::temp_dir().join(format!(
+        "aether_input_map_{}.input.ron",
+        uuid::Uuid::new_v4()
+    ));
+    map.save_ron(&path).expect("save input map");
+    let loaded = InputMap::load_ron(&path).expect("load input map");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(loaded, map);
 }

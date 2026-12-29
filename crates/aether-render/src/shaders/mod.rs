@@ -42,6 +42,10 @@ pub const VOLUMETRIC_FOG_WGSL: &str = include_str!("volumetric_fog.wgsl");
 pub const PARTICLES_SIM_WGSL: &str = include_str!("particles_sim.wgsl");
 /// Aether FX camera-facing soft radial HDR billboard particle render shader.
 pub const PARTICLES_RENDER_WGSL: &str = include_str!("particles_render.wgsl");
+/// Hardware-instanced procedural foliage PBR/G-Buffer/CSM and NavMesh debug overlay shader.
+pub const FOLIAGE_WGSL: &str = include_str!("foliage.wgsl");
+/// Post-tonemap screen-space Retained UI rounded-rect SDF and bitmap-font overlay shader.
+pub const UI_WGSL: &str = include_str!("ui.wgsl");
 
 const MATERIAL_GRAPH_BEGIN_MARKER: &str = "// @@AETHER_MATERIAL_GRAPH_BEGIN@@";
 const MATERIAL_GRAPH_END_MARKER: &str = "// @@AETHER_MATERIAL_GRAPH_END@@";
@@ -68,6 +72,8 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("volumetric_fog.wgsl", VOLUMETRIC_FOG_WGSL),
     ("particles_sim.wgsl", PARTICLES_SIM_WGSL),
     ("particles_render.wgsl", PARTICLES_RENDER_WGSL),
+    ("foliage.wgsl", FOLIAGE_WGSL),
+    ("ui.wgsl", UI_WGSL),
 ];
 
 /// Splices a compiled `aether-material` WGSL evaluation block into [`PBR_WGSL`].

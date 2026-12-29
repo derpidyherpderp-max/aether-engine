@@ -10,5 +10,6 @@ hecs.workspace = true
 rayon.workspace = true
 petgraph.workspace = true
 serde.workspace = true
+ron.workspace = true
 uuid.workspace = true
 parking_lot.workspace = true

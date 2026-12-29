@@ -1,0 +1,159 @@
+(
+    name: "PatrolGuard",
+    root: (1),
+    nodes: [
+        (
+            id: (1),
+            name: "Guard Root",
+            kind: Selector,
+            children: [
+                (2),
+                (7),
+                (12),
+            ],
+            editor_pos: (420.0, 40.0),
+        ),
+        (
+            id: (2),
+            name: "Alert Response",
+            kind: Sequence,
+            children: [
+                (3),
+                (4),
+                (5),
+                (6),
+            ],
+            editor_pos: (120.0, 170.0),
+        ),
+        (
+            id: (3),
+            name: "Is Alerted?",
+            kind: CheckBlackboard(
+                key: "alerted",
+                cmp: Eq,
+                value: Bool(true),
+            ),
+            children: [],
+            editor_pos: (20.0, 310.0),
+        ),
+        (
+            id: (4),
+            name: "Anim Run",
+            kind: SetAnimState(
+                state_name: "Run",
+            ),
+            children: [],
+            editor_pos: (120.0, 310.0),
+        ),
+        (
+            id: (5),
+            name: "Signal Alert",
+            kind: EmitSignal(
+                signal_name: "guard_alert",
+            ),
+            children: [],
+            editor_pos: (220.0, 310.0),
+        ),
+        (
+            id: (6),
+            name: "Chase Target",
+            kind: MoveToTarget(
+                target_key: "target_pos",
+                arrival_dist: 1.0,
+            ),
+            children: [],
+            editor_pos: (320.0, 310.0),
+        ),
+        (
+            id: (7),
+            name: "Investigate",
+            kind: Sequence,
+            children: [
+                (8),
+                (10),
+                (11),
+            ],
+            editor_pos: (450.0, 170.0),
+        ),
+        (
+            id: (8),
+            name: "Heard Noise?",
+            kind: ConditionGuard(
+                key: "heard_noise",
+                cmp: Eq,
+                value: Bool(true),
+            ),
+            children: [
+                (9),
+            ],
+            editor_pos: (420.0, 310.0),
+        ),
+        (
+            id: (9),
+            name: "Pause & Listen",
+            kind: Wait(
+                duration: 1.5,
+            ),
+            children: [],
+            editor_pos: (420.0, 440.0),
+        ),
+        (
+            id: (10),
+            name: "Anim LookAround",
+            kind: SetAnimState(
+                state_name: "LookAround",
+            ),
+            children: [],
+            editor_pos: (540.0, 310.0),
+        ),
+        (
+            id: (11),
+            name: "Clear Noise",
+            kind: SetBlackboard(
+                key: "heard_noise",
+                value: Bool(false),
+            ),
+            children: [],
+            editor_pos: (660.0, 310.0),
+        ),
+        (
+            id: (12),
+            name: "Patrol Loop",
+            kind: Sequence,
+            children: [
+                (13),
+                (14),
+                (15),
+            ],
+            editor_pos: (780.0, 170.0),
+        ),
+        (
+            id: (13),
+            name: "Anim Walk",
+            kind: SetAnimState(
+                state_name: "Walk",
+            ),
+            children: [],
+            editor_pos: (760.0, 310.0),
+        ),
+        (
+            id: (14),
+            name: "Walk Waypoints",
+            kind: PatrolWaypoints(
+                waypoints_key: "patrol_points",
+                loop_patrol: true,
+            ),
+            children: [],
+            editor_pos: (880.0, 310.0),
+        ),
+        (
+            id: (15),
+            name: "Idle Wait",
+            kind: Wait(
+                duration: 1.0,
+            ),
+            children: [],
+            editor_pos: (1000.0, 310.0),
+        ),
+    ],
+)

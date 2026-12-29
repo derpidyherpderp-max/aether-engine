@@ -20,10 +20,10 @@ pub use graph::{
 pub use ibl::{f32_to_f16, IblEnvironment, IBL_ENV_MIPS, IBL_ENV_SIZE, IBL_IRRADIANCE_SIZE};
 pub use shaders::{
     splice_material_graph_wgsl, validate_wgsl, ALL_SHADERS, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL,
-    CLUSTERED_LIGHTS_WGSL, DEFERRED_LIGHTING_WGSL, GBUFFER_WGSL, GPU_CULL_WGSL, GRID_WGSL,
-    HIZ_BUILD_WGSL, MESHLET_WGSL, PARTICLES_RENDER_WGSL, PARTICLES_SIM_WGSL, PBR_WGSL,
+    CLUSTERED_LIGHTS_WGSL, DEFERRED_LIGHTING_WGSL, FOLIAGE_WGSL, GBUFFER_WGSL, GPU_CULL_WGSL,
+    GRID_WGSL, HIZ_BUILD_WGSL, MESHLET_WGSL, PARTICLES_RENDER_WGSL, PARTICLES_SIM_WGSL, PBR_WGSL,
     PICKING_WGSL, SHADOW_WGSL, SKY_WGSL, SPRITE2D_WGSL, SSAO_WGSL, SSGI_SDFGI_WGSL, TONEMAP_WGSL,
-    VOLUMETRIC_FOG_WGSL,
+    UI_WGSL, VOLUMETRIC_FOG_WGSL,
 };
 pub use viewport::{
     RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportRenderer, OUTPUT_FORMAT,
@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn all_wgsl_shaders_and_material_graph_splices_validate_with_naga() {
-        assert_eq!(ALL_SHADERS.len(), 20);
+        assert_eq!(ALL_SHADERS.len(), 22);
         for &(name, src) in ALL_SHADERS {
             validate_wgsl(name, src)
                 .unwrap_or_else(|e| panic!("Shader {name} failed naga validation: {e}"));
@@ -1597,5 +1597,195 @@ mod tests {
                 "{path:?}: expected truly occluded sphere behind wall to be Hi-Z culled, got args={occluded_args:?}"
             );
         }
+    }
+
+    #[test]
+    fn m4_terrain_foliage_navmesh_and_ui_hud_render_cleanly() {
+        use std::collections::HashMap;
+
+        use aether_assets::{MeshData, Vertex3D};
+        use aether_terrain::{
+            build_terrain_mesh, default_foliage_palette, scatter_foliage, FoliageKind,
+            GpuFoliageInstance, TerrainAsset,
+        };
+        use aether_ui::{build_ui_draw_list, compute_layout, UiDocument, UiInteractionState};
+
+        let ctx = GpuContext::new_headless().expect("headless gpu context");
+        let (w, h) = (640u32, 360u32);
+        let mut renderer = ViewportRenderer::new_headless(&ctx, w, h).expect("viewport renderer");
+        let mut assets = AssetServer::new(PathBuf::from("."));
+
+        // 1. Register Highland Valley terrain as a dynamic mesh and reference it via dynamic://.
+        let terrain = TerrainAsset::preset_highland_valley();
+        let terrain_mesh = build_terrain_mesh(&terrain);
+        renderer.register_dynamic_mesh("dynamic://terrain", &terrain_mesh);
+
+        let mut scene = Scene::new("m4_world_test");
+        let terrain_entity = scene.spawn_entity("HighlandTerrain");
+        let _ = scene.world.insert_one(
+            terrain_entity,
+            MeshRenderer {
+                mesh: MeshSource::Asset("dynamic://terrain".to_string()),
+                material: MaterialData {
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    roughness: 0.88,
+                    metallic: 0.0,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+        spawn_sun(&mut scene);
+        scene.propagate_transforms();
+
+        // 2. Scatter procedural foliage and group by FoliageKind (keep a small clearing for the NavMesh pad).
+        let palette = default_foliage_palette();
+        let mut scattered = scatter_foliage(&terrain, &palette, &[], 1.0, 0xA374_E91D);
+        scattered.retain(|inst| (inst.position.x * inst.position.x + inst.position.z * inst.position.z) > 36.0);
+        let mut grouped: HashMap<FoliageKind, Vec<GpuFoliageInstance>> = HashMap::new();
+        for inst in &scattered {
+            let kind = palette[inst.species_index as usize].kind;
+            grouped.entry(kind).or_default().push(inst.to_gpu());
+        }
+        let foliage_batches: Vec<(FoliageKind, Vec<GpuFoliageInstance>)> =
+            grouped.into_iter().collect();
+        let expected_foliage: u32 = foliage_batches.iter().map(|(_, v)| v.len() as u32).sum();
+        assert!(expected_foliage > 0, "expected scattered foliage instances");
+
+        // 3. Build a terrain-conforming bright cyan NavMesh overlay over the center valley floor.
+        let cyan = [0.08, 0.88, 1.0, 0.65];
+        let nav_steps = 8u32;
+        let nav_half = 5.5f32;
+        let mut nav_verts = Vec::new();
+        let mut nav_indices = Vec::new();
+        for gz in 0..=nav_steps {
+            for gx in 0..=nav_steps {
+                let x = -nav_half + (gx as f32 / nav_steps as f32) * (nav_half * 2.0);
+                let z = -nav_half + (gz as f32 / nav_steps as f32) * (nav_half * 2.0);
+                nav_verts.push(Vertex3D {
+                    position: [x, terrain.sample_height(x, z) + 0.45, z],
+                    normal: [0.0, 1.0, 0.0],
+                    color: cyan,
+                    ..Default::default()
+                });
+            }
+        }
+        let stride = nav_steps + 1;
+        for gz in 0..nav_steps {
+            for gx in 0..nav_steps {
+                let i0 = gz * stride + gx;
+                let i1 = i0 + stride;
+                let i2 = i1 + 1;
+                let i3 = i0 + 1;
+                nav_indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+            }
+        }
+        let nav_mesh = MeshData::new(nav_verts, nav_indices);
+        renderer.set_navmesh_overlay(Some(&nav_mesh));
+
+        // 4. Build and upload the Retained UI HUD showcase draw list.
+        let hud_doc = UiDocument::preset_hud_showcase();
+        let hud_layout = compute_layout(&hud_doc, w as f32, h as f32);
+        let hud_draw_list = build_ui_draw_list(&hud_doc, &hud_layout, &UiInteractionState::default());
+        assert!(!hud_draw_list.quads.is_empty());
+        renderer.set_ui_draw_list(Some(&hud_draw_list));
+
+        let target_y = terrain.sample_height(0.0, 0.0) + 1.0;
+        let camera = ViewportCamera::from_look_at(
+            Vec3::new(0.0, target_y + 12.0, 22.0),
+            Vec3::new(0.0, target_y, 0.0),
+            Vec3::Y,
+            52.0,
+        );
+
+        for path in [RenderPath::ForwardPlus, RenderPath::Deferred] {
+            let base_opts = RenderOptions {
+                render_path: path,
+                show_grid: false,
+                show_navmesh: false,
+                show_ui_overlay: false,
+                enable_volumetric_fog: false,
+                enable_particles: false,
+                elapsed_time: 0.5,
+                ..Default::default()
+            };
+
+            // Verify instanced foliage visibly changes the rendered frame.
+            renderer.set_foliage_batches(&[]);
+            let _ = renderer.render_scene(&scene, &mut assets, &camera, &base_opts);
+            let terrain_only_rgba = renderer.readback_rgba().expect("terrain-only readback");
+
+            renderer.set_foliage_batches(&foliage_batches);
+            let base_stats = renderer.render_scene(&scene, &mut assets, &camera, &base_opts);
+            assert_eq!(base_stats.foliage_instances, expected_foliage);
+            assert!(base_stats.foliage_instances > 0);
+            assert_eq!(base_stats.dynamic_meshes, 1);
+            assert_eq!(base_stats.ui_quads, 0);
+            let base_rgba = renderer.readback_rgba().expect("base readback");
+            assert!(
+                image_mean_abs_diff(&terrain_only_rgba, &base_rgba) > 1.0,
+                "{path:?}: expected instanced foliage to visibly alter rendered frame"
+            );
+
+            // Toggle NavMesh overlay ON -> expect visible cyan delta in center viewport.
+            let nav_opts = RenderOptions {
+                show_navmesh: true,
+                ..base_opts.clone()
+            };
+            let nav_stats = renderer.render_scene(&scene, &mut assets, &camera, &nav_opts);
+            assert!(nav_stats.draw_calls > base_stats.draw_calls);
+            let nav_rgba = renderer.readback_rgba().expect("navmesh readback");
+            let base_center = avg_region(&base_rgba, w, w / 2 - 40, h / 2 - 30, w / 2 + 40, h / 2 + 30);
+            let nav_center = avg_region(&nav_rgba, w, w / 2 - 40, h / 2 - 30, w / 2 + 40, h / 2 + 30);
+            assert!(
+                color_dist(base_center, nav_center) > 12.0,
+                "{path:?}: expected visible cyan NavMesh overlay delta, base={base_center:?}, nav={nav_center:?}"
+            );
+            assert!(
+                nav_center[2] > base_center[2] + 10.0 && nav_center[1] > base_center[1] + 5.0,
+                "{path:?}: expected cyan shift from NavMesh overlay, base={base_center:?}, nav={nav_center:?}"
+            );
+
+            // Toggle UI HUD overlay ON -> expect visible delta in top-left and bottom-center.
+            let ui_opts = RenderOptions {
+                show_navmesh: true,
+                show_ui_overlay: true,
+                ..base_opts
+            };
+            let ui_stats = renderer.render_scene(&scene, &mut assets, &camera, &ui_opts);
+            assert_eq!(ui_stats.ui_quads, hud_draw_list.quads.len() as u32);
+            assert!(ui_stats.ui_quads > 0);
+            let ui_rgba = renderer.readback_rgba().expect("ui readback");
+
+            let nav_tl = avg_region(&nav_rgba, w, 12, 12, 140, 72);
+            let ui_tl = avg_region(&ui_rgba, w, 12, 12, 140, 72);
+            assert!(
+                color_dist(nav_tl, ui_tl) > 10.0,
+                "{path:?}: expected visible top-left HUD card delta, nav={nav_tl:?}, ui={ui_tl:?}"
+            );
+
+            let nav_bc = avg_region(&nav_rgba, w, w / 2 - 90, h - 55, w / 2 + 90, h - 10);
+            let ui_bc = avg_region(&ui_rgba, w, w / 2 - 90, h - 55, w / 2 + 90, h - 10);
+            assert!(
+                color_dist(nav_bc, ui_bc) > 10.0,
+                "{path:?}: expected visible bottom-center HUD hotbar delta, nav={nav_bc:?}, ui={ui_bc:?}"
+            );
+        }
+
+        // Removing dynamic mesh clears dynamic_meshes counter cleanly.
+        renderer.remove_dynamic_mesh("dynamic://terrain");
+        let after_remove = renderer.render_scene(
+            &scene,
+            &mut assets,
+            &camera,
+            &RenderOptions {
+                show_grid: false,
+                show_ui_overlay: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_remove.dynamic_meshes, 0);
     }
 }

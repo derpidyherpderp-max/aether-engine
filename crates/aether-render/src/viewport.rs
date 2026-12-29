@@ -23,6 +23,8 @@ use aether_scene::{
     MeshSource, ParticleEmitterComponent, PrimitiveKind, ResolvedPostProcess, Scene, SkinnedMesh,
     Sprite2D, Tilemap2D,
 };
+use aether_terrain::{build_foliage_species_mesh, FoliageKind, GpuFoliageInstance};
+use aether_ui::{generate_bitmap_font_atlas, GpuUiQuad, UiDrawList};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
@@ -42,10 +44,10 @@ use crate::m3_gpu::{
 };
 use crate::shaders::{
     splice_material_graph_wgsl, validate_wgsl, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL,
-    CLUSTERED_LIGHTS_WGSL, DEFERRED_LIGHTING_WGSL, GBUFFER_WGSL, GPU_CULL_WGSL, GRID_WGSL,
-    HIZ_BUILD_WGSL, MESHLET_WGSL, PARTICLES_RENDER_WGSL, PARTICLES_SIM_WGSL, PBR_WGSL,
+    CLUSTERED_LIGHTS_WGSL, DEFERRED_LIGHTING_WGSL, FOLIAGE_WGSL, GBUFFER_WGSL, GPU_CULL_WGSL,
+    GRID_WGSL, HIZ_BUILD_WGSL, MESHLET_WGSL, PARTICLES_RENDER_WGSL, PARTICLES_SIM_WGSL, PBR_WGSL,
     PICKING_WGSL, SHADOW_WGSL, SKY_WGSL, SPRITE2D_WGSL, SSAO_WGSL, SSGI_SDFGI_WGSL, TONEMAP_WGSL,
-    VOLUMETRIC_FOG_WGSL,
+    UI_WGSL, VOLUMETRIC_FOG_WGSL,
 };
 
 /// Render target format exposed by [`ViewportRenderer`] (`Rgba8UnormSrgb`).
@@ -138,6 +140,8 @@ pub struct RenderOptions {
     pub enable_gpu_culling: bool,
     pub post_process: ResolvedPostProcess,
     pub delta_time: f32,
+    pub show_navmesh: bool,
+    pub show_ui_overlay: bool,
 }
 
 impl Default for RenderOptions {
@@ -164,6 +168,8 @@ impl Default for RenderOptions {
             enable_gpu_culling: true,
             post_process: ResolvedPostProcess::default(),
             delta_time: 1.0 / 60.0,
+            show_navmesh: false,
+            show_ui_overlay: true,
         }
     }
 }
@@ -187,6 +193,9 @@ pub struct RenderStats {
     pub active_light_clusters: u32,
     pub logical_transient_resources: u32,
     pub aliased_transient_slots: u32,
+    pub foliage_instances: u32,
+    pub dynamic_meshes: u32,
+    pub ui_quads: u32,
 }
 
 #[repr(C)]
@@ -320,6 +329,18 @@ struct GpuMesh {
 struct CachedAssetMesh {
     cpu: Arc<MeshData>,
     gpu: GpuMesh,
+}
+
+struct CachedDynamicMesh {
+    cpu: MeshData,
+    gpu: GpuMesh,
+}
+
+struct FoliageGpuBatch {
+    kind: FoliageKind,
+    instance_buffer: wgpu::Buffer,
+    capacity: usize,
+    instance_count: u32,
 }
 
 struct CachedRiggedModel {
@@ -472,8 +493,11 @@ pub struct ViewportRenderer {
     // Samplers & fallback buffers/textures
     linear_sampler: wgpu::Sampler,
     clamp_sampler: wgpu::Sampler,
+    nearest_sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
     white_texture: GpuTexture,
+    _font_atlas_texture: wgpu::Texture,
+    font_atlas_view: wgpu::TextureView,
     fallback_skin_buffer: wgpu::Buffer,
     fallback_skin_capacity: u32,
 
@@ -498,6 +522,11 @@ pub struct ViewportRenderer {
     bone_capacity: usize,
     sprite_buffer: wgpu::Buffer,
     sprite_capacity: usize,
+    ui_params_buffer: wgpu::Buffer,
+    ui_quad_buffer: wgpu::Buffer,
+    ui_quad_capacity: usize,
+    ui_quad_count: u32,
+    ui_viewport: [f32; 2],
 
     // Bind group layouts & bind groups
     texture_bgl: wgpu::BindGroupLayout,
@@ -517,6 +546,7 @@ pub struct ViewportRenderer {
     tonemap_bgl: wgpu::BindGroupLayout,
     particles_sim_bgl: wgpu::BindGroupLayout,
     particles_render_bgl: wgpu::BindGroupLayout,
+    ui_bgl: wgpu::BindGroupLayout,
     camera_bg: wgpu::BindGroup,
     shadow_cascade_bg: wgpu::BindGroup,
     sprite_frame_bg: wgpu::BindGroup,
@@ -534,6 +564,7 @@ pub struct ViewportRenderer {
     bloom_h_bg: wgpu::BindGroup,
     bloom_v_bg: wgpu::BindGroup,
     tonemap_bg: wgpu::BindGroup,
+    ui_bg: wgpu::BindGroup,
 
     // Shared pipeline layout for dynamic material graphs
     pbr_pl: wgpu::PipelineLayout,
@@ -562,6 +593,11 @@ pub struct ViewportRenderer {
     particles_sim_pipeline: wgpu::ComputePipeline,
     particles_additive_pipeline: wgpu::RenderPipeline,
     particles_alpha_pipeline: wgpu::RenderPipeline,
+    foliage_shadow_pipeline: wgpu::RenderPipeline,
+    foliage_lit_pipeline: wgpu::RenderPipeline,
+    foliage_gbuffer_pipeline: wgpu::RenderPipeline,
+    navmesh_overlay_pipeline: wgpu::RenderPipeline,
+    ui_pipeline: wgpu::RenderPipeline,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
     tonemap_pipeline: wgpu::RenderPipeline,
@@ -572,6 +608,10 @@ pub struct ViewportRenderer {
     primitive_cpu_meshes: HashMap<PrimitiveKind, MeshData>,
     primitive_meshes: HashMap<PrimitiveKind, GpuMesh>,
     asset_meshes: HashMap<String, CachedAssetMesh>,
+    dynamic_meshes: HashMap<String, CachedDynamicMesh>,
+    navmesh_overlay: Option<GpuMesh>,
+    foliage_species_meshes: HashMap<FoliageKind, GpuMesh>,
+    foliage_batches: Vec<FoliageGpuBatch>,
     rigged_models: HashMap<String, CachedRiggedModel>,
     meshlet_meshes: HashMap<MeshKey, GpuMeshletMesh>,
     asset_textures: HashMap<String, CachedAssetTexture>,
@@ -2368,6 +2408,185 @@ impl ViewportRenderer {
             "aether particles alpha pipeline",
         );
 
+        // M4: Bitmap font atlas, Retained UI overlay pipeline, foliage instancing, and NavMesh overlay
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("aether nearest clamp sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let (font_atlas_texture, font_atlas_view) = upload_font_atlas(&device, &queue);
+        let ui_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aether ui bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(16),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let ui_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("aether ui params uniform"),
+            contents: bytemuck::cast_slice(&[
+                width.max(1) as f32,
+                height.max(1) as f32,
+                1.0 / width.max(1) as f32,
+                1.0 / height.max(1) as f32,
+            ]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let ui_quad_capacity = 256usize;
+        let ui_quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether ui quad storage"),
+            size: (ui_quad_capacity * std::mem::size_of::<GpuUiQuad>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ui_bg = create_ui_bind_group(
+            &device,
+            &ui_bgl,
+            &ui_params_buffer,
+            &ui_quad_buffer,
+            &font_atlas_view,
+            &nearest_sampler,
+        );
+
+        let foliage_shader = create_shader(&device, "foliage.wgsl", FOLIAGE_WGSL);
+        let ui_shader = create_shader(&device, "ui.wgsl", UI_WGSL);
+
+        let foliage_vert_attrs = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x4,
+            3 => Float32x2,
+            4 => Float32x4,
+        ];
+        let foliage_inst_attrs = wgpu::vertex_attr_array![
+            5 => Float32x4,
+            6 => Float32x4,
+            7 => Float32x4,
+            8 => Float32x4,
+        ];
+        let foliage_vertex_layout = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex3D>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &foliage_vert_attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuFoliageInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &foliage_inst_attrs,
+            }),
+        ];
+        let foliage_pos_attrs = [wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        }];
+        let foliage_shadow_layout = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex3D>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &foliage_pos_attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuFoliageInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &foliage_inst_attrs,
+            }),
+        ];
+        let navmesh_vertex_layout = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &foliage_vert_attrs,
+        })];
+
+        let foliage_shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether foliage shadow pl"),
+            bind_group_layouts: &[Some(&camera_bgl), Some(&shadow_cascade_bgl)],
+            immediate_size: 0,
+        });
+        let foliage_shadow_pipeline = create_foliage_shadow_pipeline(
+            &device,
+            &foliage_shadow_pl,
+            &foliage_shader,
+            &foliage_shadow_layout,
+        );
+        let foliage_lit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether foliage lit pl"),
+            bind_group_layouts: &[Some(&pbr_frame_bgl)],
+            immediate_size: 0,
+        });
+        let foliage_lit_pipeline = create_foliage_lit_pipeline(
+            &device,
+            &foliage_lit_pl,
+            &foliage_shader,
+            &foliage_vertex_layout,
+        );
+        let foliage_gbuffer_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether foliage gbuffer pl"),
+            bind_group_layouts: &[Some(&camera_bgl)],
+            immediate_size: 0,
+        });
+        let foliage_gbuffer_pipeline = create_gbuffer_pipeline(
+            &device,
+            &foliage_gbuffer_pl,
+            &foliage_shader,
+            "fs_gbuffer",
+            &foliage_vertex_layout,
+            false,
+            "aether foliage gbuffer pipeline",
+        );
+        let navmesh_overlay_pipeline = create_navmesh_overlay_pipeline(
+            &device,
+            &foliage_gbuffer_pl,
+            &foliage_shader,
+            &navmesh_vertex_layout,
+        );
+        let ui_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aether ui pl"),
+            bind_group_layouts: &[Some(&ui_bgl)],
+            immediate_size: 0,
+        });
+        let ui_pipeline = create_ui_pipeline(&device, &ui_pl, &ui_shader);
+
         // Pre-upload all 7 built-in procedural primitives (keeping CPU copies for lazy meshletization)
         let mut primitive_cpu_meshes = HashMap::new();
         let mut primitive_meshes = HashMap::new();
@@ -2429,8 +2648,11 @@ impl ViewportRenderer {
             _ibl: ibl,
             linear_sampler,
             clamp_sampler,
+            nearest_sampler,
             shadow_sampler,
             white_texture,
+            _font_atlas_texture: font_atlas_texture,
+            font_atlas_view,
             fallback_skin_buffer,
             fallback_skin_capacity,
             camera_buffer,
@@ -2453,6 +2675,11 @@ impl ViewportRenderer {
             bone_capacity,
             sprite_buffer,
             sprite_capacity,
+            ui_params_buffer,
+            ui_quad_buffer,
+            ui_quad_capacity,
+            ui_quad_count: 0,
+            ui_viewport: [width as f32, height as f32],
             texture_bgl,
             object_bgl,
             bone_bgl,
@@ -2470,6 +2697,7 @@ impl ViewportRenderer {
             tonemap_bgl,
             particles_sim_bgl,
             particles_render_bgl,
+            ui_bgl,
             camera_bg,
             shadow_cascade_bg,
             sprite_frame_bg,
@@ -2487,6 +2715,7 @@ impl ViewportRenderer {
             bloom_h_bg,
             bloom_v_bg,
             tonemap_bg,
+            ui_bg,
             pbr_pl,
             shadow_pipeline,
             cluster_lights_pipeline,
@@ -2511,6 +2740,11 @@ impl ViewportRenderer {
             particles_sim_pipeline,
             particles_additive_pipeline,
             particles_alpha_pipeline,
+            foliage_shadow_pipeline,
+            foliage_lit_pipeline,
+            foliage_gbuffer_pipeline,
+            navmesh_overlay_pipeline,
+            ui_pipeline,
             bloom_extract_pipeline,
             bloom_blur_pipeline,
             tonemap_pipeline,
@@ -2519,6 +2753,10 @@ impl ViewportRenderer {
             primitive_cpu_meshes,
             primitive_meshes,
             asset_meshes: HashMap::new(),
+            dynamic_meshes: HashMap::new(),
+            navmesh_overlay: None,
+            foliage_species_meshes: HashMap::new(),
+            foliage_batches: Vec::new(),
             rigged_models: HashMap::new(),
             meshlet_meshes: HashMap::new(),
             asset_textures: HashMap::new(),
@@ -2550,6 +2788,202 @@ impl ViewportRenderer {
     pub fn register_fx_system(&mut self, key: &str, asset: &FxSystemAsset) {
         self.fx_systems.insert(key.to_string(), asset.clone());
         self.failed_fx_paths.remove(key);
+    }
+
+    /// Uploads or replaces a procedural/sculpted GPU mesh under `key` (e.g. `"dynamic://terrain"`).
+    ///
+    /// Entities referencing either `key`, `dynamic://<key>`, or the stripped suffix via
+    /// `MeshSource::Asset(...)` resolve directly to this GPU mesh without hitting `AssetServer`.
+    pub fn register_dynamic_mesh(&mut self, key: &str, mesh: &MeshData) {
+        self.meshlet_meshes.remove(&MeshKey::Asset(key.to_string()));
+        if let Some(stripped) = key.strip_prefix("dynamic://") {
+            self.meshlet_meshes
+                .remove(&MeshKey::Asset(stripped.to_string()));
+        } else {
+            self.meshlet_meshes
+                .remove(&MeshKey::Asset(format!("dynamic://{key}")));
+        }
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            self.dynamic_meshes.remove(key);
+            return;
+        }
+        let gpu = upload_gpu_mesh(&self.device, mesh, key);
+        self.dynamic_meshes.insert(
+            key.to_string(),
+            CachedDynamicMesh {
+                cpu: mesh.clone(),
+                gpu,
+            },
+        );
+    }
+
+    /// Removes a previously registered dynamic mesh and any cached meshlets associated with `key`.
+    pub fn remove_dynamic_mesh(&mut self, key: &str) {
+        self.dynamic_meshes.remove(key);
+        self.meshlet_meshes.remove(&MeshKey::Asset(key.to_string()));
+        if let Some(stripped) = key.strip_prefix("dynamic://") {
+            self.dynamic_meshes.remove(stripped);
+            self.meshlet_meshes
+                .remove(&MeshKey::Asset(stripped.to_string()));
+        } else {
+            let prefixed = format!("dynamic://{key}");
+            self.dynamic_meshes.remove(&prefixed);
+            self.meshlet_meshes.remove(&MeshKey::Asset(prefixed));
+        }
+    }
+
+    /// Sets or clears the optional alpha-blended NavMesh debug overlay mesh.
+    pub fn set_navmesh_overlay(&mut self, mesh: Option<&MeshData>) {
+        self.navmesh_overlay = mesh
+            .filter(|m| !m.vertices.is_empty() && !m.indices.is_empty())
+            .map(|m| upload_gpu_mesh(&self.device, m, "navmesh overlay"));
+    }
+
+    /// Uploads hardware-instanced procedural foliage batches grouped by [`FoliageKind`].
+    ///
+    /// Species meshes are generated lazily via [`build_foliage_species_mesh`] and cached.
+    pub fn set_foliage_batches(&mut self, batches: &[(FoliageKind, Vec<GpuFoliageInstance>)]) {
+        let mut old_batches = std::mem::take(&mut self.foliage_batches);
+        let inst_stride = std::mem::size_of::<GpuFoliageInstance>();
+
+        for (kind, instances) in batches {
+            if instances.is_empty() {
+                continue;
+            }
+            if !self.foliage_species_meshes.contains_key(kind) {
+                let cpu = build_foliage_species_mesh(*kind);
+                let gpu = upload_gpu_mesh(&self.device, &cpu, &format!("foliage::{kind:?}"));
+                self.foliage_species_meshes.insert(*kind, gpu);
+            }
+
+            let reusable_idx = old_batches
+                .iter()
+                .position(|b| b.capacity >= instances.len());
+            let (instance_buffer, capacity) = if let Some(idx) = reusable_idx {
+                let reused = old_batches.swap_remove(idx);
+                (reused.instance_buffer, reused.capacity)
+            } else {
+                let cap = instances.len().next_power_of_two().max(16);
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("aether foliage instance buffer"),
+                    size: (cap * inst_stride) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (buf, cap)
+            };
+
+            self.queue
+                .write_buffer(&instance_buffer, 0, bytemuck::cast_slice(instances));
+            self.foliage_batches.push(FoliageGpuBatch {
+                kind: *kind,
+                instance_buffer,
+                capacity,
+                instance_count: instances.len() as u32,
+            });
+        }
+    }
+
+    /// Uploads or clears the post-tonemap Retained UI quad draw list.
+    pub fn set_ui_draw_list(&mut self, draw_list: Option<&UiDrawList>) {
+        let Some(draw_list) = draw_list else {
+            self.ui_quad_count = 0;
+            return;
+        };
+        self.ui_viewport = draw_list.viewport;
+        if draw_list.quads.is_empty() {
+            self.ui_quad_count = 0;
+            return;
+        }
+        self.ensure_ui_quad_capacity(draw_list.quads.len());
+        self.queue.write_buffer(
+            &self.ui_quad_buffer,
+            0,
+            bytemuck::cast_slice(&draw_list.quads),
+        );
+        self.ui_quad_count = draw_list.quads.len() as u32;
+    }
+
+    fn ensure_ui_quad_capacity(&mut self, needed: usize) {
+        if needed <= self.ui_quad_capacity {
+            return;
+        }
+        let next_cap = needed.next_power_of_two().max(self.ui_quad_capacity * 2);
+        self.ui_quad_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aether ui quad storage"),
+            size: (next_cap * std::mem::size_of::<GpuUiQuad>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.ui_bg = create_ui_bind_group(
+            &self.device,
+            &self.ui_bgl,
+            &self.ui_params_buffer,
+            &self.ui_quad_buffer,
+            &self.font_atlas_view,
+            &self.nearest_sampler,
+        );
+        self.ui_quad_capacity = next_cap;
+    }
+
+    fn encode_foliage_shadow_draws(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        cascade_offset: u32,
+        stats: &mut RenderStats,
+    ) {
+        pass.set_pipeline(&self.foliage_shadow_pipeline);
+        pass.set_bind_group(0, &self.camera_bg, &[]);
+        pass.set_bind_group(1, &self.shadow_cascade_bg, &[cascade_offset]);
+        for batch in &self.foliage_batches {
+            let Some(mesh) = self.foliage_species_meshes.get(&batch.kind) else {
+                continue;
+            };
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.instance_count);
+            stats.draw_calls += 1;
+        }
+    }
+
+    fn encode_foliage_draws(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        gbuffer: bool,
+        stats: &mut RenderStats,
+    ) {
+        if gbuffer {
+            pass.set_pipeline(&self.foliage_gbuffer_pipeline);
+            pass.set_bind_group(0, &self.camera_bg, &[]);
+        } else {
+            pass.set_pipeline(&self.foliage_lit_pipeline);
+            pass.set_bind_group(0, &self.pbr_frame_bg, &[]);
+        }
+        for batch in &self.foliage_batches {
+            let Some(mesh) = self.foliage_species_meshes.get(&batch.kind) else {
+                continue;
+            };
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.instance_count);
+            stats.draw_calls += 1;
+            stats.triangles += (mesh.index_count / 3) * batch.instance_count;
+        }
+    }
+
+    fn encode_navmesh_overlay(&self, pass: &mut wgpu::RenderPass<'_>, stats: &mut RenderStats) {
+        let Some(nav) = &self.navmesh_overlay else {
+            return;
+        };
+        pass.set_pipeline(&self.navmesh_overlay_pipeline);
+        pass.set_bind_group(0, &self.camera_bg, &[]);
+        pass.set_vertex_buffer(0, nav.vertex_buffer.slice(..));
+        pass.set_index_buffer(nav.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..nav.index_count, 0, 0..1);
+        stats.draw_calls += 1;
+        stats.triangles += nav.index_count / 3;
     }
 
     /// Compiles, validates with `naga`, and caches a dynamic [`MaterialGraph`] PBR pipeline under `key`.
@@ -3357,11 +3791,25 @@ impl ViewportRenderer {
 
         let gpu_mesh_count = self.primitive_meshes.len()
             + self.asset_meshes.len()
+            + self.dynamic_meshes.len()
             + self
                 .rigged_models
                 .values()
                 .map(|r| r.parts.len())
                 .sum::<usize>();
+        let foliage_instances: u32 = if opts.mode_2d {
+            0
+        } else {
+            self.foliage_batches
+                .iter()
+                .map(|b| b.instance_count)
+                .sum()
+        };
+        let ui_quads = if opts.show_ui_overlay {
+            self.ui_quad_count
+        } else {
+            0
+        };
 
         let mut stats = RenderStats {
             draw_calls: 0,
@@ -3380,6 +3828,9 @@ impl ViewportRenderer {
             active_light_clusters,
             logical_transient_resources: aliasing_plan.logical_count as u32,
             aliased_transient_slots: aliasing_plan.physical_slot_count as u32,
+            foliage_instances,
+            dynamic_meshes: self.dynamic_meshes.len() as u32,
+            ui_quads,
         };
 
         let mut encoder = self
@@ -3477,6 +3928,9 @@ impl ViewportRenderer {
                         pass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
                         stats.draw_calls += 1;
                     }
+                }
+                if !self.foliage_batches.is_empty() {
+                    self.encode_foliage_shadow_draws(&mut pass, cascade_offset, &mut stats);
                 }
             }
         }
@@ -3587,6 +4041,10 @@ impl ViewportRenderer {
                 }
             }
 
+            if !opts.mode_2d && !self.foliage_batches.is_empty() {
+                self.encode_foliage_draws(&mut pass, false, &mut stats);
+            }
+
             // Aether FX HDR particle billboards (depth-tested, no depth write).
             if do_particles && !particle_keys.is_empty() {
                 self.encode_particle_draws(&mut pass, &particle_keys, &mut stats);
@@ -3599,6 +4057,10 @@ impl ViewportRenderer {
                 pass.set_bind_group(0, &self.camera_bg, &[]);
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
+            }
+
+            if !opts.mode_2d && opts.show_navmesh {
+                self.encode_navmesh_overlay(&mut pass, &mut stats);
             }
 
             // Instanced Sprite2D & auto-tiled Tilemap2D pass.
@@ -3724,6 +4186,10 @@ impl ViewportRenderer {
                         stats.triangles += batch.triangles;
                     }
                 }
+
+                if !self.foliage_batches.is_empty() {
+                    self.encode_foliage_draws(&mut pass, true, &mut stats);
+                }
             }
 
             // 3b. Sky + Fullscreen Deferred Lighting pass (no depth attachment so depth_tex can be read).
@@ -3832,6 +4298,10 @@ impl ViewportRenderer {
                     pass.set_bind_group(0, &self.camera_bg, &[]);
                     pass.draw(0..3, 0..1);
                     stats.draw_calls += 1;
+                }
+
+                if opts.show_navmesh {
+                    self.encode_navmesh_overlay(&mut pass, &mut stats);
                 }
 
                 if !sprite_batches.is_empty() {
@@ -4011,6 +4481,42 @@ impl ViewportRenderer {
             pass.set_pipeline(&self.tonemap_pipeline);
             pass.set_bind_group(0, &self.tonemap_bg, &[]);
             pass.draw(0..3, 0..1);
+        }
+
+        // 8b. Post-tonemap Retained UI screen-space overlay pass (sRGB-aware alpha blending).
+        if opts.show_ui_overlay && self.ui_quad_count > 0 {
+            let ui_vp = if self.ui_viewport[0] > 0.0 && self.ui_viewport[1] > 0.0 {
+                self.ui_viewport
+            } else {
+                [self.width.max(1) as f32, self.height.max(1) as f32]
+            };
+            let ui_params = [ui_vp[0], ui_vp[1], 1.0 / ui_vp[0], 1.0 / ui_vp[1]];
+            self.queue.write_buffer(
+                &self.ui_params_buffer,
+                0,
+                bytemuck::bytes_of(&ui_params),
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aether ui overlay pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.output_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ui_pipeline);
+            pass.set_bind_group(0, &self.ui_bg, &[]);
+            pass.draw(0..6, 0..self.ui_quad_count);
+            stats.draw_calls += 1;
+            stats.triangles += self.ui_quad_count * 2;
         }
 
         // 9. Update 5-mip Hi-Z pyramid from scene depth for the next frame's occlusion culling.
@@ -4493,7 +4999,19 @@ impl ViewportRenderer {
                             (MeshKey::Primitive(*kind), ic, vc, false, min_b, max_b)
                         }
                         MeshSource::Asset(path) => {
-                            if let Some((ic, vc, skin)) = self.ensure_asset_mesh(path, assets) {
+                            if let Some(dyn_key) = resolve_dynamic_key(&self.dynamic_meshes, path) {
+                                let entry = &self.dynamic_meshes[dyn_key];
+                                (
+                                    MeshKey::Asset(dyn_key.to_string()),
+                                    entry.gpu.index_count,
+                                    entry.gpu.vertex_count,
+                                    entry.gpu.skin_buffer.is_some(),
+                                    entry.cpu.aabb.min,
+                                    entry.cpu.aabb.max,
+                                )
+                            } else if let Some((ic, vc, skin)) =
+                                self.ensure_asset_mesh(path, assets)
+                            {
                                 let (min_b, max_b) = self
                                     .asset_meshes
                                     .get(path)
@@ -4686,6 +5204,10 @@ impl ViewportRenderer {
         path: &str,
         assets: &mut AssetServer,
     ) -> Option<(u32, u32, bool)> {
+        if let Some(dyn_key) = resolve_dynamic_key(&self.dynamic_meshes, path) {
+            let gpu = &self.dynamic_meshes[dyn_key].gpu;
+            return Some((gpu.index_count, gpu.vertex_count, gpu.skin_buffer.is_some()));
+        }
         let cpu = match assets.load_mesh(path) {
             Ok(m) => {
                 self.failed_mesh_paths.remove(path);
@@ -4822,7 +5344,9 @@ impl ViewportRenderer {
     fn resolve_gpu_mesh(&self, key: &MeshKey) -> Option<&GpuMesh> {
         match key {
             MeshKey::Primitive(kind) => self.primitive_meshes.get(kind),
-            MeshKey::Asset(path) => self.asset_meshes.get(path).map(|c| &c.gpu),
+            MeshKey::Asset(path) => resolve_dynamic_key(&self.dynamic_meshes, path)
+                .map(|k| &self.dynamic_meshes[k].gpu)
+                .or_else(|| self.asset_meshes.get(path).map(|c| &c.gpu)),
             MeshKey::RiggedPart { path, part_index } => self
                 .rigged_models
                 .get(path)
@@ -4947,7 +5471,9 @@ impl ViewportRenderer {
         }
         let cpu_src: Option<MeshData> = match key {
             MeshKey::Primitive(kind) => self.primitive_cpu_meshes.get(kind).cloned(),
-            MeshKey::Asset(path) => self.asset_meshes.get(path).map(|e| (*e.cpu).clone()),
+            MeshKey::Asset(path) => resolve_dynamic_key(&self.dynamic_meshes, path)
+                .map(|k| self.dynamic_meshes[k].cpu.clone())
+                .or_else(|| self.asset_meshes.get(path).map(|e| (*e.cpu).clone())),
             MeshKey::RiggedPart { path, part_index } => self
                 .rigged_models
                 .get(path)
@@ -6359,6 +6885,260 @@ fn read_u32_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<u32, 
     };
     buffer.unmap();
     Ok(val)
+}
+
+fn resolve_dynamic_key<'a>(
+    map: &'a HashMap<String, CachedDynamicMesh>,
+    path: &str,
+) -> Option<&'a str> {
+    if let Some((k, _)) = map.get_key_value(path) {
+        return Some(k.as_str());
+    }
+    if let Some(stripped) = path.strip_prefix("dynamic://") {
+        if let Some((k, _)) = map.get_key_value(stripped) {
+            return Some(k.as_str());
+        }
+    } else {
+        let prefixed = format!("dynamic://{path}");
+        if let Some((k, _)) = map.get_key_value(&prefixed) {
+            return Some(k.as_str());
+        }
+    }
+    None
+}
+
+fn upload_font_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView) {
+    let (width, height, rgba) = generate_bitmap_font_atlas();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("aether ui bitmap font atlas"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn create_ui_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    params_buffer: &wgpu::Buffer,
+    quad_buffer: &wgpu::Buffer,
+    font_view: &wgpu::TextureView,
+    nearest_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aether ui bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: quad_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(font_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(nearest_sampler),
+            },
+        ],
+    })
+}
+
+fn create_foliage_shadow_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vertex_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("aether foliage shadow csm pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_shadow"),
+            compilation_options: Default::default(),
+            buffers: vertex_buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_foliage_lit_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vertex_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("aether foliage forward+ lit pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: vertex_buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: HDR_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_navmesh_overlay_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vertex_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("aether navmesh overlay pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_navmesh"),
+            compilation_options: Default::default(),
+            buffers: vertex_buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_navmesh"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: HDR_FORMAT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_ui_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("aether ui overlay pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: OUTPUT_FORMAT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 #[allow(dead_code)]

@@ -12,6 +12,8 @@ aether-material.workspace = true
 aether-animation.workspace = true
 aether-meshlet.workspace = true
 aether-fx.workspace = true
+aether-terrain = { workspace = true }
+aether-ui = { workspace = true }
 hecs.workspace = true
 wgpu.workspace = true
 naga.workspace = true

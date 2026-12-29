@@ -11,8 +11,8 @@ pub use runner::{
     RunnerConfig,
 };
 pub use showcase::{
-    build_demo_2d_scene, build_demo_3d_scene, build_gold_crate_variant_prefab,
-    build_physics_crate_prefab, demo_beacon_2d_rhai, demo_orbit_light_rhai, write_showcase_assets,
-    ShowcaseAssetPaths,
+    build_carved_highland_valley, build_demo_2d_scene, build_demo_3d_scene, build_demo_world_scene,
+    build_gold_crate_variant_prefab, build_physics_crate_prefab, demo_beacon_2d_rhai,
+    demo_orbit_light_rhai, write_showcase_assets, ShowcaseAssetPaths,
 };
 pub use window::run_windowed;

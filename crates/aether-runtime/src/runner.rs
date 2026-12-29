@@ -4,13 +4,20 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use aether_ai::{
+    bake_navmesh, tick_behavior_tree, tick_fsm, BbValue, BehaviorTreeAsset, Blackboard, BtCommand,
+    BtInstance, CrowdAgentId, CrowdAgentState, CrowdManager, FsmAsset, FsmInstance, NavBuildConfig,
+    NavMesh,
+};
 use aether_animation::{
     AnimStateMachine, AnimationClip, KeyframeValue, SequenceAsset, SequencePlayer, TrackProperty,
 };
-use aether_assets::AssetServer;
+use aether_assets::{AssetServer, MeshData};
 use aether_audio::{AudioBus, AudioEngine, SoundInstanceId};
 use aether_core::hecs::Entity;
-use aether_core::{ConsoleLogBuffer, EngineTime, EntityGuid, InputState, SignalBus, SignalPayload};
+use aether_core::{
+    ConsoleLogBuffer, EngineTime, EntityGuid, InputMap, InputState, SignalBus, SignalPayload,
+};
 use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
@@ -20,17 +27,24 @@ use aether_render::{
 };
 use aether_scene::{
     load_scene_ron, resolve_post_process, Active, AudioListenerTag, AudioSourceDesc,
-    BlueprintRef, CameraComponent, CameraProjection, GlobalTransform, LightComponent,
-    MeshRenderer, ParticleEmitterComponent, ResolvedCameraPose, ResolvedPostProcess,
-    RhaiScriptRef, Scene, SequencePlayerRef, SkinnedMesh, Sprite2D, Tilemap2D, Transform,
-    VirtualCameraBrain,
+    BehaviorTreeRef, BlueprintRef, CameraComponent, CameraProjection, FsmRef, GlobalTransform,
+    LightComponent, MeshRenderer, NavAgentComponent, ParticleEmitterComponent, ResolvedCameraPose,
+    ResolvedPostProcess, RhaiScriptRef, Scene, SequencePlayerRef, SkinnedMesh, SplineComponent,
+    Sprite2D, TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCameraBrain,
+    VoxelTerrainComponent, WorldPartitionComponent,
 };
 use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
     RhaiScriptRuntime,
 };
+use aether_terrain::{
+    build_terrain_mesh, default_foliage_palette, extract_surface_nets_mesh, scatter_foliage,
+    FoliageKind, FoliageSpecies, GpuFoliageInstance, Spline3D, SplineControlPoint, SplineKind,
+    TerrainAsset, VoxelVolume, WorldPartitionConfig, WorldPartitionGrid, WorldPartitionStats,
+};
+use aether_ui::{build_ui_draw_list, compute_layout, UiDocument, UiInteractionState};
 use anyhow::{Context, Result};
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 
 use crate::host_bridge::SceneScriptHost;
 use crate::showcase;
@@ -46,6 +60,8 @@ pub struct RunnerConfig {
     pub width: u32,
     pub height: u32,
     pub show_grid: bool,
+    pub show_navmesh: bool,
+    pub show_ui_overlay: bool,
     pub fixed_dt: f32,
     pub render_path: RenderPath,
     pub shading_mode: ShadingMode,
@@ -59,6 +75,8 @@ impl Default for RunnerConfig {
             width: 1280,
             height: 720,
             show_grid: false,
+            show_navmesh: false,
+            show_ui_overlay: true,
             fixed_dt: 1.0 / 60.0,
             render_path: RenderPath::ForwardPlus,
             shading_mode: ShadingMode::Lit,
@@ -142,6 +160,17 @@ pub fn detect_2d_mode(scene: &Scene) -> bool {
     true
 }
 
+struct AiAgentState {
+    crowd_id: CrowdAgentId,
+    bt_path: Option<String>,
+    bt_instance: Option<BtInstance>,
+    fsm_path: Option<String>,
+    fsm_instance: Option<FsmInstance>,
+    blackboard: Blackboard,
+    last_target: Option<Vec3>,
+    last_fsm_state_name: String,
+}
+
 /// Standalone zero-editor game simulation runner.
 pub struct GameRunner {
     pub scene: Scene,
@@ -155,6 +184,8 @@ pub struct GameRunner {
     pub audio: AudioEngine,
     pub rhai: RhaiScriptRuntime,
     pub show_grid: bool,
+    pub show_navmesh: bool,
+    pub show_ui_overlay: bool,
     pub render_path: RenderPath,
     pub shading_mode: ShadingMode,
     mode_2d: bool,
@@ -179,6 +210,36 @@ pub struct GameRunner {
     virtual_camera_brain: VirtualCameraBrain,
     active_vcam_pose: Option<ResolvedCameraPose>,
     last_render_stats: RenderStats,
+    // M4 open-world, AI, UI & input map runtime state.
+    terrain: Option<TerrainAsset>,
+    terrain_asset_path: Option<String>,
+    terrain_splines: Vec<Spline3D>,
+    terrain_mesh: Option<MeshData>,
+    voxel_cave_mesh: Option<MeshData>,
+    spline_road_mesh: Option<MeshData>,
+    foliage_palette: Vec<FoliageSpecies>,
+    foliage_batches: Vec<(FoliageKind, Vec<GpuFoliageInstance>)>,
+    foliage_instance_count: usize,
+    foliage_seed: u64,
+    world_partition: Option<WorldPartitionGrid>,
+    world_partition_enabled: bool,
+    world_partition_stats: WorldPartitionStats,
+    navmesh: Option<NavMesh>,
+    navmesh_debug_mesh: Option<MeshData>,
+    crowd: CrowdManager,
+    ai_agents: HashMap<Entity, AiAgentState>,
+    behavior_trees: HashMap<String, BehaviorTreeAsset>,
+    failed_behavior_trees: HashSet<String>,
+    fsms: HashMap<String, FsmAsset>,
+    failed_fsms: HashSet<String>,
+    input_map: InputMap,
+    ui_document: Option<UiDocument>,
+    ui_doc_path: Option<String>,
+    ui_interaction: UiInteractionState,
+    world_synced: bool,
+    dynamic_meshes_dirty: bool,
+    foliage_batches_dirty: bool,
+    navmesh_overlay_dirty: bool,
 }
 
 impl GameRunner {
@@ -234,6 +295,8 @@ impl GameRunner {
             config.fixed_dt,
             audio,
         );
+        runner.show_navmesh = config.show_navmesh;
+        runner.show_ui_overlay = config.show_ui_overlay;
         runner.render_path = config.render_path;
         runner.shading_mode = config.shading_mode;
         Ok(runner)
@@ -267,6 +330,15 @@ impl GameRunner {
             time.fixed_dt = fixed_dt;
         }
         let mode_2d = detect_2d_mode(&scene);
+        let input_path = assets_root.join("input/gameplay.input.ron");
+        let input_map = if input_path.exists() {
+            InputMap::load_ron(&input_path).unwrap_or_else(|err| {
+                tracing::warn!("failed to load {}: {err}; using default input map", input_path.display());
+                InputMap::preset_default_gameplay()
+            })
+        } else {
+            InputMap::preset_default_gameplay()
+        };
 
         Self {
             scene,
@@ -280,6 +352,8 @@ impl GameRunner {
             audio,
             rhai: RhaiScriptRuntime::new(),
             show_grid,
+            show_navmesh: false,
+            show_ui_overlay: true,
             render_path: RenderPath::ForwardPlus,
             shading_mode: ShadingMode::Lit,
             mode_2d,
@@ -304,6 +378,35 @@ impl GameRunner {
             virtual_camera_brain: VirtualCameraBrain::new(),
             active_vcam_pose: None,
             last_render_stats: RenderStats::default(),
+            terrain: None,
+            terrain_asset_path: None,
+            terrain_splines: Vec::new(),
+            terrain_mesh: None,
+            voxel_cave_mesh: None,
+            spline_road_mesh: None,
+            foliage_palette: default_foliage_palette(),
+            foliage_batches: Vec::new(),
+            foliage_instance_count: 0,
+            foliage_seed: 42,
+            world_partition: None,
+            world_partition_enabled: false,
+            world_partition_stats: WorldPartitionStats::default(),
+            navmesh: None,
+            navmesh_debug_mesh: None,
+            crowd: CrowdManager::new(),
+            ai_agents: HashMap::new(),
+            behavior_trees: HashMap::new(),
+            failed_behavior_trees: HashSet::new(),
+            fsms: HashMap::new(),
+            failed_fsms: HashSet::new(),
+            input_map,
+            ui_document: None,
+            ui_doc_path: None,
+            ui_interaction: UiInteractionState::default(),
+            world_synced: false,
+            dynamic_meshes_dirty: false,
+            foliage_batches_dirty: false,
+            navmesh_overlay_dirty: false,
         }
     }
 
@@ -362,6 +465,86 @@ impl GameRunner {
         resolve_post_process(&self.scene, self.active_camera().position)
     }
 
+    /// Returns `true` if a terrain heightfield is loaded for the active scene.
+    pub fn has_terrain(&self) -> bool {
+        self.terrain.is_some()
+    }
+
+    /// Samples world-space height from the loaded terrain heightfield, if present.
+    pub fn terrain_sample_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.terrain.as_ref().map(|t| t.sample_height(x, z))
+    }
+
+    /// Returns the total number of scattered procedural foliage instances.
+    pub fn foliage_instance_count(&self) -> usize {
+        self.foliage_instance_count
+    }
+
+    /// Returns the latest World Partition streaming telemetry snapshot.
+    pub fn world_partition_stats(&self) -> WorldPartitionStats {
+        self.world_partition_stats
+    }
+
+    /// Returns the number of convex polygons in the loaded/baked NavMesh.
+    pub fn navmesh_poly_count(&self) -> usize {
+        self.navmesh.as_ref().map_or(0, |n| n.polygons.len())
+    }
+
+    /// Returns the number of active AI / crowd agents tracked by the runner.
+    pub fn ai_agent_count(&self) -> usize {
+        self.ai_agents.len()
+    }
+
+    /// Returns `(entity_name, world_position, fsm_state)` for all active AI agents, sorted by name.
+    pub fn ai_agent_states(&self) -> Vec<(String, Vec3, String)> {
+        let mut out: Vec<(String, Vec3, String)> = self
+            .ai_agents
+            .iter()
+            .map(|(&entity, state)| {
+                let name = self
+                    .scene
+                    .world
+                    .get::<&aether_scene::Name>(entity)
+                    .map(|n| n.0.clone())
+                    .unwrap_or_default();
+                let pos = self
+                    .scene
+                    .world
+                    .get::<&Transform>(entity)
+                    .map(|tf| tf.position)
+                    .unwrap_or(Vec3::ZERO);
+                (name, pos, state.last_fsm_state_name.clone())
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Returns the loaded UI document name, if any.
+    pub fn loaded_ui_document_name(&self) -> Option<&str> {
+        self.ui_document.as_ref().map(|d| d.name.as_str())
+    }
+
+    /// Returns a shared reference to the active [`InputMap`].
+    pub fn input_map(&self) -> &InputMap {
+        &self.input_map
+    }
+
+    /// Evaluates whether a named gameplay action is currently held in [`Self::input`].
+    pub fn action_pressed(&self, action: &str) -> bool {
+        self.input_map.action_pressed(action, &self.input)
+    }
+
+    /// Evaluates whether a named gameplay action was just pressed this frame.
+    pub fn action_just_pressed(&self, action: &str) -> bool {
+        self.input_map.action_just_pressed(action, &self.input)
+    }
+
+    /// Evaluates a named 2D gameplay action axis clamped to the unit circle.
+    pub fn action_axis_2d(&self, action: &str) -> Vec2 {
+        self.input_map.action_axis_2d(action, &self.input)
+    }
+
     /// Resolves an asset path relative to the asset root (falling back to absolute path as-is).
     fn resolve_asset_path(&self, rel_or_abs: &str) -> PathBuf {
         let p = Path::new(rel_or_abs);
@@ -386,6 +569,7 @@ impl GameRunner {
         self.sync_script_assets();
         self.sync_material_graphs();
         self.sync_fx_systems();
+        self.sync_world_assets();
         self.physics3d.sync_from_scene(&self.scene);
         self.physics2d.sync_from_scene(&self.scene);
 
@@ -428,6 +612,8 @@ impl GameRunner {
             }
         }
 
+        self.sync_ai_agents();
+        self.step_world_partition();
         self.step_skinned_meshes(0.0);
         self.scene.propagate_transforms();
         self.active_vcam_pose = self.virtual_camera_brain.evaluate(&self.scene, 0.0);
@@ -471,6 +657,9 @@ impl GameRunner {
         self.sync_script_assets();
         self.sync_material_graphs();
         self.sync_fx_systems();
+        if !self.world_synced {
+            self.sync_world_assets();
+        }
 
         // 1. Advance unified 3D & 2D physics worlds.
         self.physics3d.step(dt, &mut self.scene, &mut self.signals);
@@ -540,10 +729,15 @@ impl GameRunner {
             }
         }
 
-        // 6. Step skeletal animation state machines & clips, writing skinning matrices.
+        // 6. Step World Partition streaming & AI (FSM + BehaviorTree + Crowd steering).
+        self.step_world_partition();
+        self.sync_ai_agents();
+        self.step_ai(dt);
+
+        // 7. Step skeletal animation state machines & clips, writing skinning matrices.
         self.step_skinned_meshes(dt);
 
-        // 7. Propagate final world transforms, refresh 2D mode, step virtual cameras, sync spatial audio & decay meters.
+        // 8. Propagate final world transforms, refresh 2D mode, step virtual cameras, sync spatial audio & decay meters.
         self.scene.propagate_transforms();
         self.mode_2d = detect_2d_mode(&self.scene);
         self.active_vcam_pose = self.virtual_camera_brain.evaluate(&self.scene, dt);
@@ -968,6 +1162,660 @@ impl GameRunner {
         }
     }
 
+    /// Loads terrain, spline roads, voxel cave arch, procedural foliage, World Partition grid,
+    /// NavMesh overlay, and retained UI HUD document declared in the active scene.
+    fn sync_world_assets(&mut self) {
+        self.world_synced = true;
+
+        // 1. Load optional TerrainComponent + carve active SplineComponent roads.
+        let mut terrain_entries: Vec<(Entity, TerrainComponent)> = self
+            .scene
+            .world
+            .query::<(Entity, &TerrainComponent, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, tc, active)| {
+                if active.is_some_and(|a| !a.0) {
+                    None
+                } else {
+                    Some((e, tc.clone()))
+                }
+            })
+            .collect();
+        terrain_entries.sort_by_key(|(e, _)| e.to_bits());
+
+        let mut loaded_terrain: Option<(TerrainAsset, TerrainComponent)> = None;
+        if let Some((_, tc)) = terrain_entries.into_iter().next() {
+            let asset_res = if tc.asset_path.trim().is_empty() {
+                Ok(TerrainAsset::preset_highland_valley())
+            } else {
+                let full_path = self.resolve_asset_path(&tc.asset_path);
+                TerrainAsset::load_ron(&full_path).map_err(|e| format!("{}: {e}", full_path.display()))
+            };
+            match asset_res {
+                Ok(t) => {
+                    self.terrain_asset_path = (!tc.asset_path.trim().is_empty()).then(|| tc.asset_path.clone());
+                    self.foliage_seed = tc.foliage_seed;
+                    loaded_terrain = Some((t, tc));
+                }
+                Err(msg) => {
+                    self.logs.warn("terrain", format!("failed to load terrain: {msg}"));
+                    tracing::warn!(target: "aether_runtime::terrain", "{msg}");
+                }
+            }
+        }
+
+        // Gather active splines sorted deterministically.
+        let mut spline_entries: Vec<(Entity, SplineComponent)> = self
+            .scene
+            .world
+            .query::<(Entity, &SplineComponent, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, sc, active)| {
+                if active.is_some_and(|a| !a.0) || sc.points.len() < 2 {
+                    None
+                } else {
+                    Some((e, sc.clone()))
+                }
+            })
+            .collect();
+        spline_entries.sort_by_key(|(e, _)| e.to_bits());
+
+        let mut built_splines = Vec::with_capacity(spline_entries.len());
+        let mut primary_ribbon: Option<MeshData> = None;
+
+        if let Some((mut terrain, tc)) = loaded_terrain {
+            for (_, sc) in spline_entries {
+                let kind = match sc.kind.to_ascii_lowercase().as_str() {
+                    "river" => SplineKind::River,
+                    "fence" => SplineKind::Fence,
+                    "path" => SplineKind::Path,
+                    _ => SplineKind::Road,
+                };
+                let mut spline = Spline3D {
+                    name: sc.name,
+                    kind,
+                    closed: sc.closed,
+                    points: sc
+                        .points
+                        .into_iter()
+                        .map(|p| SplineControlPoint {
+                            position: Vec3::from_array(p),
+                            width: sc.width.max(0.5),
+                            roll: 0.0,
+                        })
+                        .collect(),
+                };
+                if sc.conform_to_terrain {
+                    spline.conform_to_terrain(&terrain, 0.0);
+                }
+                if matches!(kind, SplineKind::Road | SplineKind::Path) {
+                    spline.carve_into_terrain(&mut terrain, 2.8, 1);
+                }
+                if tc.show_splines && primary_ribbon.is_none() {
+                    let mut ribbon_spline = spline.clone();
+                    ribbon_spline.conform_to_terrain(&terrain, 0.02);
+                    primary_ribbon = Some(ribbon_spline.build_spline_ribbon_mesh(
+                        8,
+                        0.08,
+                        [0.62, 0.51, 0.39, 1.0],
+                    ));
+                }
+                built_splines.push(spline);
+            }
+
+            let t_mesh = build_terrain_mesh(&terrain);
+            self.terrain_mesh = Some(t_mesh);
+            self.spline_road_mesh = primary_ribbon;
+            self.terrain_splines = built_splines;
+            self.terrain = Some(terrain);
+        } else {
+            self.terrain_mesh = None;
+            self.spline_road_mesh = None;
+            self.terrain_splines.clear();
+            self.terrain = None;
+        }
+
+        // 2. Build Surface Nets voxel cave mesh and collect foliage exclusion zones.
+        let mut foliage_exclusions: Vec<(Vec2, f32)> = Vec::new();
+        let mut voxel_entries: Vec<(Entity, VoxelTerrainComponent, Vec3)> = self
+            .scene
+            .world
+            .query::<(Entity, &VoxelTerrainComponent, &GlobalTransform, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, vt, gt, active)| {
+                if active.is_some_and(|a| !a.0) || !vt.visible {
+                    None
+                } else {
+                    Some((e, vt.clone(), gt.0.w_axis.truncate()))
+                }
+            })
+            .collect();
+        voxel_entries.sort_by_key(|(e, _, _)| e.to_bits());
+
+        if let Some((_, _vt, _pos)) = voxel_entries.first() {
+            let volume = VoxelVolume::preset_stone_arch_cave();
+            self.voxel_cave_mesh = Some(extract_surface_nets_mesh(&volume, 0.0));
+            for (_, _, pos) in &voxel_entries {
+                foliage_exclusions.push((Vec2::new(pos.x, pos.z), 8.2));
+            }
+        } else {
+            self.voxel_cave_mesh = None;
+        }
+
+        // Keep campfire / FX clearings open when scattering trees.
+        for (_, _emitter, gt, active) in self
+            .scene
+            .world
+            .query::<(Entity, &ParticleEmitterComponent, &GlobalTransform, Option<&Active>)>()
+            .iter()
+        {
+            if active.is_none_or(|a| a.0) {
+                let p = gt.0.w_axis.truncate();
+                foliage_exclusions.push((Vec2::new(p.x, p.z), 4.2));
+            }
+        }
+
+        // 3. Scatter procedural foliage grouped by FoliageKind.
+        self.foliage_batches.clear();
+        self.foliage_instance_count = 0;
+        if let Some(terrain) = &self.terrain {
+            let tc_opt = self
+                .scene
+                .world
+                .query::<(&TerrainComponent, Option<&Active>)>()
+                .iter()
+                .find(|(_, active)| active.is_none_or(|a| a.0))
+                .map(|(tc, _)| tc.clone());
+            if let Some(tc) = tc_opt {
+                if tc.enable_foliage && tc.foliage_density > 0.0 {
+                    let mut scattered = scatter_foliage(
+                        terrain,
+                        &self.foliage_palette,
+                        &self.terrain_splines,
+                        tc.foliage_density,
+                        tc.foliage_seed,
+                    );
+                    if !foliage_exclusions.is_empty() {
+                        scattered.retain(|inst| {
+                            let xz = Vec2::new(inst.position.x, inst.position.z);
+                            foliage_exclusions
+                                .iter()
+                                .all(|&(center, radius)| xz.distance(center) >= radius)
+                        });
+                    }
+                    let mut by_kind: HashMap<FoliageKind, Vec<GpuFoliageInstance>> = HashMap::new();
+                    for inst in &scattered {
+                        if let Some(sp) = self.foliage_palette.get(inst.species_index as usize) {
+                            by_kind.entry(sp.kind).or_default().push(inst.to_gpu());
+                        }
+                    }
+                    self.foliage_instance_count = scattered.len();
+                    for kind in FoliageKind::ALL {
+                        if let Some(instances) = by_kind.remove(&kind) {
+                            if !instances.is_empty() {
+                                self.foliage_batches.push((kind, instances));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.dynamic_meshes_dirty = true;
+        self.foliage_batches_dirty = true;
+
+        // 4. Configure async World Partition streaming if declared.
+        let wp_opt = self
+            .scene
+            .world
+            .query::<(Entity, &WorldPartitionComponent, Option<&Active>)>()
+            .iter()
+            .filter(|(_, wp, active)| wp.enabled && active.is_none_or(|a| a.0))
+            .min_by_key(|(e, _, _)| e.to_bits())
+            .map(|(_, wp, _)| *wp);
+        if let Some(wp) = wp_opt {
+            self.world_partition = Some(WorldPartitionGrid::new(WorldPartitionConfig {
+                cell_size: wp.cell_size,
+                load_radius: wp.load_radius,
+                unload_radius: wp.unload_radius,
+                max_concurrent_loads: 4,
+            }));
+            self.world_partition_enabled = true;
+        } else {
+            self.world_partition = None;
+            self.world_partition_enabled = false;
+            self.world_partition_stats = WorldPartitionStats::default();
+        }
+
+        // 5. Load prebaked NavMesh or bake fallback from the loaded terrain mesh.
+        let has_nav_agents = self
+            .scene
+            .world
+            .query::<(&NavAgentComponent, Option<&Active>)>()
+            .iter()
+            .any(|(na, active)| na.active && active.is_none_or(|a| a.0));
+        if self.terrain.is_some() || has_nav_agents {
+            let mut nav_loaded: Option<NavMesh> = None;
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(ref terrain_rel) = self.terrain_asset_path {
+                let file_name = Path::new(terrain_rel)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if let Some(stem) = file_name.strip_suffix(".terrain.ron") {
+                    candidates.push(self.assets.root().join(format!("navmesh/{stem}.navmesh.ron")));
+                }
+            }
+            candidates.push(self.assets.root().join("navmesh/highland_valley.navmesh.ron"));
+
+            for cand in candidates {
+                if cand.exists() {
+                    match NavMesh::load_ron(&cand) {
+                        Ok(nav) => {
+                            nav_loaded = Some(nav);
+                            break;
+                        }
+                        Err(err) => {
+                            let msg = format!("failed to load navmesh {}: {err}", cand.display());
+                            self.logs.warn("ai", msg.clone());
+                            tracing::warn!(target: "aether_runtime::ai", "{msg}");
+                        }
+                    }
+                }
+            }
+
+            if nav_loaded.is_none() {
+                if let Some(ref tm) = self.terrain_mesh {
+                    let tris = showcase::mesh_triangles(tm);
+                    nav_loaded = Some(bake_navmesh(&tris, &NavBuildConfig::default()));
+                }
+            }
+
+            if let Some(nav) = nav_loaded {
+                self.navmesh_debug_mesh = Some(nav.build_navmesh_debug_mesh(0.25));
+                self.navmesh = Some(nav);
+            } else {
+                self.navmesh_debug_mesh = None;
+                self.navmesh = None;
+            }
+            self.navmesh_overlay_dirty = true;
+        }
+
+        // 6. Load active Retained UI Canvas HUD document.
+        let mut ui_entries: Vec<(i32, u64, String)> = self
+            .scene
+            .world
+            .query::<(Entity, &UiCanvasComponent, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, ui, active)| {
+                if !ui.enabled || ui.asset_path.trim().is_empty() || active.is_some_and(|a| !a.0) {
+                    None
+                } else {
+                    Some((ui.sort_order, e.to_bits().get(), ui.asset_path.clone()))
+                }
+            })
+            .collect();
+        ui_entries.sort();
+        if let Some((_, _, path)) = ui_entries.into_iter().next() {
+            let full_path = self.resolve_asset_path(&path);
+            match UiDocument::load_ron(&full_path) {
+                Ok(doc) => {
+                    self.ui_document = Some(doc);
+                    self.ui_doc_path = Some(path);
+                }
+                Err(err) => {
+                    self.ui_document = None;
+                    self.ui_doc_path = None;
+                    let msg = format!("failed to load UI document '{path}' ({}): {err}", full_path.display());
+                    self.logs.warn("ui", msg.clone());
+                    tracing::warn!(target: "aether_runtime::ui", "{msg}");
+                }
+            }
+        } else {
+            self.ui_document = None;
+            self.ui_doc_path = None;
+        }
+    }
+
+    /// Steps async World Partition cell streaming around the active camera position.
+    fn step_world_partition(&mut self) {
+        if !self.world_partition_enabled {
+            return;
+        }
+        let cam_pos = self.active_camera().position;
+        let (Some(grid), Some(terrain)) = (self.world_partition.as_mut(), self.terrain.as_ref())
+        else {
+            return;
+        };
+        let _completed = grid.update_streaming(
+            &[cam_pos],
+            terrain,
+            &self.foliage_palette,
+            &self.terrain_splines,
+            self.foliage_seed,
+        );
+        self.world_partition_stats = grid.stats();
+    }
+
+    /// Registers newly discovered `NavAgentComponent` entities with `CrowdManager`, BT, and FSM.
+    fn sync_ai_agents(&mut self) {
+        struct AgentEntry {
+            entity: Entity,
+            nav: NavAgentComponent,
+            pos: Vec3,
+            bt_path: Option<String>,
+            fsm_path: Option<String>,
+        }
+        let mut agent_entries: Vec<AgentEntry> = self
+            .scene
+            .world
+            .query::<(
+                Entity,
+                &NavAgentComponent,
+                &Transform,
+                Option<&BehaviorTreeRef>,
+                Option<&FsmRef>,
+                Option<&Active>,
+            )>()
+            .iter()
+            .filter_map(|(e, na, tf, bt_ref, fsm_ref, active)| {
+                if !na.active || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                let bt_path = bt_ref
+                    .filter(|b| b.enabled && !b.path.trim().is_empty())
+                    .map(|b| b.path.clone());
+                let fsm_path = fsm_ref
+                    .filter(|f| f.enabled && !f.path.trim().is_empty())
+                    .map(|f| f.path.clone());
+                Some(AgentEntry {
+                    entity: e,
+                    nav: *na,
+                    pos: tf.position,
+                    bt_path,
+                    fsm_path,
+                })
+            })
+            .collect();
+        agent_entries.sort_by_key(|a| a.entity.to_bits());
+
+        for AgentEntry {
+            entity,
+            nav: na,
+            mut pos,
+            bt_path,
+            fsm_path,
+        } in agent_entries
+        {
+            if self.ai_agents.contains_key(&entity) {
+                continue;
+            }
+            if let Some(ref terrain) = self.terrain {
+                pos.y = terrain.sample_height(pos.x, pos.z);
+            }
+
+            if let Some(ref path) = bt_path {
+                if !self.behavior_trees.contains_key(path) && !self.failed_behavior_trees.contains(path)
+                {
+                    let full_path = self.resolve_asset_path(path);
+                    match BehaviorTreeAsset::load_ron(&full_path) {
+                        Ok(asset) => {
+                            self.behavior_trees.insert(path.clone(), asset);
+                        }
+                        Err(err) => {
+                            self.failed_behavior_trees.insert(path.clone());
+                            let msg = format!(
+                                "failed to load behavior tree '{path}' ({}): {err}",
+                                full_path.display()
+                            );
+                            self.logs.warn("ai", msg.clone());
+                            tracing::warn!(target: "aether_runtime::ai", "{msg}");
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref path) = fsm_path {
+                if !self.fsms.contains_key(path) && !self.failed_fsms.contains(path) {
+                    let full_path = self.resolve_asset_path(path);
+                    match FsmAsset::load_ron(&full_path) {
+                        Ok(asset) => {
+                            self.fsms.insert(path.clone(), asset);
+                        }
+                        Err(err) => {
+                            self.failed_fsms.insert(path.clone());
+                            let msg = format!(
+                                "failed to load FSM '{path}' ({}): {err}",
+                                full_path.display()
+                            );
+                            self.logs.warn("ai", msg.clone());
+                            tracing::warn!(target: "aether_runtime::ai", "{msg}");
+                        }
+                    }
+                }
+            }
+
+            let crowd_id = self
+                .crowd
+                .add_agent(pos, na.radius, na.max_speed, na.acceleration);
+            let waypoints =
+                build_patrol_waypoints(pos, self.terrain.as_ref(), self.terrain_splines.first());
+
+            let mut blackboard = Blackboard::new();
+            blackboard.set("alerted", BbValue::Bool(false));
+            blackboard.set("heard_noise", BbValue::Bool(false));
+            blackboard.set("patrol_active", BbValue::Bool(true));
+            blackboard.set("target_pos", BbValue::Vec3(waypoints[0]));
+            blackboard.set("patrol_points", BbValue::Waypoints(waypoints));
+
+            let bt_instance = bt_path
+                .as_deref()
+                .filter(|p| self.behavior_trees.contains_key(*p))
+                .map(|_| BtInstance::new());
+            let (fsm_instance, last_fsm_state_name) = fsm_path
+                .as_deref()
+                .and_then(|p| self.fsms.get(p))
+                .map(|fsm| {
+                    let inst = FsmInstance::new(fsm);
+                    let name = fsm
+                        .state(inst.current_state)
+                        .map(|s| s.name.to_ascii_uppercase())
+                        .unwrap_or_else(|| "IDLE".to_string());
+                    (Some(inst), name)
+                })
+                .unwrap_or((None, "IDLE".to_string()));
+
+            if let Some(target) = na.target.map(Vec3::from_array) {
+                blackboard.set("target_pos", BbValue::Vec3(target));
+            }
+
+            self.ai_agents.insert(
+                entity,
+                AiAgentState {
+                    crowd_id,
+                    bt_path,
+                    bt_instance,
+                    fsm_path,
+                    fsm_instance,
+                    blackboard,
+                    last_target: None,
+                    last_fsm_state_name,
+                },
+            );
+        }
+    }
+
+    /// Ticks FSMs, Behavior Trees, and RVO crowd steering, writing grounded agent poses back to ECS.
+    fn step_ai(&mut self, dt: f32) {
+        if self.ai_agents.is_empty() {
+            return;
+        }
+        let Some(navmesh) = self.navmesh.clone() else {
+            return;
+        };
+
+        let mut entities: Vec<Entity> = self.ai_agents.keys().copied().collect();
+        entities.sort_by_key(|e| e.to_bits());
+
+        for entity in entities {
+            let Some(mut state) = self.ai_agents.remove(&entity) else {
+                continue;
+            };
+            let agent_pos = self
+                .crowd
+                .agent(state.crowd_id)
+                .map(|a| a.position)
+                .or_else(|| self.scene.world.get::<&Transform>(entity).ok().map(|t| t.position))
+                .unwrap_or(Vec3::ZERO);
+
+            let mut anim_override: Option<String> = None;
+
+            if let (Some(path), Some(fsm_inst)) =
+                (state.fsm_path.as_deref(), state.fsm_instance.as_mut())
+            {
+                if let Some(fsm) = self.fsms.get(path) {
+                    if let Some((_prev, next)) = tick_fsm(fsm, fsm_inst, &state.blackboard, dt) {
+                        if let Some(st) = fsm.state(next) {
+                            state.last_fsm_state_name = st.name.to_ascii_uppercase();
+                            if let Some(ref sig) = st.on_enter_signal {
+                                let sender = self.scene.guid_of(entity);
+                                self.signals.emit(sig.clone(), sender, SignalPayload::None);
+                            }
+                            if let Some(ref anim) = st.on_enter_anim {
+                                anim_override = Some(anim.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut move_target: Option<Vec3> = None;
+            if let (Some(path), Some(bt_inst)) =
+                (state.bt_path.as_deref(), state.bt_instance.as_mut())
+            {
+                if let Some(bt) = self.behavior_trees.get(path) {
+                    let (_status, cmds) =
+                        tick_behavior_tree(bt, bt_inst, &mut state.blackboard, dt, agent_pos);
+                    for cmd in cmds {
+                        match cmd {
+                            BtCommand::MoveTo(t) => move_target = Some(t),
+                            BtCommand::SetAnim(a) => anim_override = Some(a),
+                            BtCommand::EmitSignal(sig) => {
+                                let sender = self.scene.guid_of(entity);
+                                self.signals.emit(sig, sender, SignalPayload::None);
+                            }
+                            BtCommand::Log(msg) => {
+                                self.logs.info("ai", msg);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(target) = move_target {
+                let is_moving = self
+                    .crowd
+                    .agent(state.crowd_id)
+                    .is_some_and(|a| a.state == CrowdAgentState::Moving);
+                let target_changed = state
+                    .last_target
+                    .is_none_or(|prev| prev.distance(target) > 0.25);
+                if (target_changed || !is_moving)
+                    && self
+                        .crowd
+                        .set_agent_target(state.crowd_id, target, &navmesh)
+                {
+                    state.last_target = Some(target);
+                }
+            }
+
+            if let Some(clip_name) = anim_override {
+                if let Ok(mut sm) = self.scene.world.get::<&mut SkinnedMesh>(entity) {
+                    if sm.active_clip.as_deref() != Some(clip_name.as_str()) {
+                        sm.active_clip = Some(clip_name);
+                    }
+                }
+            }
+
+            self.ai_agents.insert(entity, state);
+        }
+
+        self.crowd.step(dt, &navmesh);
+
+        // Ground updated positions cleanly onto terrain heightfield and face velocity vector (-Z forward).
+        let mut updates: Vec<(Entity, CrowdAgentId, Vec3, Vec3)> = Vec::new();
+        for (&entity, state) in &self.ai_agents {
+            if let Some(agent) = self.crowd.agent(state.crowd_id) {
+                updates.push((entity, state.crowd_id, agent.position, agent.velocity));
+            }
+        }
+        updates.sort_by_key(|(e, _, _, _)| e.to_bits());
+
+        for (entity, crowd_id, mut pos, vel) in updates {
+            if let Some(ref terrain) = self.terrain {
+                pos.y = terrain.sample_height(pos.x, pos.z);
+                if let Some(agent) = self.crowd.agent_mut(crowd_id) {
+                    agent.position.y = pos.y;
+                }
+            }
+            if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(entity) {
+                tf.position = pos;
+                let vel_xz = Vec2::new(vel.x, vel.z);
+                if vel_xz.length_squared() > 1e-3 {
+                    let yaw = (-vel_xz.x).atan2(-vel_xz.y);
+                    let target_rot = Quat::from_rotation_y(yaw);
+                    tf.rotation = tf.rotation.slerp(target_rot, (dt * 8.0).clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+
+    /// Refreshes HUD status labels with live WP/AI/Nav counts and uploads the UI draw list.
+    fn sync_ui_overlay_into(&mut self, renderer: &mut ViewportRenderer) {
+        if !self.show_ui_overlay || self.mode_2d {
+            renderer.set_ui_draw_list(None);
+            return;
+        }
+        let Some(ref mut doc) = self.ui_document else {
+            renderer.set_ui_draw_list(None);
+            return;
+        };
+
+        let wp = self.world_partition_stats;
+        let nav_polys = self.navmesh.as_ref().map_or(0, |n| n.polygons.len());
+        let primary_state = self
+            .ai_agents
+            .values()
+            .map(|s| s.last_fsm_state_name.as_str())
+            .min()
+            .unwrap_or("IDLE");
+
+        doc.set_label_text(
+            "PartitionStatus",
+            format!("CELLS: {} LOADED | {} PENDING", wp.loaded_cells, wp.loading_cells),
+        );
+        doc.set_label_text(
+            "AiStatus",
+            format!("AI: {} GUARDS [{}]", self.ai_agents.len(), primary_state),
+        );
+        doc.set_label_text(
+            "NavStatus",
+            format!(
+                "NAV: {} POLYS | STREAM: {}",
+                nav_polys,
+                if self.world_partition_enabled {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+        );
+
+        let (w, h) = renderer.size();
+        let layout = compute_layout(doc, w as f32, h as f32);
+        let draw_list = build_ui_draw_list(doc, &layout, &self.ui_interaction);
+        renderer.set_ui_draw_list(Some(&draw_list));
+    }
+
     fn load_and_compile_blueprint(&self, path: &Path) -> std::result::Result<BlueprintProgram, String> {
         let content = fs::read_to_string(path).map_err(|e| format!("I/O error: {e}"))?;
         let graph =
@@ -1183,12 +2031,47 @@ impl GameRunner {
             enable_gpu_culling: true,
             post_process: post,
             delta_time: dt,
+            show_navmesh: self.show_navmesh && !self.mode_2d,
+            show_ui_overlay: self.show_ui_overlay && !self.mode_2d,
         }
     }
 
     /// Renders the current scene state into `renderer`, registering any loaded `.matgraph.ron`
-    /// shader graphs and `.fx.ron` particle systems before drawing.
+    /// shader graphs, `.fx.ron` particle systems, dynamic world meshes, foliage, NavMesh overlay,
+    /// and retained UI HUD draw list before drawing.
     pub fn render_into(&mut self, renderer: &mut ViewportRenderer) -> RenderStats {
+        if !self.world_synced {
+            self.sync_world_assets();
+        }
+
+        if self.dynamic_meshes_dirty {
+            match &self.terrain_mesh {
+                Some(mesh) => renderer.register_dynamic_mesh("dynamic://terrain", mesh),
+                None => renderer.remove_dynamic_mesh("dynamic://terrain"),
+            }
+            match &self.voxel_cave_mesh {
+                Some(mesh) => renderer.register_dynamic_mesh("dynamic://voxel_cave", mesh),
+                None => renderer.remove_dynamic_mesh("dynamic://voxel_cave"),
+            }
+            match &self.spline_road_mesh {
+                Some(mesh) => renderer.register_dynamic_mesh("dynamic://spline_road", mesh),
+                None => renderer.remove_dynamic_mesh("dynamic://spline_road"),
+            }
+            self.dynamic_meshes_dirty = false;
+        }
+
+        if self.foliage_batches_dirty {
+            renderer.set_foliage_batches(&self.foliage_batches);
+            self.foliage_batches_dirty = false;
+        }
+
+        if self.navmesh_overlay_dirty {
+            renderer.set_navmesh_overlay(self.navmesh_debug_mesh.as_ref());
+            self.navmesh_overlay_dirty = false;
+        }
+
+        self.sync_ui_overlay_into(renderer);
+
         self.sync_material_graphs();
         let mut graph_keys: Vec<String> = self.loaded_material_graphs.keys().cloned().collect();
         graph_keys.sort();
@@ -1342,4 +2225,65 @@ fn apply_sequence_sample(
         }
         _ => {}
     }
+}
+
+fn build_patrol_waypoints(
+    start_pos: Vec3,
+    terrain: Option<&TerrainAsset>,
+    road: Option<&Spline3D>,
+) -> Vec<Vec3> {
+    let ground_y = |x: f32, z: f32| terrain.map_or(start_pos.y, |t| t.sample_height(x, z));
+
+    if let Some(spline) = road {
+        if spline.points.len() >= 2 {
+            const ROAD_TS: [f32; 6] = [0.22, 0.34, 0.46, 0.58, 0.70, 0.80];
+            let samples: Vec<Vec3> = ROAD_TS
+                .iter()
+                .map(|&t| {
+                    let (p, _) = spline.evaluate(t);
+                    Vec3::new(p.x, ground_y(p.x, p.z), p.z)
+                })
+                .collect();
+
+            let mut best_idx = 0usize;
+            let mut best_dist = f32::INFINITY;
+            for (i, &p) in samples.iter().enumerate() {
+                let d = Vec2::new(p.x - start_pos.x, p.z - start_pos.z).length_squared();
+                if d < best_dist {
+                    best_dist = d;
+                    best_idx = i;
+                }
+            }
+
+            // Bounce forward/back along the road so guards stay on walkable roadbeds without teleporting.
+            let n = samples.len();
+            let mut route = Vec::with_capacity(4);
+            let dir = if best_idx + 1 < n { 1isize } else { -1isize };
+            let mut idx = best_idx as isize;
+            let mut step = dir;
+            for _ in 0..4 {
+                route.push(samples[idx as usize]);
+                if idx + step < 0 || idx + step >= n as isize {
+                    step = -step;
+                }
+                idx += step;
+            }
+            return route;
+        }
+    }
+
+    let offsets = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(4.0, 0.0),
+        Vec2::new(4.0, -4.0),
+        Vec2::new(0.0, -4.0),
+    ];
+    offsets
+        .iter()
+        .map(|o| {
+            let x = start_pos.x + o.x;
+            let z = start_pos.z + o.y;
+            Vec3::new(x, ground_y(x, z), z)
+        })
+        .collect()
 }

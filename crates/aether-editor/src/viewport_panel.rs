@@ -193,10 +193,16 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     };
     let hud_galley = vp_painter.layout_no_wrap(hud_text, FontId::monospace(11.0), theme::TEXT_PRIMARY);
     let hud_pad = egui::vec2(10.0, 5.0);
-    let hud_rect = Rect::from_min_size(
-        rect.left_top() + egui::vec2(10.0, 10.0),
-        hud_galley.size() + egui::vec2(hud_pad.x * 2.0 + 8.0, hud_pad.y * 2.0),
-    );
+    let hud_size = hud_galley.size() + egui::vec2(hud_pad.x * 2.0 + 8.0, hud_pad.y * 2.0);
+    let hud_origin = if app.show_ui_overlay && !app.mode_2d {
+        Pos2::new(
+            rect.center().x - hud_size.x * 0.5,
+            rect.top() + 8.0,
+        )
+    } else {
+        rect.left_top() + egui::vec2(10.0, 10.0)
+    };
+    let hud_rect = Rect::from_min_size(hud_origin, hud_size);
     vp_painter.rect_filled(hud_rect, CornerRadius::same(5), hud_bg);
     vp_painter.rect_stroke(hud_rect, CornerRadius::same(5), Stroke::new(1.0, hud_border), StrokeKind::Inside);
     vp_painter.circle_filled(
@@ -206,9 +212,8 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     );
     vp_painter.galley(hud_rect.min + egui::vec2(16.0, hud_pad.y), hud_galley, theme::TEXT_PRIMARY);
 
-    // Subtle M3 FX pills just beneath the telemetry chip (3D mode only).
+    // Subtle M3/M4 FX pills just beneath the telemetry chip (3D mode only).
     if !app.mode_2d && rect.height() > 160.0 {
-        let mut fx_x = hud_rect.left();
         let fx_y = hud_rect.bottom() + 5.0;
         let path_pill = match app.render_path {
             RenderPath::ForwardPlus => ("Fwd+", true, theme::ACCENT_CYAN),
@@ -218,7 +223,8 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             && (app.play_state == PlayState::Playing || app.preview_virtual_camera);
         let fog_active = app.enable_volumetric_fog
             && app.resolved_post_process().fog_enabled;
-        let fx_items: [(&str, bool, Color32); 9] = [
+        let world_active = app.has_world_scene_content() || app.terrain_editor.force_preview_in_viewport;
+        let fx_items: [(&str, bool, Color32); 12] = [
             path_pill,
             ("CSM", app.enable_csm, theme::ACCENT_CYAN),
             ("IBL", app.enable_ibl, theme::ACCENT_TEAL),
@@ -228,14 +234,32 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             ("BLOOM", app.enable_bloom, theme::ACCENT_MAGENTA),
             ("CSM DBG", app.debug_cascades, theme::ACCENT_AMBER),
             ("VCAM", vcam_active, theme::ACCENT_GOLD),
+            ("WORLD", world_active, theme::ACCENT_GREEN),
+            ("NAVMESH", app.show_navmesh, Color32::from_rgb(0x14, 0xE0, 0xFF)),
+            ("HUD", app.show_ui_overlay, theme::ACCENT_TEAL),
         ];
+        let mut rendered_pills = Vec::new();
+        let mut total_pills_w = 0.0f32;
+        let pad = egui::vec2(5.5, 2.0);
         for (label, enabled, col) in fx_items {
             if !enabled {
                 continue;
             }
             let g = vp_painter.layout_no_wrap(label.to_string(), FontId::monospace(9.5), col);
-            let pad = egui::vec2(5.5, 2.0);
-            let r = Rect::from_min_size(Pos2::new(fx_x, fx_y), g.size() + pad * 2.0);
+            let sz = g.size() + pad * 2.0;
+            if total_pills_w > 0.0 {
+                total_pills_w += 4.0;
+            }
+            total_pills_w += sz.x;
+            rendered_pills.push((g, sz, col));
+        }
+        let mut fx_x = if app.show_ui_overlay {
+            (rect.center().x - total_pills_w * 0.5).max(rect.left() + 10.0)
+        } else {
+            hud_rect.left()
+        };
+        for (g, sz, col) in rendered_pills {
+            let r = Rect::from_min_size(Pos2::new(fx_x, fx_y), sz);
             if r.right() > rect.right() - 10.0 {
                 break;
             }
@@ -255,39 +279,41 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Top-right mode / active gizmo chip.
-    let vcam_preview = !app.mode_2d
-        && app.play_state == PlayState::Editing
-        && app.preview_virtual_camera
-        && app.active_vcam_pose.is_some();
-    let badge_label = match app.play_state {
-        PlayState::Playing => "● PIE ACTIVE".to_string(),
-        PlayState::Paused => "❚❚ PIE PAUSED".to_string(),
-        PlayState::Editing if vcam_preview => "● VCAM PREVIEW".to_string(),
-        PlayState::Editing => {
-            let dim = if app.mode_2d { "2D" } else { "3D" };
-            format!("{dim}  ·  {} ({})", app.gizmo_tool.label(), app.gizmo_space.label())
-        }
-    };
-    let badge_col = match app.play_state {
-        PlayState::Playing => theme::ACCENT_GREEN,
-        PlayState::Paused => theme::ACCENT_AMBER,
-        PlayState::Editing if vcam_preview => theme::ACCENT_GOLD,
-        PlayState::Editing => theme::ACCENT_CYAN,
-    };
-    let badge_galley = vp_painter.layout_no_wrap(badge_label, FontId::proportional(11.0), badge_col);
-    let badge_pad = egui::vec2(9.0, 4.5);
-    let badge_size = badge_galley.size() + badge_pad * 2.0;
-    let badge_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - badge_size.x - 10.0, rect.top() + 10.0),
-        badge_size,
-    );
-    vp_painter.rect_filled(badge_rect, CornerRadius::same(5), hud_bg);
-    vp_painter.rect_stroke(badge_rect, CornerRadius::same(5), Stroke::new(1.2, badge_col), StrokeKind::Inside);
-    vp_painter.galley(badge_rect.min + badge_pad, badge_galley, badge_col);
+    // Top-right mode / active gizmo chip (hidden when Retained UI occupies top-right).
+    if !app.show_ui_overlay || app.mode_2d {
+        let vcam_preview = !app.mode_2d
+            && app.play_state == PlayState::Editing
+            && app.preview_virtual_camera
+            && app.active_vcam_pose.is_some();
+        let badge_label = match app.play_state {
+            PlayState::Playing => "● PIE ACTIVE".to_string(),
+            PlayState::Paused => "❚❚ PIE PAUSED".to_string(),
+            PlayState::Editing if vcam_preview => "● VCAM PREVIEW".to_string(),
+            PlayState::Editing => {
+                let dim = if app.mode_2d { "2D" } else { "3D" };
+                format!("{dim}  ·  {} ({})", app.gizmo_tool.label(), app.gizmo_space.label())
+            }
+        };
+        let badge_col = match app.play_state {
+            PlayState::Playing => theme::ACCENT_GREEN,
+            PlayState::Paused => theme::ACCENT_AMBER,
+            PlayState::Editing if vcam_preview => theme::ACCENT_GOLD,
+            PlayState::Editing => theme::ACCENT_CYAN,
+        };
+        let badge_galley = vp_painter.layout_no_wrap(badge_label, FontId::proportional(11.0), badge_col);
+        let badge_pad = egui::vec2(9.0, 4.5);
+        let badge_size = badge_galley.size() + badge_pad * 2.0;
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - badge_size.x - 10.0, rect.top() + 10.0),
+            badge_size,
+        );
+        vp_painter.rect_filled(badge_rect, CornerRadius::same(5), hud_bg);
+        vp_painter.rect_stroke(badge_rect, CornerRadius::same(5), Stroke::new(1.2, badge_col), StrokeKind::Inside);
+        vp_painter.galley(badge_rect.min + badge_pad, badge_galley, badge_col);
+    }
 
-    // Subtle bottom-left control hint chip.
-    if app.play_state == PlayState::Editing && rect.height() > 180.0 {
+    // Subtle bottom-left control hint chip (hidden when Retained UI hotbar is visible).
+    if app.play_state == PlayState::Editing && !app.show_ui_overlay && rect.height() > 180.0 {
         let hint_text = "LMB Select · RMB+WASD Fly · Alt+LMB Orbit · MMB Pan · Scroll Zoom · F Focus";
         let hint_galley = vp_painter.layout_no_wrap(
             hint_text.to_string(),

@@ -8,13 +8,14 @@ pub mod undo;
 pub mod virtual_camera;
 
 pub use components::{
-    resolve_post_process, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType,
-    CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
-    Collider3DShape, GlobalTransform, Hierarchy, LayerMask, Light2D, Light2DKind, LightComponent,
-    LightKind, MaterialData, MeshRenderer, MeshSource, Name, ParticleEmitterComponent,
-    PostProcessVolume, PrefabInstance, PrimitiveKind, ResolvedPostProcess, RhaiScriptRef,
-    RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, TileDef,
-    Tilemap2D, Transform, VirtualCamera,
+    resolve_post_process, Active, AudioListenerTag, AudioSourceDesc, BehaviorTreeRef, BlueprintRef,
+    BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
+    Collider3DShape, FsmRef, GlobalTransform, Hierarchy, LayerMask, Light2D, Light2DKind,
+    LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource, Name, NavAgentComponent,
+    ParticleEmitterComponent, PostProcessVolume, PrefabInstance, PrimitiveKind,
+    ResolvedPostProcess, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef,
+    SkinnedMesh, SplineComponent, Sprite2D, Tag, TerrainComponent, TileDef, Tilemap2D, Transform,
+    UiCanvasComponent, VirtualCamera, VoxelTerrainComponent, WorldPartitionComponent,
 };
 pub use prefab_diff::{
     apply_all_overrides_to_prefab, apply_override_to_prefab, compute_prefab_diff,

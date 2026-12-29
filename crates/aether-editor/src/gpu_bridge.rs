@@ -102,6 +102,79 @@ impl ViewportDisplayBridge {
                 .info("fx", format!("Registered GPU FX system '{key}'"));
         }
 
+        // Sync M4 world dynamic meshes (terrain, voxel cave, spline road) and foliage batches.
+        let world_active =
+            app.has_world_scene_content() || app.terrain_editor.force_preview_in_viewport;
+        if world_active {
+            if app.terrain_editor.terrain_dirty {
+                let mesh = app.terrain_editor.build_terrain_mesh();
+                self.renderer.register_dynamic_mesh("dynamic://terrain", &mesh);
+                app.terrain_editor.terrain_dirty = false;
+            }
+            if app.terrain_editor.voxel_dirty {
+                let mesh = app.terrain_editor.build_voxel_mesh();
+                self.renderer
+                    .register_dynamic_mesh("dynamic://voxel_cave", &mesh);
+                app.terrain_editor.voxel_dirty = false;
+            }
+            if app.terrain_editor.road_dirty {
+                let mesh = app.terrain_editor.build_road_mesh();
+                self.renderer
+                    .register_dynamic_mesh("dynamic://spline_road", &mesh);
+                app.terrain_editor.road_dirty = false;
+            }
+            if app.terrain_editor.foliage_dirty {
+                let batches = app.terrain_editor.build_foliage_batches();
+                self.renderer.set_foliage_batches(&batches);
+                app.terrain_editor.foliage_dirty = false;
+            }
+        } else {
+            self.renderer.remove_dynamic_mesh("dynamic://terrain");
+            self.renderer.remove_dynamic_mesh("dynamic://voxel_cave");
+            self.renderer.remove_dynamic_mesh("dynamic://spline_road");
+            self.renderer.set_foliage_batches(&[]);
+            // Re-upload cleanly if a world scene is opened later.
+            app.terrain_editor.terrain_dirty = true;
+            app.terrain_editor.voxel_dirty = true;
+            app.terrain_editor.road_dirty = true;
+            app.terrain_editor.foliage_dirty = true;
+        }
+
+        // Sync NavMesh debug overlay when toggled or rebuilt.
+        if app.show_navmesh && app.ai_editor.navmesh.polygons.is_empty() && world_active {
+            app.ai_editor
+                .bake_navmesh_from_terrain(&app.terrain_editor.terrain, 2);
+        }
+        if app.ai_editor.nav_dirty {
+            self.renderer
+                .set_navmesh_overlay(app.ai_editor.nav_debug_mesh.as_ref());
+            app.ai_editor.nav_dirty = false;
+        }
+
+        // Sync live Retained UI HUD overlay draw list (with live WP/AI/Nav counts).
+        if app.show_ui_overlay {
+            let wp = app.terrain_editor.wp_grid.stats();
+            let bt_label = app
+                .ai_editor
+                .bt_last_status
+                .map(|s| format!("{s:?}"))
+                .unwrap_or_else(|| "Idle".to_string());
+            let draw_list = app.ui_editor.build_live_draw_list(
+                self.size.0 as f32,
+                self.size.1 as f32,
+                crate::ui_panel::LiveHudStats {
+                    wp_loaded: wp.loaded_cells,
+                    wp_loading: wp.loading_cells,
+                    ai_state: app.ai_editor.current_fsm_state_name(),
+                    bt_status: &bt_label,
+                    nav_polys: app.ai_editor.navmesh.polygons.len(),
+                },
+            );
+            self.renderer.set_ui_draw_list(Some(&draw_list));
+        } else {
+            self.renderer.set_ui_draw_list(None);
+        }
+
         let cam = app.active_viewport_camera();
         let opts = app.render_options();
 
@@ -277,6 +350,8 @@ pub struct LaunchOptions {
     pub focus_tab: Option<crate::dock::EditorTab>,
     pub render_path: Option<aether_render::RenderPath>,
     pub shading_mode: Option<aether_render::ShadingMode>,
+    pub show_navmesh: bool,
+    pub no_ui: bool,
 }
 
 /// Renders the FULL dockable Aether Studio UI + live 3D `ViewportRenderer` offscreen for `frames`
@@ -302,12 +377,21 @@ pub fn run_screenshot_mode(opts: LaunchOptions, frames: u32, out_path: &Path) ->
     let mut app = EditorApp::new(opts.scene_path, w, h);
     if let Some(tab) = opts.focus_tab {
         crate::dock::focus_tab(&mut app.dock_state, tab);
+        if tab == crate::dock::EditorTab::UiDesigner && !opts.no_ui {
+            app.show_ui_overlay = true;
+        }
     }
     if let Some(path) = opts.render_path {
         app.render_path = path;
     }
     if let Some(mode) = opts.shading_mode {
         app.shading_mode = mode;
+    }
+    if opts.show_navmesh {
+        app.show_navmesh = true;
+    }
+    if opts.no_ui {
+        app.show_ui_overlay = false;
     }
     app.set_adapter_info(gpu.adapter_name.clone(), format!("{:?}", gpu.backend));
 
@@ -742,12 +826,21 @@ pub fn run_windowed_mode(opts: LaunchOptions) -> Result<()> {
     let mut app = EditorApp::new(opts.scene_path.clone(), opts.width, opts.height);
     if let Some(tab) = opts.focus_tab {
         crate::dock::focus_tab(&mut app.dock_state, tab);
+        if tab == crate::dock::EditorTab::UiDesigner && !opts.no_ui {
+            app.show_ui_overlay = true;
+        }
     }
     if let Some(path) = opts.render_path {
         app.render_path = path;
     }
     if let Some(mode) = opts.shading_mode {
         app.shading_mode = mode;
+    }
+    if opts.show_navmesh {
+        app.show_navmesh = true;
+    }
+    if opts.no_ui {
+        app.show_ui_overlay = false;
     }
     let mut runner = EditorWindowApp {
         app,
@@ -781,6 +874,8 @@ mod tests {
                 focus_tab: tab,
                 render_path,
                 shading_mode,
+                show_navmesh: false,
+                no_ui: false,
             },
             3,
             &out,

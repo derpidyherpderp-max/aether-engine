@@ -55,6 +55,12 @@ pub enum AssetKind {
     Sequence,
     Tilemap,
     ParticleFx,
+    Terrain,
+    NavMesh,
+    BehaviorTree,
+    Fsm,
+    UiDocument,
+    InputMap,
     Audio,
     Unknown,
 }
@@ -95,6 +101,24 @@ impl AssetKind {
         }
         if lower_name.ends_with(".fx.ron") {
             return Self::ParticleFx;
+        }
+        if lower_name.ends_with(".terrain.ron") {
+            return Self::Terrain;
+        }
+        if lower_name.ends_with(".navmesh.ron") {
+            return Self::NavMesh;
+        }
+        if lower_name.ends_with(".bt.ron") {
+            return Self::BehaviorTree;
+        }
+        if lower_name.ends_with(".fsm.ron") {
+            return Self::Fsm;
+        }
+        if lower_name.ends_with(".ui.ron") {
+            return Self::UiDocument;
+        }
+        if lower_name.ends_with(".input.ron") {
+            return Self::InputMap;
         }
 
         let ext = path

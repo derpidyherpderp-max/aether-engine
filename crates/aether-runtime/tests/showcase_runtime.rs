@@ -590,6 +590,13 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&first.fx_plasma_sparks).unwrap(),
         fs::read(&first.fx_ember_fountain).unwrap(),
         fs::read(&first.fx_magic_aura).unwrap(),
+        fs::read(&first.scene_world).unwrap(),
+        fs::read(&first.terrain_highland_valley).unwrap(),
+        fs::read(&first.navmesh_highland_valley).unwrap(),
+        fs::read(&first.bt_patrol_guard).unwrap(),
+        fs::read(&first.fsm_npc_guardian).unwrap(),
+        fs::read(&first.ui_world_hud).unwrap(),
+        fs::read(&first.input_gameplay).unwrap(),
     ];
 
     let second = write_showcase_assets(&tmp.0).expect("second export");
@@ -609,16 +616,25 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&second.fx_plasma_sparks).unwrap(),
         fs::read(&second.fx_ember_fountain).unwrap(),
         fs::read(&second.fx_magic_aura).unwrap(),
+        fs::read(&second.scene_world).unwrap(),
+        fs::read(&second.terrain_highland_valley).unwrap(),
+        fs::read(&second.navmesh_highland_valley).unwrap(),
+        fs::read(&second.bt_patrol_guard).unwrap(),
+        fs::read(&second.fsm_npc_guardian).unwrap(),
+        fs::read(&second.ui_world_hud).unwrap(),
+        fs::read(&second.input_gameplay).unwrap(),
     ];
-    assert_eq!(first_bytes.len(), 15);
+    assert_eq!(first_bytes.len(), 22);
     for (idx, (a, b)) in first_bytes.iter().zip(second_bytes.iter()).enumerate() {
         assert_eq!(a, b, "exported showcase asset #{idx} was not byte-deterministic");
     }
 
     let reloaded_3d = load_scene_ron(&second.scene_3d).expect("reload 3D scene");
     let reloaded_2d = load_scene_ron(&second.scene_2d).expect("reload 2D scene");
+    let reloaded_world = load_scene_ron(&second.scene_world).expect("reload world scene");
     assert!(reloaded_3d.entity_count() >= 27);
     assert!(reloaded_2d.entity_count() >= 20);
+    assert!(reloaded_world.entity_count() >= 12);
 }
 
 #[test]
@@ -905,5 +921,218 @@ fn headless_m3_deferred_forward_and_meshlets_render() {
     assert!(
         warnings_or_errors.is_empty(),
         "unexpected runtime warnings/errors: {warnings_or_errors:?}"
+    );
+}
+
+#[test]
+fn committed_world_showcase_streams_ai_input_and_renders_m4() {
+    use std::time::{Duration, Instant};
+
+    use aether_ai::{BehaviorTreeAsset, FsmAsset, NavMesh};
+    use aether_assets::{AssetKind, AssetServer};
+    use aether_core::{InputMap, KeyCode};
+    use aether_terrain::TerrainAsset;
+    use aether_ui::UiDocument;
+
+    let assets_root = showcase_assets_dir();
+
+    // 1. Validate standalone M4 assets and .meta sidecar indexing via AssetServer.
+    let terrain = TerrainAsset::load_ron(assets_root.join("terrain/highland_valley.terrain.ron"))
+        .expect("load highland_valley.terrain.ron");
+    assert_eq!(terrain.width, 65);
+    assert_eq!(terrain.depth, 65);
+
+    let nav = NavMesh::load_ron(assets_root.join("navmesh/highland_valley.navmesh.ron"))
+        .expect("load highland_valley.navmesh.ron");
+    assert!(nav.polygons.len() >= 10, "expected rich valley navmesh, got {} polys", nav.polygons.len());
+
+    let bt = BehaviorTreeAsset::load_ron(assets_root.join("ai/patrol_guard.bt.ron"))
+        .expect("load patrol_guard.bt.ron");
+    assert!(bt.validate().is_ok());
+
+    let fsm = FsmAsset::load_ron(assets_root.join("ai/npc_guardian.fsm.ron"))
+        .expect("load npc_guardian.fsm.ron");
+    assert_eq!(fsm.states.len(), 4);
+
+    let ui_doc = UiDocument::load_ron(assets_root.join("ui/world_hud.ui.ron"))
+        .expect("load world_hud.ui.ron");
+    assert!(ui_doc.find_by_name("PartitionStatus").is_some());
+    assert!(ui_doc.find_by_name("AiStatus").is_some());
+    assert!(ui_doc.find_by_name("NavStatus").is_some());
+
+    let input_map = InputMap::load_ron(assets_root.join("input/gameplay.input.ron"))
+        .expect("load gameplay.input.ron");
+    assert!(input_map.get_action("Move").is_some());
+    assert!(input_map.get_action("Jump").is_some());
+
+    for rel in [
+        "terrain/highland_valley.terrain.ron.meta",
+        "navmesh/highland_valley.navmesh.ron.meta",
+        "ai/patrol_guard.bt.ron.meta",
+        "ai/npc_guardian.fsm.ron.meta",
+        "ui/world_hud.ui.ron.meta",
+        "input/gameplay.input.ron.meta",
+        "scenes/demo_world.aether.ron.meta",
+    ] {
+        assert!(
+            assets_root.join(rel).is_file(),
+            "missing committed meta sidecar: {rel}"
+        );
+    }
+
+    let mut server = AssetServer::new(&assets_root);
+    server.scan().expect("scan showcase assets");
+    assert_eq!(server.entries_of_kind(AssetKind::Terrain).len(), 1);
+    assert_eq!(server.entries_of_kind(AssetKind::NavMesh).len(), 1);
+    assert_eq!(server.entries_of_kind(AssetKind::BehaviorTree).len(), 1);
+    assert_eq!(server.entries_of_kind(AssetKind::Fsm).len(), 1);
+    assert_eq!(server.entries_of_kind(AssetKind::UiDocument).len(), 1);
+    assert_eq!(server.entries_of_kind(AssetKind::InputMap).len(), 1);
+
+    // 2. Load demo_world.aether.ron, verify 3D mode, world streaming, AI movement & InputMap.
+    let scene_world_path = assets_root.join("scenes/demo_world.aether.ron");
+    let cfg = RunnerConfig {
+        scene_path: Some(scene_world_path),
+        assets_root: Some(assets_root),
+        width: 320,
+        height: 180,
+        show_navmesh: false,
+        show_ui_overlay: true,
+        render_path: RenderPath::ForwardPlus,
+        shading_mode: ShadingMode::Lit,
+        ..Default::default()
+    };
+    let mut runner = GameRunner::from_config_headless(&cfg).expect("create world runner");
+    assert!(!runner.is_2d_mode(), "demo_world must run in 3D mode");
+    assert!(!detect_2d_mode(&runner.scene));
+
+    runner.start();
+    assert!(runner.has_terrain());
+    assert!(runner.foliage_instance_count() > 50, "expected rich foliage scatter");
+    assert_eq!(runner.navmesh_poly_count(), nav.polygons.len());
+    assert_eq!(runner.ai_agent_count(), 3);
+    assert_eq!(runner.loaded_ui_document_name(), Some("HUD Showcase"));
+
+    // Verify camera starts cleanly above terrain height.
+    let cam_pos = runner.active_camera().position;
+    let cam_ground = runner.terrain_sample_height(cam_pos.x, cam_pos.z).unwrap();
+    assert!(
+        cam_pos.y > cam_ground + 3.0,
+        "camera should float cleanly above terrain: cam_y={} ground_y={cam_ground}",
+        cam_pos.y
+    );
+
+    let start_guards = runner.ai_agent_states();
+    assert_eq!(start_guards.len(), 3);
+
+    // Step simulation while giving rayon threads time to finish async World Partition cell loads.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for step in 0..90 {
+        runner.step_fixed(1.0 / 60.0);
+        if step >= 45 {
+            let st = runner.world_partition_stats();
+            if st.loaded_cells > 0 && st.loading_cells == 0 {
+                break;
+            }
+            if Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    while Instant::now() < deadline {
+        let st = runner.world_partition_stats();
+        if st.loaded_cells > 0 && st.loading_cells == 0 {
+            break;
+        }
+        runner.step_fixed(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let wp = runner.world_partition_stats();
+    assert!(
+        wp.loaded_cells > 0 && wp.loading_cells == 0,
+        "expected async World Partition cells loaded: {wp:?}"
+    );
+
+    let end_guards = runner.ai_agent_states();
+    assert_eq!(end_guards.len(), 3);
+    let mut moved_count = 0usize;
+    for ((name0, p0, _), (name1, p1, state1)) in start_guards.iter().zip(end_guards.iter()) {
+        assert_eq!(name0, name1);
+        assert_eq!(state1, "PATROL", "guard {name1} should transition into PATROL");
+        let h = runner.terrain_sample_height(p1.x, p1.z).unwrap();
+        assert!(
+            (p1.y - h).abs() < 0.05,
+            "guard {name1} should stay grounded on terrain: y={} vs ground={h}",
+            p1.y
+        );
+        if p0.distance(*p1) > 0.25 {
+            moved_count += 1;
+        }
+    }
+    assert!(
+        moved_count >= 2,
+        "expected guards to move along valley road via Crowd + BT: start={start_guards:?} end={end_guards:?}"
+    );
+
+    // Verify HeroBiped guards populate animated skin matrices.
+    for gname in ["Guard_Alpha", "Guard_Beta", "Guard_Gamma"] {
+        let ent = runner.scene.find_by_name(gname).expect(gname);
+        let bones = &runner.scene.world.get::<&SkinnedMesh>(ent).unwrap().bone_matrices;
+        assert_eq!(bones.len(), 9, "{gname} should have 9 skinning joints");
+    }
+
+    // 3. Evaluate InputMap actions against runner.input.
+    runner.input.begin_frame();
+    runner.input.set_key(KeyCode::W, true);
+    runner.input.set_key(KeyCode::D, true);
+    runner.input.set_key(KeyCode::Space, true);
+    let move_axis = runner.action_axis_2d("Move");
+    assert!(move_axis.y > 0.5 && move_axis.x > 0.5, "expected diagonal Move axis, got {move_axis:?}");
+    assert!(move_axis.length() <= 1.001, "Move axis must be unit-clamped");
+    assert!(runner.action_pressed("Jump"));
+    assert!(runner.action_just_pressed("Jump"));
+    assert!(!runner.action_pressed("Sprint"));
+
+    // 4. Headless render: normal (with HUD), --show-navmesh, and --no-ui modes.
+    let ctx = GpuContext::new_headless().expect("headless gpu context");
+    let mut renderer =
+        ViewportRenderer::new_headless(&ctx, cfg.width, cfg.height).expect("headless renderer");
+
+    runner.show_navmesh = false;
+    runner.show_ui_overlay = false;
+    let bare_stats = runner.render_into(&mut renderer);
+    assert_eq!(bare_stats.dynamic_meshes, 3, "expected terrain, voxel_cave, spline_road");
+    assert_eq!(
+        bare_stats.foliage_instances as usize,
+        runner.foliage_instance_count()
+    );
+    assert_eq!(bare_stats.ui_quads, 0);
+    let bare_rgba = renderer.readback_rgba().expect("bare readback");
+
+    runner.show_navmesh = false;
+    runner.show_ui_overlay = true;
+    let hud_stats = runner.render_into(&mut renderer);
+    assert!(hud_stats.ui_quads > 0, "expected UI HUD quads when overlay enabled");
+    let hud_rgba = renderer.readback_rgba().expect("hud readback");
+    assert_ne!(bare_rgba, hud_rgba, "UI HUD overlay must visibly alter rendered frame");
+
+    runner.show_navmesh = true;
+    runner.show_ui_overlay = true;
+    let nav_stats = runner.render_into(&mut renderer);
+    assert!(nav_stats.draw_calls > hud_stats.draw_calls);
+    assert!(nav_stats.ui_quads > 0);
+    let nav_rgba = renderer.readback_rgba().expect("navmesh readback");
+    assert_ne!(hud_rgba, nav_rgba, "--show-navmesh must visibly alter rendered frame");
+
+    let warnings_or_errors: Vec<_> = runner
+        .logs
+        .entries()
+        .into_iter()
+        .filter(|e| e.level == LogLevel::Error || e.level == LogLevel::Warn)
+        .collect();
+    assert!(
+        warnings_or_errors.is_empty(),
+        "unexpected demo_world warnings/errors: {warnings_or_errors:?}"
     );
 }

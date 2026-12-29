@@ -4,22 +4,27 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use aether_ai::{bake_navmesh, BehaviorTreeAsset, FsmAsset, NavBuildConfig, NavMesh};
 use aether_animation::{AnimStateMachine, SequenceAsset};
-use aether_assets::BUILTIN_RIGGED_BIPED;
-use aether_core::{EntityGuid, FieldValue};
+use aether_assets::{AssetId, AssetKind, AssetMeta, MeshData, BUILTIN_RIGGED_BIPED};
+use aether_core::{EntityGuid, FieldValue, InputMap};
 use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
 use aether_render::ViewportCamera;
 use aether_scene::serialization::pretty_config;
 use aether_scene::{
-    create_prefab_variant, instantiate_prefab, save_prefab_ron, AudioListenerTag, BlueprintRef,
-    BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
-    Collider3DShape, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
-    MeshSource, Name, ParticleEmitterComponent, PostProcessVolume, PrefabData, PrimitiveKind,
-    RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, SequencePlayerRef, SerializedScene,
-    SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform, VirtualCamera,
+    create_prefab_variant, instantiate_prefab, save_prefab_ron, AudioListenerTag, BehaviorTreeRef,
+    BlueprintRef, BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape,
+    Collider3DDesc, Collider3DShape, FsmRef, Light2D, Light2DKind, LightComponent, LightKind,
+    MaterialData, MeshRenderer, MeshSource, Name, NavAgentComponent, ParticleEmitterComponent,
+    PostProcessVolume, PrefabData, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
+    Scene, SequencePlayerRef, SerializedScene, SkinnedMesh, SplineComponent, Sprite2D, Tag,
+    TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
+    VoxelTerrainComponent, WorldPartitionComponent,
 };
 use aether_scripting::BlueprintGraph;
+use aether_terrain::{build_terrain_mesh, Spline3D, TerrainAsset};
+use aether_ui::UiDocument;
 use anyhow::{Context, Result};
 use glam::{Quat, Vec2, Vec3};
 use uuid::Uuid;
@@ -33,6 +38,7 @@ const DEMO_3D_ORBIT_LIGHT_SEED: u128 = 0x1081;
 pub struct ShowcaseAssetPaths {
     pub scene_3d: PathBuf,
     pub scene_2d: PathBuf,
+    pub scene_world: PathBuf,
     pub blueprint_spin_bob: PathBuf,
     pub script_orbit_light: PathBuf,
     pub script_beacon_2d: PathBuf,
@@ -46,6 +52,12 @@ pub struct ShowcaseAssetPaths {
     pub fx_plasma_sparks: PathBuf,
     pub fx_ember_fountain: PathBuf,
     pub fx_magic_aura: PathBuf,
+    pub terrain_highland_valley: PathBuf,
+    pub navmesh_highland_valley: PathBuf,
+    pub bt_patrol_guard: PathBuf,
+    pub fsm_npc_guardian: PathBuf,
+    pub ui_world_hud: PathBuf,
+    pub input_gameplay: PathBuf,
 }
 
 /// Deterministic UUID generator so exported showcase assets stay byte-stable across runs.
@@ -1492,6 +1504,417 @@ pub fn build_demo_2d_scene() -> Scene {
     scene
 }
 
+/// Extracts triangle tuples from an indexed [`MeshData`] in index order.
+pub(crate) fn mesh_triangles(mesh: &MeshData) -> Vec<(Vec3, Vec3, Vec3)> {
+    mesh.indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter_map(|tri| {
+            let v0 = mesh.vertices.get(tri[0] as usize)?;
+            let v1 = mesh.vertices.get(tri[1] as usize)?;
+            let v2 = mesh.vertices.get(tri[2] as usize)?;
+            Some((
+                Vec3::from(v0.position),
+                Vec3::from(v1.position),
+                Vec3::from(v2.position),
+            ))
+        })
+        .collect()
+}
+
+/// Returns the canonical Highland Valley terrain with the winding valley road carved cleanly into it.
+pub fn build_carved_highland_valley() -> (TerrainAsset, Spline3D) {
+    let mut terrain = TerrainAsset::preset_highland_valley();
+    let mut road = Spline3D::preset_valley_road(&terrain);
+    road.conform_to_terrain(&terrain, 0.0);
+    road.carve_into_terrain(&mut terrain, 2.8, 1);
+    road.conform_to_terrain(&terrain, 0.02);
+    (terrain, road)
+}
+
+/// Builds a deterministic NavMesh baked from the carved Highland Valley terrain mesh.
+pub(crate) fn build_highland_valley_navmesh(terrain: &TerrainAsset) -> NavMesh {
+    let mesh = build_terrain_mesh(terrain);
+    let tris = mesh_triangles(&mesh);
+    bake_navmesh(&tris, &NavBuildConfig::default())
+}
+
+/// Builds the canonical M4 open-world showcase scene (`assets/scenes/demo_world.aether.ron`).
+///
+/// Features the carved Highland Valley heightfield, sculpted Surface Nets `StoneCaveArch`,
+/// `ValleyRoad` spline, procedural foliage scatter, async `WorldStreamer`, 3 patrolling
+/// `HeroBiped` guards driven by NavMesh + Crowd + BehaviorTree + FSM, golden-hour lighting,
+/// campfire embers, atmospheric fog, and Retained UI HUD canvas.
+pub fn build_demo_world_scene() -> Scene {
+    let (terrain, road) = build_carved_highland_valley();
+    let mut scene = Scene::new("Aether Highland World Showcase");
+
+    // Scenic elevated vista overlooking the valley road, cave arch, forest, and patrolling guards.
+    let cam_x = 10.5_f32;
+    let cam_z = 22.0_f32;
+    let cam_y = terrain.sample_height(cam_x, cam_z).max(7.0) + 3.2;
+    let cam_target_y = terrain.sample_height(-2.4, -3.5) + 3.1;
+    let cam_pose = ViewportCamera::from_look_at(
+        Vec3::new(cam_x, cam_y, cam_z),
+        Vec3::new(-2.4, cam_target_y, -3.5),
+        Vec3::Y,
+        48.0,
+    );
+    let main_cam = spawn_named(
+        &mut scene,
+        0x3001,
+        "MainCamera",
+        Transform::from_pos_rot_scale(cam_pose.position, cam_pose.rotation, Vec3::ONE),
+    );
+    let _ = scene.world.insert_one(
+        main_cam,
+        CameraComponent {
+            projection: CameraProjection::Perspective { fov_y_deg: 48.0 },
+            near: 0.15,
+            far: 250.0,
+            is_primary: true,
+            clear_color: [0.18, 0.24, 0.34, 1.0],
+        },
+    );
+    let _ = scene.world.insert_one(main_cam, AudioListenerTag);
+
+    // Multi-biome heightfield terrain (white material tint lets Vertex3D splat colors shine).
+    let highland = spawn_named(&mut scene, 0x3010, "HighlandTerrain", Transform::default());
+    let _ = scene.world.insert_one(
+        highland,
+        TerrainComponent {
+            asset_path: "terrain/highland_valley.terrain.ron".to_string(),
+            cast_shadows: true,
+            enable_foliage: true,
+            foliage_seed: 42,
+            foliage_density: 1.0,
+            show_splines: true,
+        },
+    );
+    let _ = scene.world.insert_one(
+        highland,
+        MeshRenderer {
+            mesh: MeshSource::Asset("dynamic://terrain".to_string()),
+            material: MaterialData {
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                metallic: 0.0,
+                roughness: 0.88,
+                ..Default::default()
+            },
+            cast_shadows: true,
+            visible: true,
+            use_meshlets: false,
+        },
+    );
+
+    // Sculpted Surface Nets stone arch cave grounded solidly on the western valley clearing.
+    let arch_x = -8.5_f32;
+    let arch_z = -4.2_f32;
+    let arch_y = terrain.sample_height(arch_x, arch_z) - 0.70;
+    let cave_arch = spawn_named(
+        &mut scene,
+        0x3011,
+        "StoneCaveArch",
+        Transform::from_pos_rot_scale(
+            Vec3::new(arch_x, arch_y, arch_z),
+            Quat::from_rotation_y(28.0_f32.to_radians()),
+            Vec3::ONE,
+        ),
+    );
+    let _ = scene.world.insert_one(
+        cave_arch,
+        VoxelTerrainComponent {
+            visible: true,
+            preset: "stone_arch_cave".to_string(),
+            voxel_size: 0.45,
+            seed: 7,
+        },
+    );
+    let _ = scene.world.insert_one(
+        cave_arch,
+        MeshRenderer {
+            mesh: MeshSource::Asset("dynamic://voxel_cave".to_string()),
+            material: MaterialData {
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                metallic: 0.02,
+                roughness: 0.84,
+                ..Default::default()
+            },
+            cast_shadows: true,
+            visible: true,
+            use_meshlets: false,
+        },
+    );
+
+    // Winding valley road conformed to the carved heightfield.
+    let valley_road = spawn_named(&mut scene, 0x3012, "ValleyRoad", Transform::default());
+    let _ = scene.world.insert_one(
+        valley_road,
+        SplineComponent {
+            name: road.name.clone(),
+            closed: road.closed,
+            width: 3.4,
+            kind: "road".to_string(),
+            points: road.points.iter().map(|p| p.position.to_array()).collect(),
+            conform_to_terrain: true,
+        },
+    );
+    let _ = scene.world.insert_one(
+        valley_road,
+        MeshRenderer {
+            mesh: MeshSource::Asset("dynamic://spline_road".to_string()),
+            material: MaterialData {
+                base_color: [0.86, 0.74, 0.58, 1.0],
+                metallic: 0.0,
+                roughness: 0.90,
+                ..Default::default()
+            },
+            cast_shadows: false,
+            visible: true,
+            use_meshlets: false,
+        },
+    );
+
+    // Asynchronous World Partition streaming configuration.
+    let world_streamer = spawn_named(&mut scene, 0x3013, "WorldStreamer", Transform::default());
+    let _ = scene.world.insert_one(
+        world_streamer,
+        WorldPartitionComponent {
+            cell_size: 16.0,
+            load_radius: 42.0,
+            unload_radius: 56.0,
+            enabled: true,
+        },
+    );
+
+    // Three patrolling rigged biped guards spaced along the winding valley road.
+    struct GuardSpec {
+        seed: u128,
+        name: &'static str,
+        road_t: f32,
+        color: [f32; 4],
+        metallic: f32,
+        roughness: f32,
+    }
+    let guard_specs = [
+        GuardSpec {
+            seed: 0x3020,
+            name: "Guard_Alpha",
+            road_t: 0.34,
+            color: [0.68, 0.80, 0.96, 1.0],
+            metallic: 0.68,
+            roughness: 0.28,
+        },
+        GuardSpec {
+            seed: 0x3021,
+            name: "Guard_Beta",
+            road_t: 0.50,
+            color: [0.92, 0.76, 0.42, 1.0],
+            metallic: 0.78,
+            roughness: 0.26,
+        },
+        GuardSpec {
+            seed: 0x3022,
+            name: "Guard_Gamma",
+            road_t: 0.62,
+            color: [0.42, 0.84, 0.62, 1.0],
+            metallic: 0.60,
+            roughness: 0.30,
+        },
+    ];
+    for spec in guard_specs {
+        let GuardSpec {
+            seed,
+            name,
+            road_t,
+            color,
+            metallic,
+            roughness,
+        } = spec;
+        let (pt, _) = road.evaluate(road_t);
+        let fwd = road.tangent(road_t);
+        let yaw = (-fwd.x).atan2(-fwd.z);
+        let ground_y = terrain.sample_height(pt.x, pt.z);
+        let guard = spawn_named(
+            &mut scene,
+            seed,
+            name,
+            Transform::from_pos_rot_scale(
+                Vec3::new(pt.x, ground_y, pt.z),
+                Quat::from_rotation_y(yaw),
+                Vec3::splat(1.15),
+            ),
+        );
+        let _ = scene.world.insert_one(
+            guard,
+            MeshRenderer {
+                mesh: MeshSource::Asset(BUILTIN_RIGGED_BIPED.to_string()),
+                material: MaterialData {
+                    base_color: color,
+                    metallic,
+                    roughness,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+        let _ = scene.world.insert_one(
+            guard,
+            SkinnedMesh {
+                skeleton_asset: BUILTIN_RIGGED_BIPED.to_string(),
+                animator_asset: None,
+                active_clip: Some("Walk".to_string()),
+                speed: 1.0,
+                playing: true,
+                blend_param: 1.0,
+                bone_matrices: Vec::new(),
+            },
+        );
+        let _ = scene.world.insert_one(
+            guard,
+            NavAgentComponent {
+                radius: 0.55,
+                height: 1.8,
+                max_speed: 2.6,
+                acceleration: 8.0,
+                target: None,
+                active: true,
+            },
+        );
+        let _ = scene.world.insert_one(
+            guard,
+            BehaviorTreeRef {
+                path: "ai/patrol_guard.bt.ron".to_string(),
+                enabled: true,
+            },
+        );
+        let _ = scene.world.insert_one(
+            guard,
+            FsmRef {
+                path: "ai/npc_guardian.fsm.ron".to_string(),
+                enabled: true,
+            },
+        );
+    }
+
+    // Golden-hour directional sunlight carving long shadows across ridges, trees, and cave arch.
+    let sun_pose = ViewportCamera::from_look_at(
+        Vec3::new(22.0, 13.5, 10.0),
+        Vec3::new(-4.0, 2.0, -4.0),
+        Vec3::Y,
+        60.0,
+    );
+    let sun = spawn_named(
+        &mut scene,
+        0x3030,
+        "SunLight",
+        Transform::from_pos_rot_scale(sun_pose.position, sun_pose.rotation, Vec3::ONE),
+    );
+    let _ = scene.world.insert_one(
+        sun,
+        LightComponent {
+            kind: LightKind::Directional,
+            color: [1.0, 0.88, 0.68],
+            intensity: 3.4,
+            cast_shadows: true,
+        },
+    );
+
+    // Subtle warm golden atmospheric fog, balanced exposure, and mild bloom.
+    let post_process = spawn_named(&mut scene, 0x3031, "GlobalPostProcess", Transform::default());
+    let _ = scene.world.insert_one(
+        post_process,
+        PostProcessVolume {
+            is_global: true,
+            exposure: 1.05,
+            bloom_intensity: 0.25,
+            bloom_threshold: 1.05,
+            ssao_strength: 0.50,
+            ssgi_intensity: 0.42,
+            fog_enabled: true,
+            fog_density: 0.008,
+            fog_color: [0.88, 0.72, 0.54],
+            fog_height_falloff: 0.16,
+            fog_scattering: 0.62,
+            vignette_intensity: 0.12,
+            chromatic_aberration: 0.0,
+            saturation: 1.08,
+            contrast: 1.05,
+            temperature: 0.08,
+            tint: 0.0,
+            ..Default::default()
+        },
+    );
+
+    // Campfire embers and subtle warm fill light right at the stone cave arch clearing.
+    let fire_x = -5.2_f32;
+    let fire_z = 0.8_f32;
+    let fire_y = terrain.sample_height(fire_x, fire_z) + 0.12;
+    let campfire = spawn_named(
+        &mut scene,
+        0x3032,
+        "CampfireEmbers",
+        Transform::from_position(Vec3::new(fire_x, fire_y, fire_z)),
+    );
+    let _ = scene.world.insert_one(
+        campfire,
+        ParticleEmitterComponent {
+            asset_path: "fx/ember_fountain.fx.ron".to_string(),
+            playing: true,
+            seed: 91,
+            intensity_scale: 1.0,
+            preset_fallback: Some("ember_fountain".to_string()),
+        },
+    );
+
+    let campfire_light = spawn_named(
+        &mut scene,
+        0x3033,
+        "CampfireLight",
+        Transform::from_position(Vec3::new(fire_x, fire_y + 0.85, fire_z)),
+    );
+    let _ = scene.world.insert_one(
+        campfire_light,
+        LightComponent {
+            kind: LightKind::Point { range: 14.0 },
+            color: [1.0, 0.56, 0.18],
+            intensity: 12.0,
+            cast_shadows: false,
+        },
+    );
+
+    // Retained UI HUD canvas displaying live World Partition, AI guard, and NavMesh status.
+    let hud_canvas = spawn_named(&mut scene, 0x3040, "WorldHudCanvas", Transform::default());
+    let _ = scene.world.insert_one(
+        hud_canvas,
+        UiCanvasComponent {
+            asset_path: "ui/world_hud.ui.ron".to_string(),
+            enabled: true,
+            sort_order: 0,
+        },
+    );
+
+    rebuild_scene_with_fresh_guids(scene)
+}
+
+fn write_asset_meta(asset_path: &Path, seed: u128, kind: AssetKind) -> Result<()> {
+    let mut name = asset_path.as_os_str().to_os_string();
+    name.push(".meta");
+    let meta_path = PathBuf::from(name);
+    let meta = AssetMeta {
+        id: AssetId(Uuid::from_u128(
+            0xAE74_E400_0000_0000_0000_0000_0000_0000u128 | seed,
+        )),
+        kind,
+    };
+    let text = ron::ser::to_string_pretty(&meta, ron::ser::PrettyConfig::default())
+        .with_context(|| format!("serialize meta {}", meta_path.display()))?;
+    write_text_file(&meta_path, &text)
+}
+
 /// Deterministically sorts entries inside named RON map blocks (e.g. `variant_overrides: { ... }`)
 /// so files serialized from `HashMap` stay byte-identical across runs and processes.
 fn sort_ron_map_blocks(input: &str, field_names: &[&str]) -> String {
@@ -1649,11 +2072,13 @@ fn save_prefab_deterministic(prefab: &PrefabData, path: &Path) -> Result<()> {
     write_text_file(path, &sorted)
 }
 
-/// Writes all canonical M1 + M2 + M3 showcase scenes, Blueprint, Rhai scripts, material graphs,
-/// animation state machine, cinematic sequence, FX particle systems, and prefabs under `assets_root`.
+/// Writes all canonical M1 + M2 + M3 + M4 showcase scenes, Blueprint, Rhai scripts, material
+/// graphs, animation state machine, cinematic sequence, FX particle systems, prefabs, terrain,
+/// navmesh, AI assets, UI HUD document, and input map under `assets_root`.
 pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let scene_3d = assets_root.join("scenes/demo_3d.aether.ron");
     let scene_2d = assets_root.join("scenes/demo_2d.aether.ron");
+    let scene_world = assets_root.join("scenes/demo_world.aether.ron");
     let blueprint_spin_bob = assets_root.join("blueprints/spin_and_bob.bp.ron");
     let script_orbit_light = assets_root.join("scripts/orbit_light.rhai");
     let script_beacon_2d = assets_root.join("scripts/beacon_2d.rhai");
@@ -1667,6 +2092,12 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let fx_plasma_sparks = assets_root.join("fx/plasma_sparks.fx.ron");
     let fx_ember_fountain = assets_root.join("fx/ember_fountain.fx.ron");
     let fx_magic_aura = assets_root.join("fx/magic_aura.fx.ron");
+    let terrain_highland_valley = assets_root.join("terrain/highland_valley.terrain.ron");
+    let navmesh_highland_valley = assets_root.join("navmesh/highland_valley.navmesh.ron");
+    let bt_patrol_guard = assets_root.join("ai/patrol_guard.bt.ron");
+    let fsm_npc_guardian = assets_root.join("ai/npc_guardian.fsm.ron");
+    let ui_world_hud = assets_root.join("ui/world_hud.ui.ron");
+    let input_gameplay = assets_root.join("input/gameplay.input.ron");
 
     let bp = BlueprintGraph::demo_spin_and_bob();
     bp.save_ron(&blueprint_spin_bob)
@@ -1731,9 +2162,49 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let s2d = build_demo_2d_scene();
     save_scene_deterministic(&s2d, &scene_2d)?;
 
+    // M4 open-world showcase assets and deterministic .meta sidecars.
+    let (carved_terrain, _) = build_carved_highland_valley();
+    carved_terrain
+        .save_ron(&terrain_highland_valley)
+        .with_context(|| format!("write {}", terrain_highland_valley.display()))?;
+    write_asset_meta(&terrain_highland_valley, 0x0101, AssetKind::Terrain)?;
+
+    let navmesh = build_highland_valley_navmesh(&carved_terrain);
+    navmesh
+        .save_ron(&navmesh_highland_valley)
+        .with_context(|| format!("write {}", navmesh_highland_valley.display()))?;
+    write_asset_meta(&navmesh_highland_valley, 0x0102, AssetKind::NavMesh)?;
+
+    let bt = BehaviorTreeAsset::preset_patrol_guard();
+    bt.save_ron(&bt_patrol_guard)
+        .with_context(|| format!("write {}", bt_patrol_guard.display()))?;
+    write_asset_meta(&bt_patrol_guard, 0x0103, AssetKind::BehaviorTree)?;
+
+    let fsm = FsmAsset::preset_npc_guardian();
+    fsm.save_ron(&fsm_npc_guardian)
+        .with_context(|| format!("write {}", fsm_npc_guardian.display()))?;
+    write_asset_meta(&fsm_npc_guardian, 0x0104, AssetKind::Fsm)?;
+
+    let hud_doc = UiDocument::preset_hud_showcase();
+    hud_doc
+        .save_ron(&ui_world_hud)
+        .with_context(|| format!("write {}", ui_world_hud.display()))?;
+    write_asset_meta(&ui_world_hud, 0x0105, AssetKind::UiDocument)?;
+
+    let input_map = InputMap::preset_default_gameplay();
+    input_map
+        .save_ron(&input_gameplay)
+        .with_context(|| format!("write {}", input_gameplay.display()))?;
+    write_asset_meta(&input_gameplay, 0x0106, AssetKind::InputMap)?;
+
+    let sworld = build_demo_world_scene();
+    save_scene_deterministic(&sworld, &scene_world)?;
+    write_asset_meta(&scene_world, 0x0107, AssetKind::Scene)?;
+
     Ok(ShowcaseAssetPaths {
         scene_3d,
         scene_2d,
+        scene_world,
         blueprint_spin_bob,
         script_orbit_light,
         script_beacon_2d,
@@ -1747,5 +2218,11 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
         fx_plasma_sparks,
         fx_ember_fountain,
         fx_magic_aura,
+        terrain_highland_valley,
+        navmesh_highland_valley,
+        bt_patrol_guard,
+        fsm_npc_guardian,
+        ui_world_hud,
+        input_gameplay,
     })
 }

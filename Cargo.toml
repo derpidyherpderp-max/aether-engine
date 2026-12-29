@@ -12,6 +12,9 @@ members = [
     "crates/aether-animation",
     "crates/aether-meshlet",
     "crates/aether-fx",
+    "crates/aether-terrain",
+    "crates/aether-ai",
+    "crates/aether-ui",
     "crates/aether-editor",
     "crates/aether-runtime",
 ]
@@ -34,6 +37,9 @@ aether-material = { path = "crates/aether-material" }
 aether-animation = { path = "crates/aether-animation" }
 aether-meshlet = { path = "crates/aether-meshlet" }
 aether-fx = { path = "crates/aether-fx" }
+aether-terrain = { path = "crates/aether-terrain" }
+aether-ai = { path = "crates/aether-ai" }
+aether-ui = { path = "crates/aether-ui" }
 
 # Graphics, Windowing & Studio UI (aligned to egui-wgpu 0.38.1 -> wgpu ^30.0)
 wgpu = "30.0.2"

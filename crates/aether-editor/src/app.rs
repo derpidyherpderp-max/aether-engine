@@ -3,12 +3,14 @@
 use egui::{CentralPanel, Margin, Panel, Stroke, Ui, WidgetText};
 use egui_dock::{DockArea, TabViewer};
 
+use crate::ai_panel;
 use crate::audio_mixer_panel;
 use crate::blueprint_panel;
 use crate::console_panel;
 use crate::content_panel;
 use crate::dock::EditorTab;
 use crate::fx_panel;
+use crate::input_panel;
 use crate::inspector_panel;
 use crate::outliner_panel;
 use crate::profiler_panel;
@@ -16,9 +18,11 @@ use crate::script_panel;
 use crate::sequencer_panel;
 use crate::shader_graph_panel;
 use crate::state::EditorApp;
+use crate::terrain_panel;
 use crate::theme;
 use crate::tilemap_panel;
 use crate::toolbar;
+use crate::ui_panel;
 use crate::viewport_panel;
 
 struct EditorTabViewer<'a> {
@@ -43,6 +47,10 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::Inspector => inspector_panel::show(self.app, ui),
             EditorTab::ShaderGraph => shader_graph_panel::show(self.app, ui),
             EditorTab::AetherFx => fx_panel::show(self.app, ui),
+            EditorTab::Terrain => terrain_panel::show(self.app, ui),
+            EditorTab::BehaviorTree => ai_panel::show(self.app, ui),
+            EditorTab::UiDesigner => ui_panel::show(self.app, ui),
+            EditorTab::InputMap => input_panel::show(self.app, ui),
             EditorTab::Blueprint => blueprint_panel::show(self.app, ui),
             EditorTab::Script => script_panel::show(self.app, ui),
             EditorTab::Sequencer => sequencer_panel::show(self.app, ui),
@@ -63,6 +71,10 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::Viewport
             | EditorTab::ShaderGraph
             | EditorTab::AetherFx
+            | EditorTab::Terrain
+            | EditorTab::BehaviorTree
+            | EditorTab::UiDesigner
+            | EditorTab::InputMap
             | EditorTab::Blueprint
             | EditorTab::Script
             | EditorTab::Sequencer

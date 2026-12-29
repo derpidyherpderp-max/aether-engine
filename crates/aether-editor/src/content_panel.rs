@@ -24,6 +24,12 @@ fn kind_badge(kind: AssetKind) -> (&'static str, Color32) {
         AssetKind::Sequence => ("SEQ", Color32::from_rgb(0xFB, 0x92, 0x3C)),
         AssetKind::Tilemap => ("TMAP", Color32::from_rgb(0x34, 0xD3, 0x99)),
         AssetKind::Audio => ("AUDIO", Color32::from_rgb(0xFB, 0x71, 0x85)),
+        AssetKind::Terrain => ("TERRAIN", theme::ACCENT_GREEN),
+        AssetKind::NavMesh => ("NAVMESH", Color32::from_rgb(0x14, 0xE0, 0xFF)),
+        AssetKind::BehaviorTree => ("BT", theme::ACCENT_VIOLET),
+        AssetKind::Fsm => ("FSM", theme::ACCENT_AMBER),
+        AssetKind::UiDocument => ("UI", theme::ACCENT_TEAL),
+        AssetKind::InputMap => ("INPUT", theme::ACCENT_CYAN),
         AssetKind::Unknown => ("FILE", theme::TEXT_DIM),
     }
 }
@@ -37,6 +43,12 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut open_fx: Option<String> = None;
     let mut open_seq: Option<String> = None;
     let mut open_tilemap = false;
+    let mut open_terrain: Option<String> = None;
+    let mut open_navmesh: Option<String> = None;
+    let mut open_bt: Option<String> = None;
+    let mut open_fsm: Option<String> = None;
+    let mut open_ui: Option<String> = None;
+    let mut open_input: Option<String> = None;
     let mut spawn_prefab: Option<String> = None;
     let mut spawn_mesh: Option<String> = None;
     let mut rescan = false;
@@ -54,6 +66,12 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             (None, "All"),
             (Some(AssetKind::Scene), "Scenes"),
             (Some(AssetKind::Prefab), "Prefabs"),
+            (Some(AssetKind::Terrain), "Terrain"),
+            (Some(AssetKind::NavMesh), "NavMesh"),
+            (Some(AssetKind::BehaviorTree), "BT"),
+            (Some(AssetKind::Fsm), "FSM"),
+            (Some(AssetKind::UiDocument), "UI"),
+            (Some(AssetKind::InputMap), "Input"),
             (Some(AssetKind::MaterialGraph), "Shaders"),
             (Some(AssetKind::ParticleFx), "FX"),
             (Some(AssetKind::Sequence), "Sequences"),
@@ -233,6 +251,24 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         AssetKind::Tilemap if ui.small_button("Edit").clicked() => {
                                             open_tilemap = true;
                                         }
+                                        AssetKind::Terrain if ui.small_button("Edit").clicked() => {
+                                            open_terrain = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::NavMesh if ui.small_button("Edit").clicked() => {
+                                            open_navmesh = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::BehaviorTree if ui.small_button("Edit").clicked() => {
+                                            open_bt = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::Fsm if ui.small_button("Edit").clicked() => {
+                                            open_fsm = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::UiDocument if ui.small_button("Edit").clicked() => {
+                                            open_ui = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::InputMap if ui.small_button("Edit").clicked() => {
+                                            open_input = Some(entry.rel_path.clone());
+                                        }
                                         AssetKind::Blueprint if ui.small_button("Edit").clicked() => {
                                             open_bp = Some(entry.rel_path.clone());
                                         }
@@ -262,6 +298,12 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 AssetKind::ParticleFx => open_fx = Some(entry.rel_path.clone()),
                                 AssetKind::Sequence => open_seq = Some(entry.rel_path.clone()),
                                 AssetKind::Tilemap => open_tilemap = true,
+                                AssetKind::Terrain => open_terrain = Some(entry.rel_path.clone()),
+                                AssetKind::NavMesh => open_navmesh = Some(entry.rel_path.clone()),
+                                AssetKind::BehaviorTree => open_bt = Some(entry.rel_path.clone()),
+                                AssetKind::Fsm => open_fsm = Some(entry.rel_path.clone()),
+                                AssetKind::UiDocument => open_ui = Some(entry.rel_path.clone()),
+                                AssetKind::InputMap => open_input = Some(entry.rel_path.clone()),
                                 AssetKind::Blueprint => open_bp = Some(entry.rel_path.clone()),
                                 AssetKind::Script => open_script = Some(entry.rel_path.clone()),
                                 AssetKind::Prefab => spawn_prefab = Some(entry.rel_path.clone()),
@@ -288,6 +330,24 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if open_tilemap {
         crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Tilemap);
+    }
+    if let Some(p) = open_terrain {
+        app.open_terrain_asset(&p);
+    }
+    if let Some(p) = open_navmesh {
+        app.open_navmesh_asset(&p);
+    }
+    if let Some(p) = open_bt {
+        app.open_bt_asset(&p);
+    }
+    if let Some(p) = open_fsm {
+        app.open_fsm_asset(&p);
+    }
+    if let Some(p) = open_ui {
+        app.open_ui_asset(&p);
+    }
+    if let Some(p) = open_input {
+        app.open_input_asset(&p);
     }
     if let Some(p) = open_bp {
         app.open_blueprint(&p);

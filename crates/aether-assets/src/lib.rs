@@ -330,6 +330,49 @@ f 1/1 2/2 3/3
     }
 
     #[test]
+    fn m4_asset_kinds_classify_compound_ron_suffixes() {
+        let cases = [
+            ("worlds/valley.terrain.ron", AssetKind::Terrain),
+            ("worlds/PEAKS.TERRAIN.RON", AssetKind::Terrain),
+            ("nav/level1.navmesh.ron", AssetKind::NavMesh),
+            ("nav/CITY.NAVMESH.RON", AssetKind::NavMesh),
+            ("ai/guard.bt.ron", AssetKind::BehaviorTree),
+            ("ai/BOSS.BT.RON", AssetKind::BehaviorTree),
+            ("ai/door.fsm.ron", AssetKind::Fsm),
+            ("ai/PLAYER.FSM.RON", AssetKind::Fsm),
+            ("ui/hud.ui.ron", AssetKind::UiDocument),
+            ("ui/MENU.UI.RON", AssetKind::UiDocument),
+            ("input/gameplay.input.ron", AssetKind::InputMap),
+            ("input/DEFAULT.INPUT.RON", AssetKind::InputMap),
+            ("misc/custom.ron", AssetKind::Unknown),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                AssetKind::from_path(std::path::Path::new(path)),
+                expected,
+                "unexpected kind for {path}"
+            );
+        }
+
+        let tmp = TempDir::new("aether_m4_kinds");
+        fs::write(tmp.0.join("valley.terrain.ron"), "()").expect("write terrain");
+        fs::write(tmp.0.join("level.navmesh.ron"), "()").expect("write navmesh");
+        fs::write(tmp.0.join("guard.bt.ron"), "()").expect("write bt");
+        fs::write(tmp.0.join("door.fsm.ron"), "()").expect("write fsm");
+        fs::write(tmp.0.join("hud.ui.ron"), "()").expect("write ui");
+        fs::write(tmp.0.join("gameplay.input.ron"), "()").expect("write input");
+
+        let mut server = AssetServer::new(&tmp.0);
+        assert_eq!(server.scan().expect("scan"), 6);
+        assert_eq!(server.entries_of_kind(AssetKind::Terrain).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::NavMesh).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::BehaviorTree).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::Fsm).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::UiDocument).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::InputMap).len(), 1);
+    }
+
+    #[test]
     fn skin_vertex_data_layout_and_normalization() {
         assert_eq!(std::mem::size_of::<SkinVertexData>(), 32);
         assert_eq!(std::mem::align_of::<SkinVertexData>(), 4);

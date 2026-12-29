@@ -15,28 +15,34 @@ use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
 use aether_render::{RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportCamera};
 use aether_scene::{
     instantiate_prefab, load_prefab_ron, load_scene_ron, resolve_post_process, save_prefab_ron,
-    save_scene_ron, Active, BlueprintRef, CameraComponent, CameraProjection, CommandHistory,
-    EditorCommand, GlobalTransform, Light2D, LightComponent, LightKind, MaterialData, MeshRenderer,
-    MeshSource, Name, ParticleEmitterComponent, PostProcessVolume, PrefabData, PrimitiveKind,
-    ResolvedCameraPose, ResolvedPostProcess, RhaiScriptRef, Scene, SceneSnapshot,
-    SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform, VirtualCamera,
-    VirtualCameraBrain,
+    save_scene_ron, Active, BehaviorTreeRef, BlueprintRef, CameraComponent, CameraProjection,
+    CommandHistory, EditorCommand, FsmRef, GlobalTransform, Light2D, LightComponent, LightKind,
+    MaterialData, MeshRenderer, MeshSource, Name, ParticleEmitterComponent,
+    PostProcessVolume, PrefabData, PrimitiveKind, ResolvedCameraPose, ResolvedPostProcess,
+    RhaiScriptRef, Scene, SceneSnapshot, SequencePlayerRef, SkinnedMesh, SplineComponent,
+    Sprite2D, Tag, TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
+    VirtualCameraBrain, VoxelTerrainComponent, WorldPartitionComponent,
 };
 use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
     CompileDiagnostic, NodeId, PinId, RhaiScriptRuntime, ScriptDiagnostic,
 };
+use aether_terrain::{Spline3D, SplineControlPoint, SplineKind, WorldPartitionConfig};
 use glam::{Quat, Vec2, Vec3};
 use hecs::Entity;
 
+use crate::ai_panel::AiEditorState;
 use crate::default_scene::{build_default_2d_scene, build_default_3d_scene};
 use crate::dock::{focus_tab, EditorTab, LayoutPreset};
 use crate::fx_panel::{FxEditorState, FxPreset};
 use crate::gizmo::{GizmoAxis, GizmoDragState, GizmoSpace, GizmoTool};
 use crate::host_bridge::EditorScriptHost;
+use crate::input_panel::InputEditorState;
 use crate::sequencer_panel::{apply_sequence_to_scene, emit_sequence_events, SequencerEditorState};
 use crate::shader_graph_panel::ShaderGraphEditorState;
+use crate::terrain_panel::TerrainEditorState;
 use crate::tilemap_panel::TilemapEditorState;
+use crate::ui_panel::UiEditorState;
 
 /// Play-in-Editor simulation state.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -97,6 +103,39 @@ impl ViewportCameraState {
             mode_2d: true,
             ..Self::hero_3d()
         }
+    }
+
+    /// Initializes the viewport camera from the scene's primary `CameraComponent` transform.
+    pub fn from_scene_camera(scene: &Scene) -> Option<Self> {
+        let (_e, gt, cam_cmp) = scene.primary_camera()?;
+        let (_, rot, pos) = gt.0.to_scale_rotation_translation();
+        let rot = if rot.length_squared() > 1e-8 {
+            rot.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let forward = (rot * -Vec3::Z).normalize_or(Vec3::NEG_Z);
+        let distance = 22.0_f32;
+        let pivot = pos + forward * distance;
+        let offset = pos - pivot;
+        let yaw = offset.x.atan2(offset.z);
+        let pitch = (offset.y / distance).clamp(-0.99, 0.99).asin();
+        let (fov_y_deg, ortho_size, mode_2d) = match cam_cmp.projection {
+            CameraProjection::Perspective { fov_y_deg } => (fov_y_deg, 10.5, false),
+            CameraProjection::Orthographic { size } => (46.0, size, true),
+        };
+        Some(Self {
+            pivot,
+            yaw,
+            pitch,
+            distance,
+            fov_y_deg,
+            near: cam_cmp.near,
+            far: cam_cmp.far.max(400.0),
+            ortho_center: pos.truncate(),
+            ortho_size,
+            mode_2d,
+        })
     }
 
     pub fn position_3d(&self) -> Vec3 {
@@ -357,6 +396,12 @@ pub struct EditorApp {
     pub current_preset: LayoutPreset,
     pub shader_graph_editor: ShaderGraphEditorState,
     pub fx_editor: FxEditorState,
+    pub terrain_editor: TerrainEditorState,
+    pub ai_editor: AiEditorState,
+    pub ui_editor: UiEditorState,
+    pub input_editor: InputEditorState,
+    pub show_navmesh: bool,
+    pub show_ui_overlay: bool,
     pub blueprint_editor: BlueprintEditorState,
     pub script_editor: ScriptEditorState,
     pub sequencer_editor: SequencerEditorState,
@@ -427,8 +472,13 @@ impl EditorApp {
             (s, hero, false)
         };
 
+        let has_terrain = scene_has_terrain(&scene);
+        let has_ui_canvas = scene_has_ui_canvas(&scene);
         let camera = if mode_2d {
             ViewportCameraState::default_2d()
+        } else if has_terrain {
+            ViewportCameraState::from_scene_camera(&scene)
+                .unwrap_or_else(ViewportCameraState::hero_3d)
         } else {
             ViewportCameraState::hero_3d()
         };
@@ -487,9 +537,13 @@ impl EditorApp {
         let pending_fx_systems = vec![(fx_editor.path.clone(), fx_editor.asset.clone())];
 
         let sequencer_editor = init_sequencer_for_scene(&scene, &assets);
+        let terrain_editor = TerrainEditorState::default();
+        let ai_editor = AiEditorState::default();
+        let ui_editor = UiEditorState::default();
+        let input_editor = InputEditorState::default();
 
         let entity_count = scene.entity_count();
-        console.info("engine", "Aether Engine Studio v0.3.0 ready");
+        console.info("engine", "Aether Engine Studio v0.4.0 ready");
         console.info(
             "scene",
             format!("Active scene '{}' ({} entities)", scene.name, entity_count),
@@ -499,7 +553,7 @@ impl EditorApp {
         profiler.entity_count = entity_count;
         profiler.record_frame_ms(16.2);
 
-        Self {
+        let mut app = Self {
             scene,
             assets,
             assets_root,
@@ -534,7 +588,7 @@ impl EditorApp {
             mode_2d,
             render_path: RenderPath::ForwardPlus,
             shading_mode: ShadingMode::Lit,
-            show_grid: !mode_2d,
+            show_grid: !mode_2d && !has_terrain,
             enable_csm: true,
             enable_ibl: true,
             enable_ssao: true,
@@ -560,6 +614,12 @@ impl EditorApp {
             current_preset: LayoutPreset::DefaultStudio,
             shader_graph_editor,
             fx_editor,
+            terrain_editor,
+            ai_editor,
+            ui_editor,
+            input_editor,
+            show_navmesh: false,
+            show_ui_overlay: has_ui_canvas || has_terrain,
             blueprint_editor,
             script_editor,
             sequencer_editor,
@@ -587,7 +647,9 @@ impl EditorApp {
             backend_name: "wgpu".to_string(),
             should_exit: false,
             status_toast: None,
-        }
+        };
+        app.sync_m4_from_scene();
+        app
     }
 
     pub fn set_adapter_info(&mut self, name: String, backend: String) {
@@ -663,7 +725,43 @@ impl EditorApp {
             enable_gpu_culling: self.enable_gpu_culling,
             post_process,
             delta_time: self.last_delta_time.clamp(0.0, 0.25),
+            show_navmesh: self.show_navmesh && !self.mode_2d,
+            show_ui_overlay: self.show_ui_overlay,
         }
+    }
+
+    /// Returns `true` when the active scene contains terrain, voxel, spline, or `dynamic://` world meshes.
+    pub fn has_world_scene_content(&self) -> bool {
+        if scene_has_terrain(&self.scene)
+            || self
+                .scene
+                .world
+                .query::<&VoxelTerrainComponent>()
+                .iter()
+                .next()
+                .is_some()
+            || self
+                .scene
+                .world
+                .query::<&SplineComponent>()
+                .iter()
+                .next()
+                .is_some()
+        {
+            return true;
+        }
+        self.scene
+            .world
+            .query::<&MeshRenderer>()
+            .iter()
+            .any(|mr| match &mr.mesh {
+                MeshSource::Asset(p) => {
+                    p.contains("dynamic://terrain")
+                        || p.contains("dynamic://voxel_cave")
+                        || p.contains("dynamic://spline_road")
+                }
+                MeshSource::Primitive(_) => false,
+            })
     }
 
     /// Starts or resumes Play-in-Editor (PIE) simulation.
@@ -743,8 +841,8 @@ impl EditorApp {
         self.console.info("pie", "Play-in-Editor stopped (scene restored)");
     }
 
-    /// Advances live M2/M3 systems (shaders, audio meters, skinning, sequencer, virtual cameras),
-    /// PIE simulation, profiler, and toasts.
+    /// Advances live M2/M3/M4 systems (shaders, audio meters, skinning, sequencer, virtual cameras,
+    /// World Partition streaming, crowd AI), PIE simulation, profiler, and toasts.
     pub fn tick_frame(&mut self, raw_dt: f32) {
         self.time.tick(raw_dt);
         let dt = self.time.delta_secs;
@@ -763,6 +861,12 @@ impl EditorApp {
         // so live previews (waving biped, plasma shader, timeline playback) animate smoothly.
         self.tick_skinned_meshes(dt);
         self.tick_sequencer(dt);
+
+        // Keep World Partition cell statuses streaming live around the camera pivot.
+        self.terrain_editor.tick_world_partition(self.camera.pivot);
+        if self.ai_editor.crowd_sim_running && !self.ai_editor.navmesh.polygons.is_empty() {
+            self.ai_editor.crowd.step(dt, &self.ai_editor.navmesh);
+        }
 
         if self.play_state == PlayState::Playing {
             let mut steps = 0usize;
@@ -1591,6 +1695,230 @@ impl EditorApp {
         self.sequencer_editor = init_sequencer_for_scene(&self.scene, &self.assets);
     }
 
+    /// Loads referenced `.terrain.ron`, `.navmesh.ron`, `.bt.ron`, `.fsm.ron`, `.ui.ron`,
+    /// `.input.ron`, spline, and World Partition settings from the active scene (falling back to presets).
+    pub fn sync_m4_from_scene(&mut self) {
+        // 1. TerrainComponent
+        let terrain_cmp = self
+            .scene
+            .world
+            .query::<&TerrainComponent>()
+            .iter()
+            .next()
+            .cloned();
+        if let Some(tc) = terrain_cmp {
+            if !tc.asset_path.is_empty() {
+                let abs = self.assets.resolve_path(&tc.asset_path);
+                if abs.exists() {
+                    self.terrain_editor
+                        .load_terrain_ron(&abs, tc.asset_path.clone());
+                }
+            }
+            if tc.foliage_density > 0.0 {
+                self.terrain_editor.foliage_density = tc.foliage_density;
+            }
+            if tc.foliage_seed != 0 {
+                self.terrain_editor.foliage_seed = tc.foliage_seed;
+            }
+            if tc.enable_foliage {
+                self.terrain_editor.rescatter_foliage();
+            } else {
+                self.terrain_editor.foliage_instances.clear();
+                self.terrain_editor.foliage_dirty = true;
+            }
+            self.terrain_editor.terrain_dirty = true;
+            self.terrain_editor.voxel_dirty = true;
+            self.terrain_editor.road_dirty = true;
+            self.terrain_editor.preview_dirty = true;
+        }
+
+        // 2. SplineComponent
+        if let Some(sc) = self
+            .scene
+            .world
+            .query::<&SplineComponent>()
+            .iter()
+            .next()
+            .cloned()
+        {
+            if sc.points.len() >= 2 {
+                let kind = match sc.kind.to_ascii_lowercase().as_str() {
+                    "river" => SplineKind::River,
+                    "path" => SplineKind::Path,
+                    _ => SplineKind::Road,
+                };
+                self.terrain_editor.road = Spline3D {
+                    name: sc.name.clone(),
+                    kind,
+                    closed: sc.closed,
+                    points: sc
+                        .points
+                        .iter()
+                        .map(|p| SplineControlPoint {
+                            position: Vec3::from_array(*p),
+                            width: sc.width.max(1.0),
+                            roll: 0.0,
+                        })
+                        .collect(),
+                };
+                if sc.conform_to_terrain {
+                    self.terrain_editor
+                        .road
+                        .conform_to_terrain(&self.terrain_editor.terrain, 0.06);
+                }
+                self.terrain_editor.road_dirty = true;
+            }
+        }
+
+        // 3. WorldPartitionComponent
+        if let Some(wp) = self
+            .scene
+            .world
+            .query::<&WorldPartitionComponent>()
+            .iter()
+            .next()
+            .copied()
+        {
+            if wp.enabled {
+                let cfg = WorldPartitionConfig {
+                    cell_size: wp.cell_size.max(8.0),
+                    load_radius: wp.load_radius.max(wp.cell_size * 0.5),
+                    unload_radius: wp.unload_radius.max(wp.load_radius),
+                    max_concurrent_loads: 4,
+                };
+                self.terrain_editor.reset_world_partition(cfg);
+                self.terrain_editor.tick_world_partition(self.camera.pivot);
+            }
+        }
+
+        // 4. BehaviorTreeRef & FsmRef
+        if let Some(bt_ref) = self
+            .scene
+            .world
+            .query::<&BehaviorTreeRef>()
+            .iter()
+            .next()
+            .cloned()
+        {
+            if !bt_ref.path.is_empty() {
+                let abs = self.assets.resolve_path(&bt_ref.path);
+                if abs.exists() {
+                    self.ai_editor.load_bt_ron(&abs, bt_ref.path);
+                }
+            }
+        }
+        if let Some(fsm_ref) = self
+            .scene
+            .world
+            .query::<&FsmRef>()
+            .iter()
+            .next()
+            .cloned()
+        {
+            if !fsm_ref.path.is_empty() {
+                let abs = self.assets.resolve_path(&fsm_ref.path);
+                if abs.exists() {
+                    self.ai_editor.load_fsm_ron(&abs, fsm_ref.path);
+                }
+            }
+        }
+
+        // 5. UiCanvasComponent
+        if let Some(ui_cmp) = self
+            .scene
+            .world
+            .query::<&UiCanvasComponent>()
+            .iter()
+            .next()
+            .cloned()
+        {
+            if !ui_cmp.asset_path.is_empty() {
+                let abs = self.assets.resolve_path(&ui_cmp.asset_path);
+                if abs.exists() {
+                    self.ui_editor.load_ui_ron(&abs, ui_cmp.asset_path);
+                }
+            }
+        }
+
+        // 6. Optional NavMesh & InputMap from scanned asset database
+        if let Some(entry) = self
+            .assets
+            .entries_of_kind(AssetKind::NavMesh)
+            .first()
+            .copied()
+        {
+            self.ai_editor
+                .load_navmesh_ron(&entry.abs_path, entry.rel_path.clone());
+        }
+        if let Some(entry) = self
+            .assets
+            .entries_of_kind(AssetKind::InputMap)
+            .first()
+            .copied()
+        {
+            self.input_editor
+                .load_input_ron(&entry.abs_path, entry.rel_path.clone());
+        }
+    }
+
+    pub fn open_terrain_asset(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists()
+            && self
+                .terrain_editor
+                .load_terrain_ron(&abs, rel_path.to_string())
+        {
+            self.terrain_editor.force_preview_in_viewport = true;
+            self.console.info("terrain", format!("Opened '{rel_path}'"));
+        }
+        focus_tab(&mut self.dock_state, EditorTab::Terrain);
+    }
+
+    pub fn open_navmesh_asset(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() && self.ai_editor.load_navmesh_ron(&abs, rel_path.to_string()) {
+            self.show_navmesh = true;
+            self.console.info("ai", format!("Opened '{rel_path}'"));
+        }
+        self.ai_editor.mode = crate::ai_panel::AiPanelMode::NavMesh;
+        focus_tab(&mut self.dock_state, EditorTab::BehaviorTree);
+    }
+
+    pub fn open_bt_asset(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() && self.ai_editor.load_bt_ron(&abs, rel_path.to_string()) {
+            self.console.info("ai", format!("Opened '{rel_path}'"));
+        }
+        self.ai_editor.mode = crate::ai_panel::AiPanelMode::BehaviorTree;
+        focus_tab(&mut self.dock_state, EditorTab::BehaviorTree);
+    }
+
+    pub fn open_fsm_asset(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() && self.ai_editor.load_fsm_ron(&abs, rel_path.to_string()) {
+            self.console.info("ai", format!("Opened '{rel_path}'"));
+        }
+        self.ai_editor.mode = crate::ai_panel::AiPanelMode::Fsm;
+        focus_tab(&mut self.dock_state, EditorTab::BehaviorTree);
+    }
+
+    pub fn open_ui_asset(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() && self.ui_editor.load_ui_ron(&abs, rel_path.to_string()) {
+            self.show_ui_overlay = true;
+            self.console.info("ui", format!("Opened '{rel_path}'"));
+        }
+        focus_tab(&mut self.dock_state, EditorTab::UiDesigner);
+    }
+
+    pub fn open_input_asset(&mut self, rel_path: &str) {
+        let abs = self.assets.resolve_path(rel_path);
+        if abs.exists() && self.input_editor.load_input_ron(&abs, rel_path.to_string()) {
+            self.console.info("input", format!("Opened '{rel_path}'"));
+        }
+        focus_tab(&mut self.dock_state, EditorTab::InputMap);
+    }
+
     // Scene actions
     pub fn new_scene(&mut self) {
         self.pie_stop();
@@ -1619,6 +1947,9 @@ impl EditorApp {
         self.scene_path = None;
         self.selected_entity = None;
         self.mode_2d = false;
+        self.show_ui_overlay = false;
+        self.show_navmesh = false;
+        self.terrain_editor.force_preview_in_viewport = false;
         self.camera = ViewportCameraState::hero_3d();
         self.reset_m2_scene_caches();
         self.console.info("scene", "Created new empty scene");
@@ -1649,6 +1980,8 @@ impl EditorApp {
         self.selected_entity = selected;
         self.mode_2d = false;
         self.show_grid = true;
+        self.show_ui_overlay = false;
+        self.terrain_editor.force_preview_in_viewport = false;
         self.camera = ViewportCameraState::hero_3d();
         self.history.clear();
         self.reset_m2_scene_caches();
@@ -1680,11 +2013,28 @@ impl EditorApp {
         self.selected_entity = selected;
         self.mode_2d = true;
         self.show_grid = false;
+        self.show_ui_overlay = false;
+        self.terrain_editor.force_preview_in_viewport = false;
         self.camera = ViewportCameraState::default_2d();
         self.history.clear();
         self.reset_m2_scene_caches();
         self.console.info("scene", "Loaded 2D sprite showcase scene");
         self.set_toast("Loaded 2D Demo");
+    }
+
+    pub fn load_demo_world(&mut self) {
+        let p = PathBuf::from("examples/showcase/assets/scenes/demo_world.aether.ron");
+        if p.exists() {
+            self.load_scene_file(&p);
+        } else {
+            self.terrain_editor.reset_valley();
+            self.terrain_editor.force_preview_in_viewport = true;
+            self.show_ui_overlay = true;
+            self.show_grid = false;
+            self.console
+                .warn("scene", "demo_world.aether.ron not found — loaded Highland Valley preset");
+            self.set_toast("Loaded Highland Valley preset");
+        }
     }
 
     pub fn load_scene_file(&mut self, path: &Path) {
@@ -1693,18 +2043,26 @@ impl EditorApp {
             Ok(mut s) => {
                 s.propagate_transforms();
                 let is_2d = detect_scene_2d(&s);
+                let has_terrain = scene_has_terrain(&s);
+                let has_ui = scene_has_ui_canvas(&s);
                 self.selected_entity = pick_default_selected(&s);
-                self.scene = s;
-                self.scene_path = Some(path.to_path_buf());
-                self.mode_2d = is_2d;
-                self.show_grid = !is_2d;
                 self.camera = if is_2d {
                     ViewportCameraState::default_2d()
+                } else if has_terrain {
+                    ViewportCameraState::from_scene_camera(&s)
+                        .unwrap_or_else(ViewportCameraState::hero_3d)
                 } else {
                     ViewportCameraState::hero_3d()
                 };
+                self.scene = s;
+                self.scene_path = Some(path.to_path_buf());
+                self.mode_2d = is_2d;
+                self.show_grid = !is_2d && !has_terrain;
+                self.show_ui_overlay = has_ui || has_terrain;
+                self.terrain_editor.force_preview_in_viewport = false;
                 self.history.clear();
                 self.reset_m2_scene_caches();
+                self.sync_m4_from_scene();
                 self.console.info("scene", format!("Opened '{}'", path.display()));
                 self.set_toast(format!("Opened {}", path.file_name().unwrap_or_default().to_string_lossy()));
             }
@@ -2286,6 +2644,14 @@ fn infer_assets_root(scene_path: Option<&Path>) -> PathBuf {
     }
 }
 
+fn scene_has_terrain(scene: &Scene) -> bool {
+    scene.world.query::<&TerrainComponent>().iter().next().is_some()
+}
+
+fn scene_has_ui_canvas(scene: &Scene) -> bool {
+    scene.world.query::<&UiCanvasComponent>().iter().next().is_some()
+}
+
 fn detect_scene_2d(scene: &Scene) -> bool {
     if let Some((_, _, cam)) = scene.primary_camera() {
         if matches!(cam.projection, CameraProjection::Orthographic { .. }) {
@@ -2395,5 +2761,43 @@ fn sample_clip_or_rest(
     match selected {
         Some(clip) => clip.sample_poses(time, skeleton),
         None => skeleton.rest_poses(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_scene_camera_sync_matches_primary_camera_pose() {
+        let mut scene = Scene::new("WorldTest");
+        let terrain_e = scene.spawn_entity("Terrain");
+        let _ = scene.world.insert_one(terrain_e, TerrainComponent::default());
+
+        let cam_e = scene.spawn_entity("WorldCam");
+        let eye = Vec3::new(0.0, 14.5, 34.0);
+        let look = Vec3::new(0.0, 3.0, -4.0);
+        let vc = ViewportCamera::from_look_at(eye, look, Vec3::Y, 54.0);
+        if let Ok(mut tf) = scene.world.get::<&mut Transform>(cam_e) {
+            tf.position = vc.position;
+            tf.rotation = vc.rotation;
+        }
+        let _ = scene.world.insert_one(
+            cam_e,
+            CameraComponent {
+                projection: CameraProjection::Perspective { fov_y_deg: 54.0 },
+                is_primary: true,
+                ..Default::default()
+            },
+        );
+        scene.propagate_transforms();
+
+        assert!(scene_has_terrain(&scene));
+        let synced = ViewportCameraState::from_scene_camera(&scene).expect("primary camera synced");
+        assert!(synced.position_3d().distance(eye) < 1e-2);
+        assert!((synced.fov_y_deg - 54.0).abs() < 1e-3);
+        let fwd_expected = (look - eye).normalize();
+        let fwd_actual = synced.to_viewport_camera().forward();
+        assert!(fwd_actual.dot(fwd_expected) > 0.999);
     }
 }

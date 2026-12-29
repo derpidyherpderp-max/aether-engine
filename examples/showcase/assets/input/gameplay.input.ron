@@ -1,0 +1,109 @@
+(
+    name: "Default Gameplay",
+    actions: [(
+        name: "Move",
+        kind: Axis2D,
+        bindings: [Composite2D(
+            up: Key(W),
+            down: Key(S),
+            left: Key(A),
+            right: Key(D),
+        ), Composite2D(
+            up: Key(Up),
+            down: Key(Down),
+            left: Key(Left),
+            right: Key(Right),
+        ), Composite2D(
+            up: GamepadAxis(
+                gamepad: 0,
+                axis: LeftY,
+                direction: Positive,
+                deadzone: 0.15,
+            ),
+            down: GamepadAxis(
+                gamepad: 0,
+                axis: LeftY,
+                direction: Negative,
+                deadzone: 0.15,
+            ),
+            left: GamepadAxis(
+                gamepad: 0,
+                axis: LeftX,
+                direction: Negative,
+                deadzone: 0.15,
+            ),
+            right: GamepadAxis(
+                gamepad: 0,
+                axis: LeftX,
+                direction: Positive,
+                deadzone: 0.15,
+            ),
+        )],
+    ), (
+        name: "Look",
+        kind: Axis2D,
+        bindings: [Composite2D(
+            up: GamepadAxis(
+                gamepad: 0,
+                axis: RightY,
+                direction: Positive,
+                deadzone: 0.15,
+            ),
+            down: GamepadAxis(
+                gamepad: 0,
+                axis: RightY,
+                direction: Negative,
+                deadzone: 0.15,
+            ),
+            left: GamepadAxis(
+                gamepad: 0,
+                axis: RightX,
+                direction: Negative,
+                deadzone: 0.15,
+            ),
+            right: GamepadAxis(
+                gamepad: 0,
+                axis: RightX,
+                direction: Positive,
+                deadzone: 0.15,
+            ),
+        )],
+    ), (
+        name: "Jump",
+        kind: Digital,
+        bindings: [Key(Space), GamepadButton(
+            gamepad: 0,
+            button: South,
+        )],
+    ), (
+        name: "Sprint",
+        kind: Digital,
+        bindings: [Key(LShift), GamepadButton(
+            gamepad: 0,
+            button: LeftThumb,
+        )],
+    ), (
+        name: "Interact",
+        kind: Digital,
+        bindings: [Key(E), GamepadButton(
+            gamepad: 0,
+            button: West,
+        )],
+    ), (
+        name: "Fire",
+        kind: Digital,
+        bindings: [Mouse(Left), GamepadAxis(
+            gamepad: 0,
+            axis: RightTrigger,
+            direction: Positive,
+            deadzone: 0.25,
+        )],
+    ), (
+        name: "Pause",
+        kind: Digital,
+        bindings: [Key(Escape), GamepadButton(
+            gamepad: 0,
+            button: Start,
+        )],
+    )],
+)

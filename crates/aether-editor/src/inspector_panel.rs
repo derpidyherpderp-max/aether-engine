@@ -5,12 +5,14 @@ use aether_core::FieldValue;
 use aether_scene::{
     apply_all_overrides_to_prefab, apply_override_to_prefab, compute_prefab_diff,
     create_prefab_variant, revert_all_prefab_overrides, revert_prefab_field, save_prefab_ron,
-    Active, AudioListenerTag, AudioSourceDesc, BlueprintRef, BodyType, CameraComponent,
-    CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc, Collider3DShape,
-    EditorCommand, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
-    MeshSource, Name, ParticleEmitterComponent, PostProcessVolume, PrefabInstance, PrimitiveKind,
-    RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, Sprite2D,
-    Tag, Tilemap2D, Transform, VirtualCamera,
+    Active, AudioListenerTag, AudioSourceDesc, BehaviorTreeRef, BlueprintRef, BodyType,
+    CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
+    Collider3DShape, EditorCommand, FsmRef, Light2D, Light2DKind, LightComponent, LightKind,
+    MaterialData, MeshRenderer, MeshSource, Name, NavAgentComponent, ParticleEmitterComponent,
+    PostProcessVolume, PrefabInstance, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc,
+    RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D, Tag,
+    TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
+    VoxelTerrainComponent, WorldPartitionComponent,
 };
 use egui::{Button, Color32, ComboBox, CornerRadius, DragValue, RichText, ScrollArea, Slider, Stroke, TextEdit};
 use glam::{Vec2, Vec3};
@@ -113,6 +115,9 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut pending_open_fx: Option<String> = None;
     let mut pending_open_seq: Option<String> = None;
     let mut pending_open_tilemap = false;
+    let mut pending_open_terrain = false;
+    let mut pending_open_ai = false;
+    let mut pending_open_ui = false;
     let mut remove_mesh = false;
     let mut remove_light = false;
     let mut remove_cam = false;
@@ -132,6 +137,14 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut remove_rhai = false;
     let mut remove_audio = false;
     let mut remove_listener = false;
+    let mut remove_terrain = false;
+    let mut remove_voxel = false;
+    let mut remove_spline = false;
+    let mut remove_wp = false;
+    let mut remove_nav_agent = false;
+    let mut remove_bt = false;
+    let mut remove_fsm = false;
+    let mut remove_ui_canvas = false;
 
     ScrollArea::vertical()
         .id_salt("inspector_scroll")
@@ -1434,6 +1447,221 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
 
+            // TerrainComponent Card
+            if let Some(mut tc) = app
+                .scene
+                .world
+                .get::<&TerrainComponent>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_terrain = section_header(ui, "Terrain", theme::ACCENT_GREEN, true);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Asset").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.text_edit_singleline(&mut tc.asset_path).changed();
+                    });
+                    changed |= ui.checkbox(&mut tc.cast_shadows, "Cast Shadows").changed();
+                    changed |= ui.checkbox(&mut tc.enable_foliage, "Enable Foliage").changed();
+                    changed |= ui.checkbox(&mut tc.show_splines, "Show Splines").changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Density").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.add(Slider::new(&mut tc.foliage_density, 0.1..=2.5)).changed();
+                    });
+                    if ui.small_button("Open Terrain & World").clicked() {
+                        pending_open_terrain = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, tc);
+                }
+            }
+
+            // VoxelTerrainComponent Card
+            if let Some(mut vc) = app
+                .scene
+                .world
+                .get::<&VoxelTerrainComponent>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_voxel = section_header(ui, "Voxel Terrain", theme::ACCENT_AMBER, true);
+                    changed |= ui.checkbox(&mut vc.visible, "Visible").changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Preset").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.text_edit_singleline(&mut vc.preset).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Voxel Size").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut vc.voxel_size).range(0.1..=4.0).speed(0.05)).changed();
+                    });
+                    if ui.small_button("Sculpt in Terrain & World").clicked() {
+                        pending_open_terrain = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, vc);
+                }
+            }
+
+            // SplineComponent Card
+            if let Some(mut sc) = app
+                .scene
+                .world
+                .get::<&SplineComponent>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_spline = section_header(ui, "Spline", theme::ACCENT_GOLD, true);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Name").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.text_edit_singleline(&mut sc.name).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Width").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut sc.width).range(0.5..=20.0).speed(0.1)).changed();
+                        changed |= ui.checkbox(&mut sc.closed, "Closed").changed();
+                    });
+                    changed |= ui.checkbox(&mut sc.conform_to_terrain, "Conform to Terrain").changed();
+                    ui.label(RichText::new(format!("{} control points · kind: {}", sc.points.len(), sc.kind)).size(9.5).color(theme::TEXT_DIM));
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, sc);
+                }
+            }
+
+            // WorldPartitionComponent Card
+            if let Some(mut wp) = app
+                .scene
+                .world
+                .get::<&WorldPartitionComponent>(entity)
+                .ok()
+                .map(|c| *c)
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_wp = section_header(ui, "World Partition", theme::ACCENT_TEAL, true);
+                    changed |= ui.checkbox(&mut wp.enabled, "Streaming Enabled").changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cell Size").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut wp.cell_size).range(8.0..=256.0).speed(1.0)).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Load / Unload").size(10.0).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut wp.load_radius).range(8.0..=512.0).speed(1.0)).changed();
+                        changed |= ui.add(DragValue::new(&mut wp.unload_radius).range(8.0..=768.0).speed(1.0)).changed();
+                    });
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, wp);
+                }
+            }
+
+            // NavAgentComponent Card
+            if let Some(mut na) = app
+                .scene
+                .world
+                .get::<&NavAgentComponent>(entity)
+                .ok()
+                .map(|c| *c)
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_nav_agent = section_header(ui, "Nav Agent", Color32::from_rgb(0x14, 0xE0, 0xFF), true);
+                    changed |= ui.checkbox(&mut na.active, "Active").changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Radius / H").size(10.0).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut na.radius).range(0.1..=3.0).speed(0.05)).changed();
+                        changed |= ui.add(DragValue::new(&mut na.height).range(0.4..=4.0).speed(0.05)).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Max Speed").size(10.0).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut na.max_speed).range(0.5..=25.0).speed(0.1)).changed();
+                    });
+                    if ui.small_button("Open AI & NavMesh").clicked() {
+                        pending_open_ai = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, na);
+                }
+            }
+
+            // BehaviorTreeRef Card
+            if let Some(mut bt) = app
+                .scene
+                .world
+                .get::<&BehaviorTreeRef>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_bt = section_header(ui, "Behavior Tree", theme::ACCENT_VIOLET, true);
+                    changed |= ui.checkbox(&mut bt.enabled, "Enabled").changed();
+                    changed |= ui.text_edit_singleline(&mut bt.path).changed();
+                    if ui.small_button("Edit Graph").clicked() {
+                        pending_open_ai = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, bt);
+                }
+            }
+
+            // FsmRef Card
+            if let Some(mut fsm) = app
+                .scene
+                .world
+                .get::<&FsmRef>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_fsm = section_header(ui, "FSM", theme::ACCENT_AMBER, true);
+                    changed |= ui.checkbox(&mut fsm.enabled, "Enabled").changed();
+                    changed |= ui.text_edit_singleline(&mut fsm.path).changed();
+                    if ui.small_button("Edit FSM").clicked() {
+                        pending_open_ai = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, fsm);
+                }
+            }
+
+            // UiCanvasComponent Card
+            if let Some(mut uc) = app
+                .scene
+                .world
+                .get::<&UiCanvasComponent>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_ui_canvas = section_header(ui, "UI Canvas", theme::ACCENT_TEAL, true);
+                    changed |= ui.checkbox(&mut uc.enabled, "Enabled").changed();
+                    changed |= ui.text_edit_singleline(&mut uc.asset_path).changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Sort Order").size(10.0).color(theme::TEXT_MUTED));
+                        changed |= ui.add(DragValue::new(&mut uc.sort_order)).changed();
+                    });
+                    if ui.small_button("Open UI Designer").clicked() {
+                        pending_open_ui = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, uc);
+                }
+            }
+
             ui.add_space(6.0);
 
             // "+ Add Component" popover
@@ -1521,6 +1749,39 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                         if ui.button("Light 2D").clicked() {
                             let _ = app.scene.world.insert_one(entity, Light2D::default());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Terrain").clicked() {
+                            let _ = app.scene.world.insert_one(entity, TerrainComponent::default());
+                            ui.close();
+                        }
+                        if ui.button("Voxel Terrain").clicked() {
+                            let _ = app.scene.world.insert_one(entity, VoxelTerrainComponent::default());
+                            ui.close();
+                        }
+                        if ui.button("Spline").clicked() {
+                            let _ = app.scene.world.insert_one(entity, SplineComponent::default());
+                            ui.close();
+                        }
+                        if ui.button("World Partition").clicked() {
+                            let _ = app.scene.world.insert_one(entity, WorldPartitionComponent::default());
+                            ui.close();
+                        }
+                        if ui.button("Nav Agent").clicked() {
+                            let _ = app.scene.world.insert_one(entity, NavAgentComponent::default());
+                            ui.close();
+                        }
+                        if ui.button("Behavior Tree").clicked() {
+                            let _ = app.scene.world.insert_one(entity, BehaviorTreeRef::default());
+                            ui.close();
+                        }
+                        if ui.button("FSM").clicked() {
+                            let _ = app.scene.world.insert_one(entity, FsmRef::default());
+                            ui.close();
+                        }
+                        if ui.button("UI Canvas").clicked() {
+                            let _ = app.scene.world.insert_one(entity, UiCanvasComponent::default());
                             ui.close();
                         }
                         ui.separator();
@@ -1649,6 +1910,30 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     if remove_listener {
         let _ = app.scene.world.remove_one::<AudioListenerTag>(entity);
     }
+    if remove_terrain {
+        let _ = app.scene.world.remove_one::<TerrainComponent>(entity);
+    }
+    if remove_voxel {
+        let _ = app.scene.world.remove_one::<VoxelTerrainComponent>(entity);
+    }
+    if remove_spline {
+        let _ = app.scene.world.remove_one::<SplineComponent>(entity);
+    }
+    if remove_wp {
+        let _ = app.scene.world.remove_one::<WorldPartitionComponent>(entity);
+    }
+    if remove_nav_agent {
+        let _ = app.scene.world.remove_one::<NavAgentComponent>(entity);
+    }
+    if remove_bt {
+        let _ = app.scene.world.remove_one::<BehaviorTreeRef>(entity);
+    }
+    if remove_fsm {
+        let _ = app.scene.world.remove_one::<FsmRef>(entity);
+    }
+    if remove_ui_canvas {
+        let _ = app.scene.world.remove_one::<UiCanvasComponent>(entity);
+    }
     if let Some(p) = pending_open_bp {
         app.open_blueprint(&p);
     }
@@ -1666,6 +1951,15 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if pending_open_tilemap {
         focus_tab(&mut app.dock_state, EditorTab::Tilemap);
+    }
+    if pending_open_terrain {
+        focus_tab(&mut app.dock_state, EditorTab::Terrain);
+    }
+    if pending_open_ai {
+        focus_tab(&mut app.dock_state, EditorTab::BehaviorTree);
+    }
+    if pending_open_ui {
+        focus_tab(&mut app.dock_state, EditorTab::UiDesigner);
     }
 }
 

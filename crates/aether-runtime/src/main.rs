@@ -112,6 +112,12 @@ fn parse_args() -> Result<CliArgs> {
             "--show-grid" => {
                 config.show_grid = true;
             }
+            "--show-navmesh" => {
+                config.show_navmesh = true;
+            }
+            "--no-ui" => {
+                config.show_ui_overlay = false;
+            }
             "--export-showcase" => {
                 let val = args
                     .next()
@@ -154,6 +160,8 @@ OPTIONS:
     --render-path <path>         Render pipeline path: forward | deferred (default: forward)
     --shading-mode <mode>        Shading mode: lit | wireframe | unlit | normals | meshlets | gi (default: lit)
     --show-grid                  Display infinite 3D ground grid
+    --show-navmesh               Display alpha-blended NavMesh debug overlay
+    --no-ui                      Disable the Retained UI HUD overlay pass
     --export-showcase [dir]      Write canonical showcase assets (default: examples/showcase/assets)
     -h, --help                   Show this help message"
     );
@@ -169,10 +177,11 @@ fn main() -> Result<()> {
     if let Some(dir) = cli.export_showcase {
         let paths = write_showcase_assets(&dir)?;
         tracing::info!(
-            "Exported M3 showcase assets under {}: 3D={}, 2D={}, bp={}, orbit={}, beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}, fx_sparks={}, fx_embers={}, fx_aura={}",
+            "Exported M4 showcase assets under {}: 3D={}, 2D={}, world={}, bp={}, orbit={}, beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}, fx_sparks={}, fx_embers={}, fx_aura={}, terrain={}, navmesh={}, bt={}, fsm={}, ui={}, input={}",
             dir.display(),
             paths.scene_3d.display(),
             paths.scene_2d.display(),
+            paths.scene_world.display(),
             paths.blueprint_spin_bob.display(),
             paths.script_orbit_light.display(),
             paths.script_beacon_2d.display(),
@@ -186,6 +195,12 @@ fn main() -> Result<()> {
             paths.fx_plasma_sparks.display(),
             paths.fx_ember_fountain.display(),
             paths.fx_magic_aura.display(),
+            paths.terrain_highland_valley.display(),
+            paths.navmesh_highland_valley.display(),
+            paths.bt_patrol_guard.display(),
+            paths.fsm_npc_guardian.display(),
+            paths.ui_world_hud.display(),
+            paths.input_gameplay.display(),
         );
         if cli.headless_frames.is_none() && cli.config.scene_path.is_none() {
             return Ok(());
@@ -200,8 +215,9 @@ fn main() -> Result<()> {
             cli.config.height,
             cli.screenshot.as_deref(),
         )?;
+        let wp = runner.world_partition_stats();
         tracing::info!(
-            "Headless run complete: scene='{}' mode_2d={} path={:?} shading={:?} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={} meshlets={}/{} culled={} particles={} clusters={} transient={}/{}",
+            "Headless run complete: scene='{}' mode_2d={} path={:?} shading={:?} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={} meshlets={}/{} culled={} particles={} clusters={} transient={}/{} foliage={} dyn_meshes={} ui_quads={} wp_loaded={}/{} nav_polys={} ai_agents={}",
             runner.scene.name,
             runner.is_2d_mode(),
             runner.render_path,
@@ -222,6 +238,13 @@ fn main() -> Result<()> {
             stats.active_light_clusters,
             stats.aliased_transient_slots,
             stats.logical_transient_resources,
+            stats.foliage_instances,
+            stats.dynamic_meshes,
+            stats.ui_quads,
+            wp.loaded_cells,
+            wp.loaded_cells + wp.loading_cells + wp.unloaded_cells,
+            runner.navmesh_poly_count(),
+            runner.ai_agent_count(),
         );
         return Ok(());
     }

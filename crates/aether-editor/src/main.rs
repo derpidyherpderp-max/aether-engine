@@ -1,5 +1,6 @@
 //! Aether Engine Studio Editor (`winit 0.30` + `wgpu 30` + `egui 0.38` + `egui_dock 0.23`).
 
+mod ai_panel;
 mod app;
 mod audio_mixer_panel;
 mod blueprint_panel;
@@ -11,6 +12,7 @@ mod fx_panel;
 mod gizmo;
 mod gpu_bridge;
 mod host_bridge;
+mod input_panel;
 mod inspector_panel;
 mod outliner_panel;
 mod profiler_panel;
@@ -18,9 +20,11 @@ mod script_panel;
 mod sequencer_panel;
 mod shader_graph_panel;
 mod state;
+mod terrain_panel;
 mod theme;
 mod tilemap_panel;
 mod toolbar;
+mod ui_panel;
 mod viewport_panel;
 
 use std::path::PathBuf;
@@ -37,6 +41,8 @@ struct CliArgs {
     shading_mode: Option<ShadingMode>,
     width: u32,
     height: u32,
+    show_navmesh: bool,
+    no_ui: bool,
 }
 
 fn parse_render_path(s: &str) -> Result<RenderPath> {
@@ -74,6 +80,8 @@ where
     let mut shading_mode = None;
     let mut width = 1600u32;
     let mut height = 900u32;
+    let mut show_navmesh = false;
+    let mut no_ui = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -101,7 +109,7 @@ where
                     .ok_or_else(|| anyhow::anyhow!("--focus-tab requires a tab name"))?;
                 let tab = EditorTab::from_cli_name(&name).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|outliner|inspector)"
+                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|terrain|world|ai|bt|navmesh|ui|hud|input|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|outliner|inspector)"
                     )
                 })?;
                 focus_tab = Some(tab);
@@ -136,9 +144,15 @@ where
                     .parse()
                     .map_err(|_| anyhow::anyhow!("invalid height '{v}'"))?;
             }
+            "--show-navmesh" => {
+                show_navmesh = true;
+            }
+            "--no-ui" => {
+                no_ui = true;
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: aether-editor [--scene <path>] [--screenshot-after-frames <N> <out.png>] [--focus-tab <tab>] [--render-path <forward|deferred>] [--shading-mode <lit|wireframe|unlit|normals|meshlets|gi>] [--width <W>] [--height <H>]"
+                    "Usage: aether-editor [--scene <path>] [--screenshot-after-frames <N> <out.png>] [--focus-tab <tab>] [--render-path <forward|deferred>] [--shading-mode <lit|wireframe|unlit|normals|meshlets|gi>] [--width <W>] [--height <H>] [--show-navmesh] [--no-ui]"
                 );
                 std::process::exit(0);
             }
@@ -154,6 +168,8 @@ where
         shading_mode,
         width,
         height,
+        show_navmesh,
+        no_ui,
     })
 }
 
@@ -170,6 +186,8 @@ fn main() -> Result<()> {
         focus_tab: cli.focus_tab,
         render_path: cli.render_path,
         shading_mode: cli.shading_mode,
+        show_navmesh: cli.show_navmesh,
+        no_ui: cli.no_ui,
     };
     if let Some((frames, out_path)) = cli.screenshot {
         gpu_bridge::run_screenshot_mode(opts, frames, &out_path)?;
@@ -200,8 +218,28 @@ mod tests {
         let cli5 = parse_args_from(["--focus-tab", "particles"]).unwrap();
         assert_eq!(cli5.focus_tab, Some(EditorTab::AetherFx));
 
+        assert_eq!(parse_args_from(["--focus-tab", "terrain"]).unwrap().focus_tab, Some(EditorTab::Terrain));
+        assert_eq!(parse_args_from(["--focus-tab", "world"]).unwrap().focus_tab, Some(EditorTab::Terrain));
+        assert_eq!(parse_args_from(["--focus-tab", "ai"]).unwrap().focus_tab, Some(EditorTab::BehaviorTree));
+        assert_eq!(parse_args_from(["--focus-tab", "navmesh"]).unwrap().focus_tab, Some(EditorTab::BehaviorTree));
+        assert_eq!(parse_args_from(["--focus-tab", "ui-designer"]).unwrap().focus_tab, Some(EditorTab::UiDesigner));
+        assert_eq!(parse_args_from(["--focus-tab", "hud"]).unwrap().focus_tab, Some(EditorTab::UiDesigner));
+        assert_eq!(parse_args_from(["--focus-tab", "input-map"]).unwrap().focus_tab, Some(EditorTab::InputMap));
+
         assert!(parse_args_from(["--focus-tab", "does-not-exist"]).is_err());
         assert!(parse_args_from(["--focus-tab"]).is_err());
+    }
+
+    #[test]
+    fn parse_m4_navmesh_and_no_ui_cli_flags() {
+        let cli = parse_args_from(["--show-navmesh", "--no-ui", "--focus-tab", "world"]).unwrap();
+        assert!(cli.show_navmesh);
+        assert!(cli.no_ui);
+        assert_eq!(cli.focus_tab, Some(EditorTab::Terrain));
+
+        let defaults = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        assert!(!defaults.show_navmesh);
+        assert!(!defaults.no_ui);
     }
 
     #[test]

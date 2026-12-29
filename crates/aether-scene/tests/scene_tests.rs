@@ -3,14 +3,15 @@ use aether_scene::{
     apply_all_overrides_to_prefab, apply_override_to_prefab, compute_prefab_diff,
     create_prefab_variant, from_ron_string, instantiate_prefab, load_prefab_ron, load_scene_ron,
     resolve_post_process, revert_all_prefab_overrides, revert_prefab_field, save_prefab_ron,
-    save_scene_ron, to_ron_string, Active, AudioListenerTag, AudioSourceDesc, BlueprintRef,
-    BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
-    Collider3DShape, CommandHistory, EditorCommand, GlobalTransform, LayerMask, Light2D,
-    Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer, MeshSource, Name,
-    ParticleEmitterComponent, PostProcessVolume, PrefabData, PrefabInstance, PrimitiveKind,
-    ResolvedPostProcess, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, SceneError,
-    SceneSnapshot, SequencePlayerRef, SkinnedMesh, Sprite2D, Tag, Tilemap2D, Transform,
-    VirtualCamera, VirtualCameraBrain,
+    save_scene_ron, to_ron_string, Active, AudioListenerTag, AudioSourceDesc, BehaviorTreeRef,
+    BlueprintRef, BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape,
+    Collider3DDesc, Collider3DShape, CommandHistory, EditorCommand, FsmRef, GlobalTransform,
+    LayerMask, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
+    MeshSource, Name, NavAgentComponent, ParticleEmitterComponent, PostProcessVolume, PrefabData,
+    PrefabInstance, PrimitiveKind, ResolvedPostProcess, RhaiScriptRef, RigidBody2DDesc,
+    RigidBody3DDesc, Scene, SceneError, SceneSnapshot, SequencePlayerRef, SkinnedMesh,
+    SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D, Transform, UiCanvasComponent,
+    VirtualCamera, VirtualCameraBrain, VoxelTerrainComponent, WorldPartitionComponent,
 };
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::collections::HashMap;
@@ -1286,5 +1287,270 @@ fn virtual_camera_brain_priority_tiebreak_follow_look_at_damping_blend_and_shake
     b1.reset();
     assert_eq!(b1.active_camera_guid(), None);
     assert_eq!(b1.blend_progress(), None);
+}
+
+#[test]
+fn m4_components_round_trip_duplicate_and_backward_compat() {
+    // Partial / empty RON for all 8 M4 components falls back to Default.
+    assert_eq!(
+        ron::from_str::<TerrainComponent>("()").unwrap(),
+        TerrainComponent::default()
+    );
+    assert_eq!(
+        ron::from_str::<VoxelTerrainComponent>("()").unwrap(),
+        VoxelTerrainComponent::default()
+    );
+    assert_eq!(
+        ron::from_str::<SplineComponent>("()").unwrap(),
+        SplineComponent::default()
+    );
+    assert_eq!(
+        ron::from_str::<WorldPartitionComponent>("()").unwrap(),
+        WorldPartitionComponent::default()
+    );
+    assert_eq!(
+        ron::from_str::<NavAgentComponent>("()").unwrap(),
+        NavAgentComponent::default()
+    );
+    assert_eq!(
+        ron::from_str::<BehaviorTreeRef>("()").unwrap(),
+        BehaviorTreeRef::default()
+    );
+    assert_eq!(
+        ron::from_str::<FsmRef>("()").unwrap(),
+        FsmRef::default()
+    );
+    assert_eq!(
+        ron::from_str::<UiCanvasComponent>("()").unwrap(),
+        UiCanvasComponent::default()
+    );
+
+    // Partial field override keeps sensible defaults for omitted fields.
+    let partial_terrain: TerrainComponent =
+        ron::from_str("(asset_path:\"worlds/hills.terrain.ron\")").unwrap();
+    assert_eq!(partial_terrain.asset_path, "worlds/hills.terrain.ron");
+    assert!(partial_terrain.cast_shadows);
+    assert!(partial_terrain.enable_foliage);
+    assert_eq!(partial_terrain.foliage_density, 1.0);
+
+    // Verify real M1/M2/M3 showcase scenes and prefabs still load cleanly.
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for rel in [
+        "examples/showcase/assets/scenes/demo_3d.aether.ron",
+        "examples/showcase/assets/scenes/demo_2d.aether.ron",
+    ] {
+        let p = workspace_root.join(rel);
+        if p.exists() {
+            let scene = load_scene_ron(&p).unwrap_or_else(|e| panic!("failed to load {rel}: {e}"));
+            assert!(scene.entity_count() > 0);
+        }
+    }
+    for rel in [
+        "examples/showcase/assets/prefabs/physics_crate.prefab.ron",
+        "examples/showcase/assets/prefabs/gold_crate_variant.prefab.ron",
+    ] {
+        let p = workspace_root.join(rel);
+        if p.exists() {
+            let prefab =
+                load_prefab_ron(&p).unwrap_or_else(|e| panic!("failed to load {rel}: {e}"));
+            assert!(!prefab.entities.is_empty());
+        }
+    }
+
+    // Legacy minimal SerializedScene without any M4 fields loads cleanly.
+    let legacy_scene_ron = r#"(
+        version: 1,
+        name: "LegacyM1",
+        entities: [
+            (
+                guid: ("00000000-0000-0000-0000-000000000001"),
+                name: "OldNode",
+                transform: Some((position: (1.0, 2.0, 3.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            ),
+        ],
+    )"#;
+    let legacy_scene = from_ron_string(legacy_scene_ron).expect("legacy scene loads");
+    let old = legacy_scene.find_by_name("OldNode").unwrap();
+    assert!(legacy_scene.world.get::<&TerrainComponent>(old).is_err());
+    assert!(legacy_scene.world.get::<&UiCanvasComponent>(old).is_err());
+
+    // Round-trip and duplicate all 8 M4 components.
+    let terrain = TerrainComponent {
+        asset_path: "worlds/main.terrain.ron".into(),
+        cast_shadows: false,
+        enable_foliage: true,
+        foliage_seed: 999,
+        foliage_density: 1.8,
+        show_splines: false,
+    };
+    let voxel = VoxelTerrainComponent {
+        visible: true,
+        preset: "canyon".into(),
+        voxel_size: 0.75,
+        seed: 77,
+    };
+    let spline = SplineComponent {
+        name: "Highway".into(),
+        closed: true,
+        width: 6.5,
+        kind: "road".into(),
+        points: vec![[0.0, 0.0, 0.0], [10.0, 1.0, 5.0], [20.0, 0.5, -2.0]],
+        conform_to_terrain: false,
+    };
+    let partition = WorldPartitionComponent {
+        cell_size: 128.0,
+        load_radius: 256.0,
+        unload_radius: 384.0,
+        enabled: true,
+    };
+    let nav_agent = NavAgentComponent {
+        radius: 0.55,
+        height: 2.0,
+        max_speed: 6.0,
+        acceleration: 15.0,
+        target: Some([12.0, 0.0, -8.0]),
+        active: true,
+    };
+    let bt = BehaviorTreeRef {
+        path: "ai/guard.bt.ron".into(),
+        enabled: true,
+    };
+    let fsm = FsmRef {
+        path: "ai/guard.fsm.ron".into(),
+        enabled: false,
+    };
+    let ui = UiCanvasComponent {
+        asset_path: "ui/hud.ui.ron".into(),
+        enabled: true,
+        sort_order: 10,
+    };
+
+    let mut scene = Scene::new("M4RoundTrip");
+    let e = scene.spawn_entity("M4Actor");
+    scene
+        .world
+        .insert(
+            e,
+            (
+                terrain.clone(),
+                voxel.clone(),
+                spline.clone(),
+                partition,
+                nav_agent,
+                bt.clone(),
+                fsm.clone(),
+                ui.clone(),
+            ),
+        )
+        .unwrap();
+
+    let dup = scene.duplicate_subtree(e).unwrap();
+    assert_eq!(*scene.world.get::<&TerrainComponent>(dup).unwrap(), terrain);
+    assert_eq!(
+        *scene.world.get::<&VoxelTerrainComponent>(dup).unwrap(),
+        voxel
+    );
+    assert_eq!(*scene.world.get::<&SplineComponent>(dup).unwrap(), spline);
+    assert_eq!(
+        *scene.world.get::<&WorldPartitionComponent>(dup).unwrap(),
+        partition
+    );
+    assert_eq!(
+        *scene.world.get::<&NavAgentComponent>(dup).unwrap(),
+        nav_agent
+    );
+    assert_eq!(*scene.world.get::<&BehaviorTreeRef>(dup).unwrap(), bt);
+    assert_eq!(*scene.world.get::<&FsmRef>(dup).unwrap(), fsm);
+    assert_eq!(*scene.world.get::<&UiCanvasComponent>(dup).unwrap(), ui);
+
+    let ron_str = to_ron_string(&scene).unwrap();
+    let loaded = from_ron_string(&ron_str).unwrap();
+    let le = loaded.find_by_name("M4Actor").unwrap();
+    assert_eq!(*loaded.world.get::<&TerrainComponent>(le).unwrap(), terrain);
+    assert_eq!(
+        *loaded.world.get::<&VoxelTerrainComponent>(le).unwrap(),
+        voxel
+    );
+    assert_eq!(*loaded.world.get::<&SplineComponent>(le).unwrap(), spline);
+    assert_eq!(
+        *loaded.world.get::<&WorldPartitionComponent>(le).unwrap(),
+        partition
+    );
+    assert_eq!(
+        *loaded.world.get::<&NavAgentComponent>(le).unwrap(),
+        nav_agent
+    );
+    assert_eq!(*loaded.world.get::<&BehaviorTreeRef>(le).unwrap(), bt);
+    assert_eq!(*loaded.world.get::<&FsmRef>(le).unwrap(), fsm);
+    assert_eq!(*loaded.world.get::<&UiCanvasComponent>(le).unwrap(), ui);
+}
+
+#[test]
+fn m4_reflection_coverage_for_all_new_components() {
+    fn assert_reflect_round_trip(comp: &mut dyn Reflect, expected_name: &str) {
+        assert_eq!(comp.type_name(), expected_name);
+        for meta in comp.fields() {
+            let val = comp
+                .get_field(meta.name)
+                .unwrap_or_else(|| panic!("missing get_field for {expected_name}.{}", meta.name));
+            if !meta.read_only {
+                assert!(
+                    comp.set_field(meta.name, val),
+                    "failed round-trip set_field for {expected_name}.{}",
+                    meta.name
+                );
+            }
+        }
+    }
+
+    let mut terrain = TerrainComponent::default();
+    assert_reflect_round_trip(&mut terrain, "TerrainComponent");
+    assert!(terrain.set_field("foliage_seed", FieldValue::Int(-5)));
+    assert_eq!(terrain.foliage_seed, 0);
+    assert!(terrain.set_field("foliage_density", FieldValue::Float(-2.0)));
+    assert_eq!(terrain.foliage_density, 0.0);
+
+    let mut voxel = VoxelTerrainComponent::default();
+    assert_reflect_round_trip(&mut voxel, "VoxelTerrainComponent");
+    assert!(voxel.set_field("voxel_size", FieldValue::Float(0.0)));
+    assert_eq!(voxel.voxel_size, 0.05);
+
+    let mut spline = SplineComponent::default();
+    assert_reflect_round_trip(&mut spline, "SplineComponent");
+    assert!(!spline.set_field("point_count", FieldValue::Int(4)));
+    spline.points.push([1.0, 2.0, 3.0]);
+    assert_eq!(spline.get_field("point_count"), Some(FieldValue::Int(1)));
+
+    let mut partition = WorldPartitionComponent::default();
+    assert_reflect_round_trip(&mut partition, "WorldPartitionComponent");
+    assert!(partition.set_field("load_radius", FieldValue::Float(500.0)));
+    assert!(partition.unload_radius >= partition.load_radius);
+    assert!(partition.set_field("unload_radius", FieldValue::Float(100.0)));
+    assert_eq!(partition.unload_radius, partition.load_radius);
+
+    let mut nav = NavAgentComponent::default();
+    assert_reflect_round_trip(&mut nav, "NavAgentComponent");
+    assert!(nav.set_field("target", FieldValue::Vec3(Vec3::new(1.0, 2.0, 3.0))));
+    assert_eq!(nav.target, Some([1.0, 2.0, 3.0]));
+    assert!(nav.set_field("target", FieldValue::String("4.0, 5.0, 6.0".into())));
+    assert_eq!(nav.target, Some([4.0, 5.0, 6.0]));
+    assert!(!nav.set_field("target", FieldValue::String("bad".into())));
+    assert!(nav.set_field("target", FieldValue::String(String::new())));
+    assert_eq!(nav.target, None);
+
+    let mut bt = BehaviorTreeRef::default();
+    assert_reflect_round_trip(&mut bt, "BehaviorTreeRef");
+
+    let mut fsm = FsmRef::default();
+    assert_reflect_round_trip(&mut fsm, "FsmRef");
+
+    let mut ui = UiCanvasComponent::default();
+    assert_reflect_round_trip(&mut ui, "UiCanvasComponent");
+    assert!(ui.set_field("sort_order", FieldValue::Int(-3)));
+    assert_eq!(ui.sort_order, -3);
 }
 

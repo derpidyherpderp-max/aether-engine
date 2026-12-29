@@ -15,6 +15,9 @@ aether-render.workspace = true
 aether-material.workspace = true
 aether-animation.workspace = true
 aether-fx.workspace = true
+aether-terrain.workspace = true
+aether-ai.workspace = true
+aether-ui.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 egui = { workspace = true, features = ["default_fonts"] }

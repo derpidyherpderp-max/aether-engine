@@ -36,6 +36,10 @@ pub fn show_menu_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
                 app.load_demo_2d();
                 ui.close();
             }
+            if ui.button("Load World Demo").clicked() {
+                app.load_demo_world();
+                ui.close();
+            }
             ui.separator();
             if ui.button("Save Scene   Ctrl+S").clicked() {
                 app.save_scene();
@@ -433,7 +437,9 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
                 || app.enable_gi
                 || app.enable_volumetric_fog
                 || app.enable_particles
-                || app.enable_gpu_culling;
+                || app.enable_gpu_culling
+                || app.show_navmesh
+                || app.show_ui_overlay;
             ui.menu_button(
                 RichText::new("FX")
                     .size(11.0)
@@ -457,6 +463,15 @@ pub fn show_transport_toolbar(app: &mut EditorApp, ui: &mut egui::Ui) {
                     ui.checkbox(&mut app.enable_gpu_culling, "GPU Culling (Hi-Z/Cone)");
                     ui.checkbox(&mut app.enable_bloom, "HDR Bloom");
                     ui.checkbox(&mut app.debug_cascades, "Debug Cascades");
+                    ui.separator();
+                    ui.label(
+                        RichText::new("World / AI / UI Overlays")
+                            .size(10.5)
+                            .strong()
+                            .color(theme::ACCENT_TEAL),
+                    );
+                    ui.checkbox(&mut app.show_navmesh, "NavMesh Overlay");
+                    ui.checkbox(&mut app.show_ui_overlay, "HUD Overlay");
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Bloom").size(10.5).color(theme::TEXT_MUTED));

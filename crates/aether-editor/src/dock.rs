@@ -10,6 +10,10 @@ pub enum EditorTab {
     Inspector,
     ShaderGraph,
     AetherFx,
+    Terrain,
+    BehaviorTree,
+    UiDesigner,
+    InputMap,
     Blueprint,
     Script,
     Sequencer,
@@ -22,12 +26,16 @@ pub enum EditorTab {
 
 impl EditorTab {
     #[cfg(test)]
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 17] = [
         Self::Viewport,
         Self::Outliner,
         Self::Inspector,
         Self::ShaderGraph,
         Self::AetherFx,
+        Self::Terrain,
+        Self::BehaviorTree,
+        Self::UiDesigner,
+        Self::InputMap,
         Self::Blueprint,
         Self::Script,
         Self::Sequencer,
@@ -45,6 +53,10 @@ impl EditorTab {
             Self::Inspector => "Inspector",
             Self::ShaderGraph => "Shader Graph",
             Self::AetherFx => "Aether FX",
+            Self::Terrain => "Terrain & World",
+            Self::BehaviorTree => "AI & NavMesh",
+            Self::UiDesigner => "UI Designer",
+            Self::InputMap => "Input Map",
             Self::Blueprint => "Blueprint",
             Self::Script => "Script",
             Self::Sequencer => "Sequencer",
@@ -64,6 +76,10 @@ impl EditorTab {
             "inspector" => Some(Self::Inspector),
             "shader-graph" | "shadergraph" | "shader" => Some(Self::ShaderGraph),
             "fx" | "aether-fx" | "aetherfx" | "particles" => Some(Self::AetherFx),
+            "terrain" | "world" => Some(Self::Terrain),
+            "ai" | "behavior-tree" | "bt" | "navmesh" => Some(Self::BehaviorTree),
+            "ui" | "ui-designer" | "hud" => Some(Self::UiDesigner),
+            "input" | "input-map" => Some(Self::InputMap),
             "blueprint" => Some(Self::Blueprint),
             "script" => Some(Self::Script),
             "sequencer" | "timeline" => Some(Self::Sequencer),
@@ -85,17 +101,21 @@ pub enum LayoutPreset {
     Mode2D,
     ShaderStudio,
     VfxLab,
+    WorldBuilder,
+    AiUiLab,
     Cinematics,
     BlueprintWorkspace,
     WideViewport,
 }
 
 impl LayoutPreset {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::DefaultStudio,
         Self::Mode2D,
         Self::ShaderStudio,
         Self::VfxLab,
+        Self::WorldBuilder,
+        Self::AiUiLab,
         Self::Cinematics,
         Self::BlueprintWorkspace,
         Self::WideViewport,
@@ -107,6 +127,8 @@ impl LayoutPreset {
             Self::Mode2D => "2D Mode",
             Self::ShaderStudio => "Shader Studio",
             Self::VfxLab => "VFX Lab",
+            Self::WorldBuilder => "World Builder",
+            Self::AiUiLab => "AI & UI Lab",
             Self::Cinematics => "Cinematics",
             Self::BlueprintWorkspace => "Blueprint Workspace",
             Self::WideViewport => "Wide Viewport",
@@ -129,6 +151,10 @@ impl LayoutPreset {
                     EditorTab::ShaderGraph,
                     EditorTab::Blueprint,
                     EditorTab::Script,
+                    EditorTab::Terrain,
+                    EditorTab::BehaviorTree,
+                    EditorTab::UiDesigner,
+                    EditorTab::InputMap,
                 ]);
                 let tree = state.main_surface_mut();
                 let [center_left, _inspector] =
@@ -177,6 +203,10 @@ impl LayoutPreset {
                         EditorTab::Console,
                         EditorTab::ContentBrowser,
                         EditorTab::AetherFx,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
                         EditorTab::Outliner,
                         EditorTab::Sequencer,
                         EditorTab::Tilemap,
@@ -200,6 +230,10 @@ impl LayoutPreset {
                         EditorTab::ContentBrowser,
                         EditorTab::Outliner,
                         EditorTab::ShaderGraph,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
                         EditorTab::Sequencer,
                         EditorTab::Blueprint,
                         EditorTab::Script,
@@ -210,6 +244,66 @@ impl LayoutPreset {
                     ],
                 );
                 let [_fx, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
+                state
+            }
+            Self::WorldBuilder => {
+                // Side-by-side Terrain & World + live Viewport, Inspector right, remaining tabs bottom.
+                let mut state = DockState::new(vec![EditorTab::Terrain]);
+                let tree = state.main_surface_mut();
+                let [main_left, _inspector] =
+                    tree.split_right(NodeIndex::root(), 0.78, vec![EditorTab::Inspector]);
+                let [top_row, _bottom] = tree.split_below(
+                    main_left,
+                    0.72,
+                    vec![
+                        EditorTab::ContentBrowser,
+                        EditorTab::Outliner,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
+                        EditorTab::AetherFx,
+                        EditorTab::ShaderGraph,
+                        EditorTab::Sequencer,
+                        EditorTab::Blueprint,
+                        EditorTab::Script,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
+                        EditorTab::Console,
+                        EditorTab::Profiler,
+                    ],
+                );
+                let [_terrain, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
+                state
+            }
+            Self::AiUiLab => {
+                // AI & NavMesh + UI Designer + Input Map alongside live Viewport, Inspector right.
+                let mut state = DockState::new(vec![
+                    EditorTab::BehaviorTree,
+                    EditorTab::UiDesigner,
+                    EditorTab::InputMap,
+                ]);
+                let tree = state.main_surface_mut();
+                let [main_left, _inspector] =
+                    tree.split_right(NodeIndex::root(), 0.78, vec![EditorTab::Inspector]);
+                let [top_row, _bottom] = tree.split_below(
+                    main_left,
+                    0.72,
+                    vec![
+                        EditorTab::ContentBrowser,
+                        EditorTab::Outliner,
+                        EditorTab::Terrain,
+                        EditorTab::AetherFx,
+                        EditorTab::ShaderGraph,
+                        EditorTab::Sequencer,
+                        EditorTab::Blueprint,
+                        EditorTab::Script,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
+                        EditorTab::Console,
+                        EditorTab::Profiler,
+                    ],
+                );
+                let [_lab, _vp] = tree.split_right(top_row, 0.50, vec![EditorTab::Viewport]);
                 state
             }
             Self::Cinematics => {
@@ -232,6 +326,10 @@ impl LayoutPreset {
                         EditorTab::Sequencer,
                         EditorTab::AudioMixer,
                         EditorTab::AetherFx,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
                         EditorTab::ContentBrowser,
                         EditorTab::Tilemap,
                         EditorTab::Console,
@@ -260,6 +358,10 @@ impl LayoutPreset {
                         EditorTab::Console,
                         EditorTab::ContentBrowser,
                         EditorTab::AetherFx,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
                         EditorTab::Sequencer,
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
@@ -288,6 +390,10 @@ impl LayoutPreset {
                         EditorTab::Console,
                         EditorTab::ContentBrowser,
                         EditorTab::AetherFx,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
                         EditorTab::Sequencer,
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
@@ -320,9 +426,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn every_layout_preset_contains_all_thirteen_tabs_exactly_once() {
-        assert_eq!(EditorTab::ALL.len(), 13);
-        assert_eq!(LayoutPreset::ALL.len(), 7);
+    fn every_layout_preset_contains_all_seventeen_tabs_exactly_once() {
+        assert_eq!(EditorTab::ALL.len(), 17);
+        assert_eq!(LayoutPreset::ALL.len(), 9);
         for preset in LayoutPreset::ALL {
             let state = preset.build();
             let tabs: Vec<EditorTab> = state.iter_all_tabs().map(|(_, &t)| t).collect();
@@ -351,6 +457,10 @@ mod tests {
         for tab in [
             EditorTab::ShaderGraph,
             EditorTab::AetherFx,
+            EditorTab::Terrain,
+            EditorTab::BehaviorTree,
+            EditorTab::UiDesigner,
+            EditorTab::InputMap,
             EditorTab::Sequencer,
             EditorTab::Tilemap,
             EditorTab::AudioMixer,
@@ -369,6 +479,17 @@ mod tests {
         assert_eq!(EditorTab::from_cli_name("fx"), Some(EditorTab::AetherFx));
         assert_eq!(EditorTab::from_cli_name("aether-fx"), Some(EditorTab::AetherFx));
         assert_eq!(EditorTab::from_cli_name("particles"), Some(EditorTab::AetherFx));
+        assert_eq!(EditorTab::from_cli_name("terrain"), Some(EditorTab::Terrain));
+        assert_eq!(EditorTab::from_cli_name("world"), Some(EditorTab::Terrain));
+        assert_eq!(EditorTab::from_cli_name("ai"), Some(EditorTab::BehaviorTree));
+        assert_eq!(EditorTab::from_cli_name("behavior-tree"), Some(EditorTab::BehaviorTree));
+        assert_eq!(EditorTab::from_cli_name("bt"), Some(EditorTab::BehaviorTree));
+        assert_eq!(EditorTab::from_cli_name("navmesh"), Some(EditorTab::BehaviorTree));
+        assert_eq!(EditorTab::from_cli_name("ui"), Some(EditorTab::UiDesigner));
+        assert_eq!(EditorTab::from_cli_name("ui-designer"), Some(EditorTab::UiDesigner));
+        assert_eq!(EditorTab::from_cli_name("hud"), Some(EditorTab::UiDesigner));
+        assert_eq!(EditorTab::from_cli_name("input"), Some(EditorTab::InputMap));
+        assert_eq!(EditorTab::from_cli_name("input-map"), Some(EditorTab::InputMap));
         assert_eq!(EditorTab::from_cli_name("sequencer"), Some(EditorTab::Sequencer));
         assert_eq!(EditorTab::from_cli_name("tilemap"), Some(EditorTab::Tilemap));
         assert_eq!(EditorTab::from_cli_name("audio-mixer"), Some(EditorTab::AudioMixer));

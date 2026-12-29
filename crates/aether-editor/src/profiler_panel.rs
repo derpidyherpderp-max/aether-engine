@@ -197,6 +197,29 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                     format!("{}", stats.active_light_clusters),
                     theme::ACCENT_GOLD,
                 ),
+                (
+                    "Foliage",
+                    format!("{}", stats.foliage_instances),
+                    theme::ACCENT_GREEN,
+                ),
+                (
+                    "WP Cells",
+                    {
+                        let wp = app.terrain_editor.wp_grid.stats();
+                        format!("{}L / {}P", wp.loaded_cells, wp.loading_cells)
+                    },
+                    theme::ACCENT_TEAL,
+                ),
+                (
+                    "Nav Polys",
+                    format!("{}", app.ai_editor.navmesh.polygons.len()),
+                    Color32::from_rgb(0x14, 0xE0, 0xFF),
+                ),
+                (
+                    "UI Quads",
+                    format!("{}", stats.ui_quads),
+                    theme::ACCENT_VIOLET,
+                ),
             ];
             for (label, value, col) in rows {
                 ui.horizontal(|ui| {

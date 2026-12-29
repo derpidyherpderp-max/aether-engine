@@ -1,8 +1,8 @@
-//! Platform-agnostic keyboard and mouse input state.
+//! Platform-agnostic keyboard, mouse, and gamepad input state.
 
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Engine-canonical keyboard key codes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -155,7 +155,37 @@ pub enum MouseButton {
     Middle,
 }
 
-/// Per-frame snapshot of keyboard and pointer state.
+/// Engine-canonical gamepad buttons tracked by [`InputState`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GamepadButton {
+    South,
+    East,
+    West,
+    North,
+    LeftBumper,
+    RightBumper,
+    Back,
+    Start,
+    LeftThumb,
+    RightThumb,
+    DPadUp,
+    DPadDown,
+    DPadLeft,
+    DPadRight,
+}
+
+/// Engine-canonical gamepad analog axes tracked by [`InputState`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GamepadAxis {
+    LeftX,
+    LeftY,
+    RightX,
+    RightY,
+    LeftTrigger,
+    RightTrigger,
+}
+
+/// Per-frame snapshot of keyboard, pointer, and gamepad state.
 #[derive(Clone, Debug, Default)]
 pub struct InputState {
     keys_down: HashSet<KeyCode>,
@@ -164,6 +194,11 @@ pub struct InputState {
     mouse_buttons_down: HashSet<MouseButton>,
     mouse_buttons_just_pressed: HashSet<MouseButton>,
     mouse_buttons_just_released: HashSet<MouseButton>,
+    gamepad_buttons_down: HashSet<(u8, GamepadButton)>,
+    gamepad_buttons_just_pressed: HashSet<(u8, GamepadButton)>,
+    gamepad_buttons_just_released: HashSet<(u8, GamepadButton)>,
+    gamepad_axes: HashMap<(u8, GamepadAxis), f32>,
+    gamepad_axes_prev: HashMap<(u8, GamepadAxis), f32>,
     pub mouse_pos: Vec2,
     pub mouse_delta: Vec2,
     pub scroll_delta: Vec2,
@@ -175,12 +210,15 @@ impl InputState {
         Self::default()
     }
 
-    /// Clears per-frame edge-triggered states and accumulated pointer/scroll deltas.
+    /// Clears per-frame edge-triggered states, snapshots analog axes, and resets pointer/scroll deltas.
     pub fn begin_frame(&mut self) {
         self.keys_just_pressed.clear();
         self.keys_just_released.clear();
         self.mouse_buttons_just_pressed.clear();
         self.mouse_buttons_just_released.clear();
+        self.gamepad_buttons_just_pressed.clear();
+        self.gamepad_buttons_just_released.clear();
+        self.gamepad_axes_prev = self.gamepad_axes.clone();
         self.mouse_delta = Vec2::ZERO;
         self.scroll_delta = Vec2::ZERO;
     }
@@ -247,5 +285,62 @@ impl InputState {
     /// Returns `true` on the frame `button` was released.
     pub fn mouse_button_just_released(&self, button: MouseButton) -> bool {
         self.mouse_buttons_just_released.contains(&button)
+    }
+
+    /// Updates pressed state of a gamepad button and records edge transitions.
+    pub fn set_gamepad_button(&mut self, gamepad: u8, button: GamepadButton, pressed: bool) {
+        let id = (gamepad, button);
+        if pressed {
+            if self.gamepad_buttons_down.insert(id) {
+                self.gamepad_buttons_just_pressed.insert(id);
+            }
+        } else if self.gamepad_buttons_down.remove(&id) {
+            self.gamepad_buttons_just_released.insert(id);
+        }
+    }
+
+    /// Updates the analog value of a gamepad axis, clamping finite inputs to `[-1.0, 1.0]`.
+    pub fn set_gamepad_axis(&mut self, gamepad: u8, axis: GamepadAxis, value: f32) {
+        let id = (gamepad, axis);
+        let clamped = if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        if clamped == 0.0 {
+            self.gamepad_axes.remove(&id);
+        } else {
+            self.gamepad_axes.insert(id, clamped);
+        }
+    }
+
+    /// Returns `true` while `button` on `gamepad` is held down.
+    pub fn gamepad_button_down(&self, gamepad: u8, button: GamepadButton) -> bool {
+        self.gamepad_buttons_down.contains(&(gamepad, button))
+    }
+
+    /// Returns `true` on the frame `button` on `gamepad` transitioned from up to down.
+    pub fn gamepad_button_just_pressed(&self, gamepad: u8, button: GamepadButton) -> bool {
+        self.gamepad_buttons_just_pressed
+            .contains(&(gamepad, button))
+    }
+
+    /// Returns `true` on the frame `button` on `gamepad` transitioned from down to up.
+    pub fn gamepad_button_just_released(&self, gamepad: u8, button: GamepadButton) -> bool {
+        self.gamepad_buttons_just_released
+            .contains(&(gamepad, button))
+    }
+
+    /// Returns the current value of `axis` on `gamepad`, defaulting to `0.0`.
+    pub fn gamepad_axis(&self, gamepad: u8, axis: GamepadAxis) -> f32 {
+        self.gamepad_axes.get(&(gamepad, axis)).copied().unwrap_or(0.0)
+    }
+
+    /// Returns the previous-frame value of `axis` on `gamepad`, defaulting to `0.0`.
+    pub(crate) fn gamepad_axis_prev(&self, gamepad: u8, axis: GamepadAxis) -> f32 {
+        self.gamepad_axes_prev
+            .get(&(gamepad, axis))
+            .copied()
+            .unwrap_or(0.0)
     }
 }
