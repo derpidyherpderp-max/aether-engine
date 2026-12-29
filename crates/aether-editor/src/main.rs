@@ -12,9 +12,11 @@ mod export_panel;
 mod fx_panel;
 mod gizmo;
 mod gpu_bridge;
+mod guide_window;
 mod host_bridge;
 mod input_panel;
 mod inspector_panel;
+mod net_panel;
 mod outliner_panel;
 mod plugins_panel;
 mod profiler_panel;
@@ -44,6 +46,7 @@ struct CliArgs {
     width: u32,
     height: u32,
     show_navmesh: bool,
+    show_guide: bool,
     no_ui: bool,
 }
 
@@ -83,6 +86,7 @@ where
     let mut width = 1600u32;
     let mut height = 900u32;
     let mut show_navmesh = false;
+    let mut show_guide = false;
     let mut no_ui = false;
 
     while let Some(arg) = args.next() {
@@ -111,7 +115,7 @@ where
                     .ok_or_else(|| anyhow::anyhow!("--focus-tab requires a tab name"))?;
                 let tab = EditorTab::from_cli_name(&name).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|terrain|world|ai|bt|navmesh|ui|hud|input|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|export|pak|package|plugins|plugin|wasm|dylib|outliner|inspector)"
+                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|terrain|world|ai|bt|navmesh|ui|hud|input|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|export|pak|package|plugins|plugin|wasm|dylib|net|multiplayer|codev|coop|outliner|inspector)"
                     )
                 })?;
                 focus_tab = Some(tab);
@@ -149,12 +153,15 @@ where
             "--show-navmesh" => {
                 show_navmesh = true;
             }
+            "--show-guide" => {
+                show_guide = true;
+            }
             "--no-ui" => {
                 no_ui = true;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: aether-editor [--scene <path>] [--screenshot-after-frames <N> <out.png>] [--focus-tab <tab>] [--render-path <forward|deferred>] [--shading-mode <lit|wireframe|unlit|normals|meshlets|gi>] [--width <W>] [--height <H>] [--show-navmesh] [--no-ui]"
+                    "Usage: aether-editor [--scene <path>] [--screenshot-after-frames <N> <out.png>] [--focus-tab <tab>] [--render-path <forward|deferred>] [--shading-mode <lit|wireframe|unlit|normals|meshlets|gi>] [--width <W>] [--height <H>] [--show-navmesh] [--show-guide] [--no-ui]"
                 );
                 std::process::exit(0);
             }
@@ -171,6 +178,7 @@ where
         width,
         height,
         show_navmesh,
+        show_guide,
         no_ui,
     })
 }
@@ -189,6 +197,7 @@ fn main() -> Result<()> {
         render_path: cli.render_path,
         shading_mode: cli.shading_mode,
         show_navmesh: cli.show_navmesh,
+        show_guide: cli.show_guide,
         no_ui: cli.no_ui,
     };
     if let Some((frames, out_path)) = cli.screenshot {
@@ -234,6 +243,10 @@ mod tests {
         assert_eq!(parse_args_from(["--focus-tab", "plugin"]).unwrap().focus_tab, Some(EditorTab::Plugins));
         assert_eq!(parse_args_from(["--focus-tab", "wasm"]).unwrap().focus_tab, Some(EditorTab::Plugins));
         assert_eq!(parse_args_from(["--focus-tab", "dylib"]).unwrap().focus_tab, Some(EditorTab::Plugins));
+        assert_eq!(parse_args_from(["--focus-tab", "net"]).unwrap().focus_tab, Some(EditorTab::Multiplayer));
+        assert_eq!(parse_args_from(["--focus-tab", "multiplayer"]).unwrap().focus_tab, Some(EditorTab::Multiplayer));
+        assert_eq!(parse_args_from(["--focus-tab", "codev"]).unwrap().focus_tab, Some(EditorTab::Multiplayer));
+        assert_eq!(parse_args_from(["--focus-tab", "coop"]).unwrap().focus_tab, Some(EditorTab::Multiplayer));
 
         assert!(parse_args_from(["--focus-tab", "does-not-exist"]).is_err());
         assert!(parse_args_from(["--focus-tab"]).is_err());
@@ -241,13 +254,15 @@ mod tests {
 
     #[test]
     fn parse_m4_navmesh_and_no_ui_cli_flags() {
-        let cli = parse_args_from(["--show-navmesh", "--no-ui", "--focus-tab", "world"]).unwrap();
+        let cli = parse_args_from(["--show-navmesh", "--show-guide", "--no-ui", "--focus-tab", "world"]).unwrap();
         assert!(cli.show_navmesh);
+        assert!(cli.show_guide);
         assert!(cli.no_ui);
         assert_eq!(cli.focus_tab, Some(EditorTab::Terrain));
 
         let defaults = parse_args_from(std::iter::empty::<&str>()).unwrap();
         assert!(!defaults.show_navmesh);
+        assert!(!defaults.show_guide);
         assert!(!defaults.no_ui);
     }
 

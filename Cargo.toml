@@ -19,6 +19,7 @@ members = [
     "crates/aether-plugin",
     "crates/aether-wasm",
     "crates/aether-export",
+    "crates/aether-net",
     "crates/aether-editor",
     "crates/aether-runtime",
     "examples/gameplay-plugin",
@@ -49,6 +50,7 @@ aether-pak = { path = "crates/aether-pak" }
 aether-plugin = { path = "crates/aether-plugin" }
 aether-wasm = { path = "crates/aether-wasm" }
 aether-export = { path = "crates/aether-export" }
+aether-net = { path = "crates/aether-net" }
 
 # Graphics, Windowing & Studio UI (aligned to egui-wgpu 0.38.1 -> wgpu ^30.0)
 wgpu = "30.0.2"

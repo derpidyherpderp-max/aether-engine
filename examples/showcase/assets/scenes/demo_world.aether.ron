@@ -185,6 +185,18 @@
             path: "ai/npc_guardian.fsm.ron",
             enabled: true,
         )),
+        network_identity: Some((
+            net_id: 101,
+            owner_peer: 0,
+            authority: Server,
+            replicate_transform: true,
+            relevance_radius: 120.0,
+        )),
+        network_sync_state: Some((
+            interpolate: true,
+            predict_local: false,
+            send_rate_hz: 20,
+        )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000003021"),
         name: "Guard_Beta",
@@ -234,6 +246,18 @@
             path: "ai/npc_guardian.fsm.ron",
             enabled: true,
         )),
+        network_identity: Some((
+            net_id: 102,
+            owner_peer: 0,
+            authority: Server,
+            replicate_transform: true,
+            relevance_radius: 120.0,
+        )),
+        network_sync_state: Some((
+            interpolate: true,
+            predict_local: false,
+            send_rate_hz: 20,
+        )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000003022"),
         name: "Guard_Gamma",
@@ -282,6 +306,18 @@
         fsm_ref: Some((
             path: "ai/npc_guardian.fsm.ron",
             enabled: true,
+        )),
+        network_identity: Some((
+            net_id: 103,
+            owner_peer: 0,
+            authority: Server,
+            replicate_transform: true,
+            relevance_radius: 120.0,
+        )),
+        network_sync_state: Some((
+            interpolate: true,
+            predict_local: false,
+            send_rate_hz: 20,
         )),
     ), (
         guid: ("ae74e200-0000-0000-0000-000000003030"),
@@ -415,6 +451,18 @@
             path: "scripts/orbital_beacon.wat",
             enabled: true,
             fuel_budget: 500000,
+        )),
+        network_identity: Some((
+            net_id: 201,
+            owner_peer: 0,
+            authority: SharedCoDev,
+            replicate_transform: true,
+            relevance_radius: 120.0,
+        )),
+        network_sync_state: Some((
+            interpolate: true,
+            predict_local: false,
+            send_rate_hz: 30,
         )),
     )],
 )

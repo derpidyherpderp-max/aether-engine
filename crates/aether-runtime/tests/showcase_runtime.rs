@@ -599,6 +599,7 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&first.ui_world_hud).unwrap(),
         fs::read(&first.input_gameplay).unwrap(),
         fs::read(&first.export_showcase_linux).unwrap(),
+        fs::read(&first.net_multiplayer_session).unwrap(),
     ];
 
     let second = write_showcase_assets(&tmp.0).expect("second export");
@@ -627,8 +628,9 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&second.ui_world_hud).unwrap(),
         fs::read(&second.input_gameplay).unwrap(),
         fs::read(&second.export_showcase_linux).unwrap(),
+        fs::read(&second.net_multiplayer_session).unwrap(),
     ];
-    assert_eq!(first_bytes.len(), 24);
+    assert_eq!(first_bytes.len(), 25);
     for (idx, (a, b)) in first_bytes.iter().zip(second_bytes.iter()).enumerate() {
         assert_eq!(a, b, "exported showcase asset #{idx} was not byte-deterministic");
     }

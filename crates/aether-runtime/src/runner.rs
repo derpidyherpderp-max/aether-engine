@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
 use aether_ai::{
@@ -21,6 +22,11 @@ use aether_core::{
 };
 use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
+use aether_net::{
+    decode_packet, encode_packet, ChannelKind, LagCompHitResult, MultiPieSession,
+    NetEmulationConfig, NetMessage, PeerId, ReliabilityTracker, ReplicationServer, SnapshotBuffer,
+    UdpEndpoint, AETHNET_PROTOCOL_VERSION,
+};
 use aether_pak::PakStats;
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
 use aether_plugin::PluginHost;
@@ -56,6 +62,16 @@ use crate::showcase;
 
 /// Maximum fixed-timestep catch-up substeps allowed per interactive frame.
 const MAX_FIXED_SUBSTEPS: usize = 8;
+/// Interval between authoritative server snapshot broadcasts (20 Hz).
+const NET_SNAPSHOT_INTERVAL_MS: f64 = 1000.0 / 20.0;
+/// Interval between client RTT heartbeat probes.
+const NET_HEARTBEAT_INTERVAL_MS: u64 = 200;
+/// Interval between client handshake retries while unconnected.
+const NET_HANDSHAKE_RETRY_MS: u64 = 500;
+/// Retransmission timeout for reliable ordered UDP packets.
+const NET_RETRANSMIT_RTO_MS: u64 = 180;
+/// Multi-PIE tick index on which the automated demonstration lag-comp shot fires.
+const NET_DEMO_SHOT_TICK: u64 = 10;
 
 /// Configuration for initializing a [`GameRunner`].
 #[derive(Clone, Debug)]
@@ -64,6 +80,9 @@ pub struct RunnerConfig {
     pub assets_root: Option<PathBuf>,
     pub pak_path: Option<PathBuf>,
     pub plugin_paths: Vec<PathBuf>,
+    pub net_server_bind: Option<String>,
+    pub net_client_connect: Option<String>,
+    pub net_multi_pie_clients: Option<usize>,
     pub width: u32,
     pub height: u32,
     pub show_grid: bool,
@@ -81,6 +100,9 @@ impl Default for RunnerConfig {
             assets_root: None,
             pak_path: None,
             plugin_paths: Vec::new(),
+            net_server_bind: None,
+            net_client_connect: None,
+            net_multi_pie_clients: None,
             width: 1280,
             height: 720,
             show_grid: false,
@@ -180,6 +202,397 @@ struct AiAgentState {
     last_fsm_state_name: String,
 }
 
+struct NetServerClient {
+    peer_id: PeerId,
+    addr: SocketAddr,
+    reliability: ReliabilityTracker,
+    snapshot_seq_to_tick: HashMap<u32, u32>,
+}
+
+struct NetServerState {
+    endpoint: UdpEndpoint,
+    replication: ReplicationServer,
+    clients: HashMap<SocketAddr, NetServerClient>,
+    next_peer_id: u64,
+    sim_time_ms: f64,
+    snapshot_accum_ms: f64,
+}
+
+impl NetServerState {
+    fn start(bind_addr: &str, scene: &Scene) -> Result<Self> {
+        let endpoint = UdpEndpoint::bind(bind_addr)
+            .with_context(|| format!("failed to bind --net-server UDP socket at {bind_addr}"))?;
+        let mut replication = ReplicationServer::new();
+        replication.sync_from_scene(scene);
+        Ok(Self {
+            endpoint,
+            replication,
+            clients: HashMap::new(),
+            next_peer_id: 1,
+            sim_time_ms: 0.0,
+            snapshot_accum_ms: 0.0,
+        })
+    }
+
+    fn send_to_client(
+        endpoint: &mut UdpEndpoint,
+        client: &mut NetServerClient,
+        channel: ChannelKind,
+        msg: &NetMessage,
+        now_ms: u64,
+    ) -> Option<u32> {
+        let seq = client.reliability.next_seq();
+        let (ack, ack_bits) = client.reliability.ack_header();
+        let bytes = encode_packet(channel, seq, ack, ack_bits, msg).ok()?;
+        if channel == ChannelKind::ReliableOrdered {
+            client
+                .reliability
+                .record_reliable_sent(seq, client.addr, bytes.clone(), now_ms);
+        }
+        endpoint.send_to(client.addr, bytes, now_ms);
+        Some(seq)
+    }
+
+    fn step(&mut self, scene: &Scene, dt: f32, logs: &ConsoleLogBuffer) {
+        let clamped_dt = dt.clamp(0.0, 0.1);
+        let dt_ms = f64::from(clamped_dt) * 1000.0;
+        self.sim_time_ms += dt_ms;
+        self.snapshot_accum_ms += dt_ms;
+        let now_ms = self.sim_time_ms.round() as u64;
+
+        for client in self.clients.values_mut() {
+            for (_, addr, bytes) in client
+                .reliability
+                .collect_retransmits(now_ms, NET_RETRANSMIT_RTO_MS)
+            {
+                self.endpoint.send_to(addr, bytes, now_ms);
+            }
+        }
+
+        let incoming = self.endpoint.poll_recv(now_ms);
+        for (src, bytes) in incoming {
+            let Ok((header, msg)) = decode_packet(&bytes) else {
+                continue;
+            };
+            match msg {
+                NetMessage::HandshakeReq {
+                    client_name,
+                    protocol_version,
+                } => {
+                    if protocol_version != AETHNET_PROTOCOL_VERSION {
+                        let mut temp = NetServerClient {
+                            peer_id: PeerId::SERVER,
+                            addr: src,
+                            reliability: ReliabilityTracker::new(),
+                            snapshot_seq_to_tick: HashMap::new(),
+                        };
+                        temp.reliability.on_packet_received(header.seq);
+                        let reply = NetMessage::HandshakeAck {
+                            peer_id: PeerId::SERVER,
+                            accepted: false,
+                            reason: format!(
+                                "protocol mismatch: server={}, client={protocol_version}",
+                                AETHNET_PROTOCOL_VERSION
+                            ),
+                        };
+                        Self::send_to_client(
+                            &mut self.endpoint,
+                            &mut temp,
+                            ChannelKind::ReliableOrdered,
+                            &reply,
+                            now_ms,
+                        );
+                        logs.warn(
+                            "net",
+                            format!(
+                                "rejected handshake from {src} ('{client_name}'): version {protocol_version}"
+                            ),
+                        );
+                        continue;
+                    }
+
+                    let is_new_peer = !self.clients.contains_key(&src);
+                    let next_id = self.next_peer_id;
+                    let client = self.clients.entry(src).or_insert_with(|| {
+                        self.next_peer_id = self.next_peer_id.wrapping_add(1);
+                        NetServerClient {
+                            peer_id: PeerId(next_id),
+                            addr: src,
+                            reliability: ReliabilityTracker::new(),
+                            snapshot_seq_to_tick: HashMap::new(),
+                        }
+                    });
+                    client.reliability.on_ack_received(header.ack, header.ack_bits, now_ms);
+                    client.reliability.on_packet_received(header.seq);
+                    let reply = NetMessage::HandshakeAck {
+                        peer_id: client.peer_id,
+                        accepted: true,
+                        reason: "ok".to_string(),
+                    };
+                    Self::send_to_client(
+                        &mut self.endpoint,
+                        client,
+                        ChannelKind::ReliableOrdered,
+                        &reply,
+                        now_ms,
+                    );
+                    if is_new_peer {
+                        logs.info(
+                            "net",
+                            format!(
+                                "accepted client '{}' as {} from {src}",
+                                client_name, client.peer_id
+                            ),
+                        );
+                        tracing::info!(
+                            "Net server accepted client '{}' as {} from {src}",
+                            client_name,
+                            client.peer_id
+                        );
+                    }
+                }
+                other => {
+                    let Some(client) = self.clients.get_mut(&src) else {
+                        continue;
+                    };
+                    let acked_seqs = client
+                        .reliability
+                        .on_ack_received(header.ack, header.ack_bits, now_ms);
+                    for acked_seq in acked_seqs {
+                        if let Some(snap_tick) = client.snapshot_seq_to_tick.remove(&acked_seq) {
+                            self.replication.ack_client_tick(client.peer_id, snap_tick);
+                        }
+                    }
+                    let is_new = client.reliability.on_packet_received(header.seq);
+                    if header.channel == ChannelKind::ReliableOrdered && !is_new {
+                        continue;
+                    }
+                    match other {
+                        NetMessage::Heartbeat { sent_ms } => {
+                            let reply = NetMessage::HeartbeatAck { echoed_ms: sent_ms };
+                            Self::send_to_client(
+                                &mut self.endpoint,
+                                client,
+                                ChannelKind::Unreliable,
+                                &reply,
+                                now_ms,
+                            );
+                        }
+                        NetMessage::Disconnect { reason, .. } => {
+                            let peer_id = client.peer_id;
+                            self.clients.remove(&src);
+                            self.replication.remove_client(peer_id);
+                            logs.info("net", format!("{peer_id} disconnected: {reason}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        self.replication.sync_from_scene(scene);
+        while self.snapshot_accum_ms >= NET_SNAPSHOT_INTERVAL_MS {
+            self.snapshot_accum_ms -= NET_SNAPSHOT_INTERVAL_MS;
+            let tick = self.replication.commit_tick(self.sim_time_ms);
+            let mut addrs: Vec<SocketAddr> = self.clients.keys().copied().collect();
+            addrs.sort_by_key(|a| self.clients[a].peer_id);
+            for addr in addrs {
+                let Some(client) = self.clients.get_mut(&addr) else {
+                    continue;
+                };
+                let snap = self.replication.build_snapshot_for_peer(client.peer_id);
+                let msg = NetMessage::Snapshot(snap);
+                if let Some(pkt_seq) = Self::send_to_client(
+                    &mut self.endpoint,
+                    client,
+                    ChannelKind::UnreliableSequenced,
+                    &msg,
+                    now_ms,
+                ) {
+                    if client.snapshot_seq_to_tick.len() >= 128 {
+                        client.snapshot_seq_to_tick.clear();
+                    }
+                    client.snapshot_seq_to_tick.insert(pkt_seq, tick);
+                }
+            }
+        }
+
+        self.endpoint.flush_outbound(now_ms);
+        let total_retrans: u64 = self
+            .clients
+            .values()
+            .map(|c| c.reliability.retransmitted_count())
+            .sum();
+        self.endpoint.set_packets_retransmitted(total_retrans);
+        self.endpoint.set_active_peers(self.clients.len());
+        self.endpoint.update_rates(now_ms);
+    }
+}
+
+struct NetClientState {
+    endpoint: UdpEndpoint,
+    server_addr: SocketAddr,
+    reliability: ReliabilityTracker,
+    snapshots: SnapshotBuffer,
+    peer_id: Option<PeerId>,
+    sim_time_ms: f64,
+    last_heartbeat_ms: u64,
+    last_handshake_ms: u64,
+    connected: bool,
+}
+
+impl NetClientState {
+    fn connect(server_addr_str: &str) -> Result<Self> {
+        let server_addr = server_addr_str
+            .to_socket_addrs()
+            .with_context(|| format!("failed to resolve --net-client address '{server_addr_str}'"))?
+            .next()
+            .with_context(|| format!("--net-client address '{server_addr_str}' resolved to no endpoints"))?;
+        let bind = if server_addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let endpoint = UdpEndpoint::bind(bind)
+            .with_context(|| format!("failed to bind --net-client UDP socket at {bind}"))?;
+        let mut state = Self {
+            endpoint,
+            server_addr,
+            reliability: ReliabilityTracker::new(),
+            snapshots: SnapshotBuffer::default(),
+            peer_id: None,
+            sim_time_ms: 0.0,
+            last_heartbeat_ms: 0,
+            last_handshake_ms: 0,
+            connected: false,
+        };
+        state.send_handshake(0);
+        Ok(state)
+    }
+
+    fn send_packet(&mut self, channel: ChannelKind, msg: &NetMessage, now_ms: u64) {
+        let seq = self.reliability.next_seq();
+        let (ack, ack_bits) = self.reliability.ack_header();
+        if let Ok(bytes) = encode_packet(channel, seq, ack, ack_bits, msg) {
+            if channel == ChannelKind::ReliableOrdered {
+                self.reliability
+                    .record_reliable_sent(seq, self.server_addr, bytes.clone(), now_ms);
+            }
+            self.endpoint.send_to(self.server_addr, bytes, now_ms);
+        }
+    }
+
+    fn send_handshake(&mut self, now_ms: u64) {
+        self.last_handshake_ms = now_ms;
+        let req = NetMessage::HandshakeReq {
+            client_name: "aether-runtime".to_string(),
+            protocol_version: AETHNET_PROTOCOL_VERSION,
+        };
+        self.send_packet(ChannelKind::ReliableOrdered, &req, now_ms);
+        self.endpoint.flush_outbound(now_ms);
+    }
+
+    fn send_heartbeat(&mut self, now_ms: u64) {
+        self.last_heartbeat_ms = now_ms;
+        let hb = NetMessage::Heartbeat { sent_ms: now_ms };
+        self.send_packet(ChannelKind::Unreliable, &hb, now_ms);
+    }
+
+    fn step(&mut self, scene: &mut Scene, dt: f32, logs: &ConsoleLogBuffer) {
+        let clamped_dt = dt.clamp(0.0, 0.1);
+        self.sim_time_ms += f64::from(clamped_dt) * 1000.0;
+        let now_ms = self.sim_time_ms.round() as u64;
+
+        for (_, addr, bytes) in self
+            .reliability
+            .collect_retransmits(now_ms, NET_RETRANSMIT_RTO_MS)
+        {
+            self.endpoint.send_to(addr, bytes, now_ms);
+        }
+
+        if !self.connected && now_ms.saturating_sub(self.last_handshake_ms) >= NET_HANDSHAKE_RETRY_MS
+        {
+            self.send_handshake(now_ms);
+        } else if self.connected
+            && now_ms.saturating_sub(self.last_heartbeat_ms) >= NET_HEARTBEAT_INTERVAL_MS
+        {
+            self.send_heartbeat(now_ms);
+        }
+
+        self.endpoint.flush_outbound(now_ms);
+        let incoming = self.endpoint.poll_recv(now_ms);
+        let mut ack_handshake_now = false;
+        for (src, bytes) in incoming {
+            if src != self.server_addr {
+                continue;
+            }
+            let Ok((header, msg)) = decode_packet(&bytes) else {
+                continue;
+            };
+            self.reliability
+                .on_ack_received(header.ack, header.ack_bits, now_ms);
+            let is_new = self.reliability.on_packet_received(header.seq);
+            if header.channel == ChannelKind::ReliableOrdered && !is_new {
+                continue;
+            }
+            match msg {
+                NetMessage::HandshakeAck {
+                    peer_id,
+                    accepted,
+                    reason,
+                } => {
+                    if accepted {
+                        self.peer_id = Some(peer_id);
+                        self.connected = true;
+                        ack_handshake_now = true;
+                        logs.info(
+                            "net",
+                            format!("connected to {} as {peer_id}", self.server_addr),
+                        );
+                        tracing::info!(
+                            "Net client connected to {} as {peer_id}",
+                            self.server_addr
+                        );
+                    } else {
+                        logs.error(
+                            "net",
+                            format!("server {} rejected handshake: {reason}", self.server_addr),
+                        );
+                    }
+                }
+                NetMessage::HeartbeatAck { echoed_ms } => {
+                    if echoed_ms > 0 {
+                        let sample = now_ms.saturating_sub(echoed_ms) as f32;
+                        self.reliability.note_rtt(sample);
+                        self.endpoint.note_rtt(sample);
+                    }
+                }
+                NetMessage::Snapshot(snap) => {
+                    self.snapshots.push_snapshot(&snap);
+                    ReplicationServer::apply_snapshot_to_scene(scene, &snap);
+                }
+                NetMessage::Disconnect { reason, .. } => {
+                    self.connected = false;
+                    self.peer_id = None;
+                    logs.warn("net", format!("disconnected from server: {reason}"));
+                }
+                _ => {}
+            }
+        }
+
+        if ack_handshake_now {
+            self.send_heartbeat(now_ms);
+            self.endpoint.flush_outbound(now_ms);
+        }
+
+        self.endpoint
+            .set_packets_retransmitted(self.reliability.retransmitted_count());
+        self.endpoint
+            .set_active_peers(usize::from(self.connected));
+        self.endpoint.update_rates(now_ms);
+    }
+}
+
 /// Standalone zero-editor game simulation runner.
 pub struct GameRunner {
     pub scene: Scene,
@@ -257,6 +670,12 @@ pub struct GameRunner {
     dynamic_meshes_dirty: bool,
     foliage_batches_dirty: bool,
     navmesh_overlay_dirty: bool,
+    // M6 networking runtime state.
+    net_server: Option<NetServerState>,
+    net_client: Option<NetClientState>,
+    net_multi_pie: Option<MultiPieSession>,
+    net_tick_count: u64,
+    net_shot_fired: bool,
 }
 
 impl GameRunner {
@@ -370,6 +789,55 @@ impl GameRunner {
                 format!("failed to load native plugin {}", plugin_path.display())
             })?;
             runner.plugin_loaded_paths.insert(plugin_path.clone());
+        }
+
+        if let Some(bind_addr) = &config.net_server_bind {
+            let server = NetServerState::start(bind_addr, &runner.scene)?;
+            let local_addr = server.endpoint.local_addr();
+            tracing::info!(
+                "Started authoritative UDP net server on {local_addr} ({} replicated entities)",
+                server.replication.entity_count()
+            );
+            runner.logs.info(
+                "net",
+                format!(
+                    "authoritative server listening on {local_addr} ({} entities)",
+                    server.replication.entity_count()
+                ),
+            );
+            runner.net_server = Some(server);
+        }
+
+        if let Some(server_addr) = &config.net_client_connect {
+            let client = NetClientState::connect(server_addr)?;
+            tracing::info!(
+                "Started UDP net client on {} connecting to {}",
+                client.endpoint.local_addr(),
+                client.server_addr
+            );
+            runner.logs.info(
+                "net",
+                format!(
+                    "client bound on {}, connecting to {}",
+                    client.endpoint.local_addr(),
+                    client.server_addr
+                ),
+            );
+            runner.net_client = Some(client);
+        }
+
+        if let Some(count) = config.net_multi_pie_clients {
+            let clamped = count.clamp(2, 4);
+            let session = MultiPieSession::start(clamped, NetEmulationConfig::broadband())
+                .with_context(|| format!("failed to start Multi-PIE loopback session ({clamped} clients)"))?;
+            tracing::info!(
+                "Started Multi-PIE loopback session ({clamped} clients, broadband emulation)"
+            );
+            runner.logs.info(
+                "net",
+                format!("Multi-PIE session started ({clamped} clients, broadband emulation)"),
+            );
+            runner.net_multi_pie = Some(session);
         }
 
         Ok(runner)
@@ -490,12 +958,126 @@ impl GameRunner {
             dynamic_meshes_dirty: false,
             foliage_batches_dirty: false,
             navmesh_overlay_dirty: false,
+            net_server: None,
+            net_client: None,
+            net_multi_pie: None,
+            net_tick_count: 0,
+            net_shot_fired: false,
         }
     }
 
     /// Returns `true` when running in 2D orthographic sprite mode.
     pub fn is_2d_mode(&self) -> bool {
         self.mode_2d
+    }
+
+    /// Returns `true` when any runtime networking mode (server, client, or Multi-PIE) is active.
+    pub fn is_net_active(&self) -> bool {
+        self.net_server.is_some() || self.net_client.is_some() || self.net_multi_pie.is_some()
+    }
+
+    /// Returns the active connected peer count across enabled networking modes.
+    pub fn net_peer_count(&self) -> usize {
+        let mut peers = 0usize;
+        if let Some(ref mp) = self.net_multi_pie {
+            peers += mp.peers().len();
+        }
+        if let Some(ref srv) = self.net_server {
+            peers += srv.endpoint.stats().active_peers;
+        }
+        if let Some(ref cli) = self.net_client {
+            peers += cli.endpoint.stats().active_peers;
+        }
+        peers
+    }
+
+    /// Returns the smoothed RTT in milliseconds reported by the active networking endpoint.
+    pub fn net_rtt_ms(&self) -> f32 {
+        if let Some(ref mp) = self.net_multi_pie {
+            let rtt = mp.server_stats().rtt_ms;
+            if rtt > 0.0 {
+                return rtt;
+            }
+            if let Some(st) = mp.client_stats(0) {
+                return st.rtt_ms;
+            }
+        }
+        if let Some(ref cli) = self.net_client {
+            return cli.endpoint.stats().rtt_ms;
+        }
+        if let Some(ref srv) = self.net_server {
+            return srv.endpoint.stats().rtt_ms;
+        }
+        0.0
+    }
+
+    /// Returns cumulative client reconciliation corrections in Multi-PIE mode.
+    pub fn net_reconciliation_count(&self) -> u64 {
+        self.net_multi_pie
+            .as_ref()
+            .map_or(0, MultiPieSession::total_reconciliations)
+    }
+
+    /// Returns cumulative confirmed lag-compensated hits in Multi-PIE mode.
+    pub fn net_lag_comp_hits(&self) -> u64 {
+        self.net_multi_pie
+            .as_ref()
+            .map_or(0, MultiPieSession::lag_comp_hits)
+    }
+
+    /// Returns cumulative lag-compensated shot requests submitted in Multi-PIE mode.
+    pub fn net_lag_comp_shots(&self) -> u64 {
+        self.net_multi_pie
+            .as_ref()
+            .map_or(0, MultiPieSession::lag_comp_shots)
+    }
+
+    /// Returns the most recent lag-compensation shot validation result, if any.
+    pub fn net_last_hit(&self) -> Option<&LagCompHitResult> {
+        self.net_multi_pie.as_ref().and_then(MultiPieSession::last_hit)
+    }
+
+    /// Returns total UDP `(packets_sent, packets_received)` across active networking endpoints.
+    pub fn net_packet_totals(&self) -> (u64, u64) {
+        let mut sent = 0u64;
+        let mut recv = 0u64;
+        if let Some(ref mp) = self.net_multi_pie {
+            let s = mp.server_stats();
+            sent += s.packets_sent;
+            recv += s.packets_received;
+            for idx in 0..mp.peers().len() {
+                if let Some(cs) = mp.client_stats(idx) {
+                    sent += cs.packets_sent;
+                    recv += cs.packets_received;
+                }
+            }
+        }
+        if let Some(ref srv) = self.net_server {
+            let s = srv.endpoint.stats();
+            sent += s.packets_sent;
+            recv += s.packets_received;
+        }
+        if let Some(ref cli) = self.net_client {
+            let s = cli.endpoint.stats();
+            sent += s.packets_sent;
+            recv += s.packets_received;
+        }
+        (sent, recv)
+    }
+
+    /// Returns the bound local socket address when running in `--net-server` mode.
+    pub fn net_server_local_addr(&self) -> Option<SocketAddr> {
+        self.net_server.as_ref().map(|s| s.endpoint.local_addr())
+    }
+
+    /// Returns the bound local socket address when running in `--net-client` mode.
+    pub fn net_client_local_addr(&self) -> Option<SocketAddr> {
+        self.net_client.as_ref().map(|c| c.endpoint.local_addr())
+    }
+
+    /// Returns a shared reference to the live Multi-PIE loopback session, if active.
+    pub fn net_multi_pie(&self) -> Option<&MultiPieSession> {
+        self.net_multi_pie.as_ref()
     }
 
     /// Returns render stats from the most recent frame rendered with [`Self::render_into`].
@@ -952,6 +1534,51 @@ impl GameRunner {
         self.sync_audio(false);
         self.audio.tick_meters(dt);
         self.profiler.end_span();
+
+        // 10. Step UDP replication server, client, or embedded Multi-PIE loopback session.
+        if self.is_net_active() {
+            self.profiler.begin_span("Networking", SpanCategory::Simulation);
+            self.step_networking(dt);
+            self.profiler.end_span();
+        }
+    }
+
+    fn step_networking(&mut self, dt: f32) {
+        if let Some(ref mut server) = self.net_server {
+            server.step(&self.scene, dt, &self.logs);
+        }
+        if let Some(ref mut client) = self.net_client {
+            client.step(&mut self.scene, dt, &self.logs);
+        }
+        if let Some(ref mut mp) = self.net_multi_pie {
+            self.net_tick_count += 1;
+            let t = self.time.elapsed_secs as f32;
+            let move_dir = Vec3::new((t * 0.9).cos(), 0.0, (t * 0.9).sin());
+            let jump = self.net_tick_count.is_multiple_of(30);
+            let sprint = (self.net_tick_count / 20) % 2 == 1;
+            mp.step(dt, move_dir, jump, sprint);
+
+            if self.net_tick_count >= NET_DEMO_SHOT_TICK && !self.net_shot_fired {
+                self.net_shot_fired = true;
+                if let Some(hit) = mp.fire_lag_compensated_shot(0, 1) {
+                    let msg = format!(
+                        "Multi-PIE lag-comp shot #{}: hit={} target={} rewound={:.1}ms rtt={:.1}ms reconciles={}",
+                        hit.request_id,
+                        hit.hit,
+                        hit.target,
+                        hit.rewound_ms,
+                        mp.server_stats().rtt_ms,
+                        mp.total_reconciliations(),
+                    );
+                    self.logs.info("net", msg.clone());
+                    tracing::info!("{msg}");
+                } else {
+                    let msg = "Multi-PIE lag-comp shot timed out awaiting response";
+                    self.logs.warn("net", msg);
+                    tracing::warn!("{msg}");
+                }
+            }
+        }
     }
 
     /// Ensures all active entities with `BlueprintRef` or `RhaiScriptRef` have compiled assets

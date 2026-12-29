@@ -104,6 +104,27 @@ fn parse_args() -> Result<CliArgs> {
                     .ok_or_else(|| anyhow::anyhow!("--plugin requires a shared library path"))?;
                 config.plugin_paths.push(PathBuf::from(val));
             }
+            "--net-server" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--net-server requires a bind address (e.g. 127.0.0.1:7777)"))?;
+                config.net_server_bind = Some(val);
+            }
+            "--net-client" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--net-client requires a server address (e.g. 127.0.0.1:7777)"))?;
+                config.net_client_connect = Some(val);
+            }
+            "--net-multi-pie" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--net-multi-pie requires a client count (2..=4)"))?;
+                let count: usize = val
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --net-multi-pie value: {val}"))?;
+                config.net_multi_pie_clients = Some(count.clamp(2, 4));
+            }
             "--export" => {
                 let val = args.next().ok_or_else(|| {
                     anyhow::anyhow!(
@@ -226,6 +247,9 @@ OPTIONS:
     --assets-root <path>         Asset root directory (auto-inferred when scene is inside assets/scenes/)
     --pak <archive.aetherpak>    Mount a compressed .aetherpak virtual asset bundle before loading scene
     --plugin <path.so>           Load a native hot-reloadable gameplay plugin library (repeatable)
+    --net-server <bind_addr>     Start authoritative UDP replication server (e.g. 127.0.0.1:7777)
+    --net-client <server_addr>   Connect runtime UDP replication client to server address
+    --net-multi-pie <N>          Run embedded loopback Multi-PIE session (2..=4 clients, broadband emulation)
     --export <target>            Export bundle: linux | windows | macos-arm64 | macos-x64 | webgpu
     --export-out <dir>           Output directory for --export (default: target/export/<target>)
     --export-compression <mode>  Compression for --export: lz4 | deflate | store (default: lz4)
@@ -253,7 +277,7 @@ fn main() -> Result<()> {
     if let Some(dir) = cli.export_showcase {
         let paths = write_showcase_assets(&dir)?;
         tracing::info!(
-            "Exported M5 showcase assets under {}: 3D={}, 2D={}, world={}, bp={}, orbit={}, beacon={}, wasm_beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}, fx_sparks={}, fx_embers={}, fx_aura={}, terrain={}, navmesh={}, bt={}, fsm={}, ui={}, input={}, export_preset={}",
+            "Exported M6 showcase assets under {}: 3D={}, 2D={}, world={}, bp={}, orbit={}, beacon={}, wasm_beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}, fx_sparks={}, fx_embers={}, fx_aura={}, terrain={}, navmesh={}, bt={}, fsm={}, ui={}, input={}, export_preset={}, net_config={}",
             dir.display(),
             paths.scene_3d.display(),
             paths.scene_2d.display(),
@@ -279,6 +303,7 @@ fn main() -> Result<()> {
             paths.ui_world_hud.display(),
             paths.input_gameplay.display(),
             paths.export_showcase_linux.display(),
+            paths.net_multiplayer_session.display(),
         );
         if cli.headless_frames.is_none()
             && cli.config.scene_path.is_none()
@@ -343,7 +368,7 @@ fn main() -> Result<()> {
         )?;
         let wp = runner.world_partition_stats();
         tracing::info!(
-            "Headless run complete: scene='{}' mode_2d={} path={:?} shading={:?} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={} meshlets={}/{} culled={} particles={} clusters={} transient={}/{} foliage={} dyn_meshes={} ui_quads={} wp_loaded={}/{} nav_polys={} ai_agents={} gpu_ms={:.3} hw_ts={} wasm={} plugins={} pak_entries={}",
+            "Headless run complete: scene='{}' mode_2d={} path={:?} shading={:?} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={} meshlets={}/{} culled={} particles={} clusters={} transient={}/{} foliage={} dyn_meshes={} ui_quads={} wp_loaded={}/{} nav_polys={} ai_agents={} gpu_ms={:.3} hw_ts={} wasm={} plugins={} pak_entries={} net_peers={} net_rtt_ms={:.1} net_reconciles={} net_lagcomp_hits={}",
             runner.scene.name,
             runner.is_2d_mode(),
             runner.render_path,
@@ -376,6 +401,10 @@ fn main() -> Result<()> {
             runner.wasm_module_count(),
             runner.loaded_plugin_count(),
             runner.pak_entry_count(),
+            runner.net_peer_count(),
+            runner.net_rtt_ms(),
+            runner.net_reconciliation_count(),
+            runner.net_lag_comp_hits(),
         );
         return Ok(());
     }

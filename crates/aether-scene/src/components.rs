@@ -2977,3 +2977,172 @@ impl Reflect for NativePluginRef {
         }
     }
 }
+
+/// Replication authority mode for networked and collaborative editing entities.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NetworkAuthority {
+    #[default]
+    Server,
+    ClientOwned,
+    SharedCoDev,
+}
+
+/// Stable network identity and replication settings attached to an entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkIdentity {
+    pub net_id: u64,
+    pub owner_peer: u64,
+    pub authority: NetworkAuthority,
+    pub replicate_transform: bool,
+    pub relevance_radius: f32,
+}
+
+impl Default for NetworkIdentity {
+    fn default() -> Self {
+        Self {
+            net_id: 0,
+            owner_peer: 0,
+            authority: NetworkAuthority::Server,
+            replicate_transform: true,
+            relevance_radius: 120.0,
+        }
+    }
+}
+
+const NETWORK_IDENTITY_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("net_id", FieldWidget::Default, false),
+    FieldMeta::new("owner_peer", FieldWidget::Default, false),
+    FieldMeta::new("replicate_transform", FieldWidget::Default, false),
+    FieldMeta::new("relevance_radius", FieldWidget::DragSpeed(1.0), false),
+];
+
+impl Reflect for NetworkIdentity {
+    fn type_name(&self) -> &'static str {
+        "NetworkIdentity"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        NETWORK_IDENTITY_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "net_id" => Some(FieldValue::Int(
+                i64::try_from(self.net_id).unwrap_or(i64::MAX),
+            )),
+            "owner_peer" => Some(FieldValue::Int(
+                i64::try_from(self.owner_peer).unwrap_or(i64::MAX),
+            )),
+            "replicate_transform" => Some(FieldValue::Bool(self.replicate_transform)),
+            "relevance_radius" => Some(FieldValue::Float(self.relevance_radius)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "net_id" => match value {
+                FieldValue::Int(v) => {
+                    self.net_id = v.max(0) as u64;
+                    true
+                }
+                _ => false,
+            },
+            "owner_peer" => match value {
+                FieldValue::Int(v) => {
+                    self.owner_peer = v.max(0) as u64;
+                    true
+                }
+                _ => false,
+            },
+            "replicate_transform" => match value {
+                FieldValue::Bool(v) => {
+                    self.replicate_transform = v;
+                    true
+                }
+                _ => false,
+            },
+            "relevance_radius" => match value {
+                FieldValue::Float(v) if v.is_finite() => {
+                    self.relevance_radius = v.max(0.0);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Snapshot interpolation, local prediction, and send rate parameters for replicated entities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSyncState {
+    pub interpolate: bool,
+    pub predict_local: bool,
+    pub send_rate_hz: u32,
+}
+
+impl Default for NetworkSyncState {
+    fn default() -> Self {
+        Self {
+            interpolate: true,
+            predict_local: false,
+            send_rate_hz: 20,
+        }
+    }
+}
+
+const NETWORK_SYNC_STATE_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("interpolate", FieldWidget::Default, false),
+    FieldMeta::new("predict_local", FieldWidget::Default, false),
+    FieldMeta::new("send_rate_hz", FieldWidget::Default, false),
+];
+
+impl Reflect for NetworkSyncState {
+    fn type_name(&self) -> &'static str {
+        "NetworkSyncState"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        NETWORK_SYNC_STATE_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "interpolate" => Some(FieldValue::Bool(self.interpolate)),
+            "predict_local" => Some(FieldValue::Bool(self.predict_local)),
+            "send_rate_hz" => Some(FieldValue::Int(i64::from(self.send_rate_hz))),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "interpolate" => match value {
+                FieldValue::Bool(v) => {
+                    self.interpolate = v;
+                    true
+                }
+                _ => false,
+            },
+            "predict_local" => match value {
+                FieldValue::Bool(v) => {
+                    self.predict_local = v;
+                    true
+                }
+                _ => false,
+            },
+            "send_rate_hz" => match value {
+                FieldValue::Int(v) => {
+                    self.send_rate_hz = v.clamp(1, 120) as u32;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+

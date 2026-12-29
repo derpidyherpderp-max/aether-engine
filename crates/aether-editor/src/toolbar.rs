@@ -167,6 +167,21 @@ pub fn show_menu_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
         });
 
+        ui.menu_button("Help", |ui| {
+            if ui.button("Quick Start Guide   F1").clicked() {
+                app.show_quick_guide = !app.show_quick_guide;
+                ui.close();
+            }
+            if ui.button("Open Net & Co-Dev Lab").clicked() {
+                crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Multiplayer);
+                ui.close();
+            }
+            if ui.button("Apply Multiplayer Layout").clicked() {
+                app.apply_layout_preset(LayoutPreset::MultiplayerLab);
+                ui.close();
+            }
+        });
+
         // Right-aligned scene name & status toast
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let status_color = match app.play_state {

@@ -3,11 +3,11 @@
 use crate::components::{
     Active, AudioListenerTag, AudioSourceDesc, BehaviorTreeRef, BlueprintRef, CameraComponent,
     Collider2DDesc, Collider3DDesc, FsmRef, GlobalTransform, LayerMask, Light2D, LightComponent,
-    MeshRenderer, Name, NativePluginRef, NavAgentComponent, ParticleEmitterComponent,
-    PostProcessVolume, PrefabInstance, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
-    SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D,
-    Transform, UiCanvasComponent, VirtualCamera, VoxelTerrainComponent, WasmScriptRef,
-    WorldPartitionComponent,
+    MeshRenderer, Name, NativePluginRef, NavAgentComponent, NetworkIdentity, NetworkSyncState,
+    ParticleEmitterComponent, PostProcessVolume, PrefabInstance, RhaiScriptRef, RigidBody2DDesc,
+    RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D, Tag,
+    TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
+    VoxelTerrainComponent, WasmScriptRef, WorldPartitionComponent,
 };
 use crate::scene::{Scene, SceneError};
 use aether_core::{EntityGuid, FieldValue, Reflect};
@@ -97,6 +97,10 @@ pub struct SerializedEntity {
     pub wasm_script_ref: Option<WasmScriptRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_plugin_ref: Option<NativePluginRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_identity: Option<NetworkIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sync_state: Option<NetworkSyncState>,
 }
 
 /// Serializable full scene document (`.aether.ron`).
@@ -324,6 +328,16 @@ fn extract_entity(scene: &Scene, entity: Entity) -> Option<SerializedEntity> {
             .get::<&NativePluginRef>(entity)
             .ok()
             .map(|c| (*c).clone()),
+        network_identity: scene
+            .world
+            .get::<&NetworkIdentity>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        network_sync_state: scene
+            .world
+            .get::<&NetworkSyncState>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
     })
 }
 
@@ -433,6 +447,12 @@ fn apply_entity_components(scene: &mut Scene, entity: Entity, record: Serialized
         let _ = scene.world.insert_one(entity, c);
     }
     if let Some(c) = record.native_plugin_ref {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.network_identity {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.network_sync_state {
         let _ = scene.world.insert_one(entity, c);
     }
 }

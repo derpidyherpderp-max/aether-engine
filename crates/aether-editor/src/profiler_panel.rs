@@ -141,6 +141,12 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let wasm_modules = app.wasm.module_count();
     let native_plugins = app.plugins.plugins().len();
     let mounted_paks = app.assets.mounted_paks().len();
+    let (net_peers, net_rtt_ms) = app.net_editor.profiler_summary();
+    let net_summary = if net_peers > 0 || app.net_editor.codev.role() != aether_net::CoDevRole::Offline {
+        format!("{net_peers}p / {net_rtt_ms:.0}ms")
+    } else {
+        "Offline".to_string()
+    };
 
     // Clone the selected flamegraph snapshot so UI interaction can mutate profiler_ui cleanly.
     let history_len = app.profiler.flamegraph_history().len();
@@ -376,6 +382,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 wasm_modules,
                                 native_plugins,
                                 mounted_paks,
+                                &net_summary,
                                 stats_w,
                                 card_h,
                             );
@@ -405,6 +412,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                     wasm_modules,
                     native_plugins,
                     mounted_paks,
+                    &net_summary,
                     total_w,
                     136.0,
                 );
@@ -1030,6 +1038,7 @@ fn draw_aaa_stats_card(
     wasm_modules: usize,
     native_plugins: usize,
     mounted_paks: usize,
+    net_summary: &str,
     width: f32,
     height: f32,
 ) {
@@ -1096,6 +1105,15 @@ fn draw_aaa_stats_card(
                     ("WASM Modules", format!("{wasm_modules}"), theme::ACCENT_VIOLET),
                     ("Native Plugins", format!("{native_plugins}"), theme::ACCENT_TEAL),
                     ("Mounted Paks", format!("{mounted_paks}"), theme::ACCENT_AMBER),
+                    (
+                        "Net Peers / RTT",
+                        net_summary.to_string(),
+                        if net_summary == "Offline" {
+                            theme::TEXT_DIM
+                        } else {
+                            theme::ACCENT_CYAN
+                        },
+                    ),
                 ];
                 for (label, value, col) in rows {
                     ui.horizontal(|ui| {

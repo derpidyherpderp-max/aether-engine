@@ -24,11 +24,12 @@ pub enum EditorTab {
     Profiler,
     Export,
     Plugins,
+    Multiplayer,
 }
 
 impl EditorTab {
     #[cfg(test)]
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Viewport,
         Self::Outliner,
         Self::Inspector,
@@ -48,6 +49,7 @@ impl EditorTab {
         Self::Profiler,
         Self::Export,
         Self::Plugins,
+        Self::Multiplayer,
     ];
 
     pub fn title(self) -> &'static str {
@@ -71,6 +73,7 @@ impl EditorTab {
             Self::Profiler => "Profiler",
             Self::Export => "Export & Pak",
             Self::Plugins => "Plugins & WASM",
+            Self::Multiplayer => "Net & Co-Dev",
         }
     }
 
@@ -96,6 +99,7 @@ impl EditorTab {
             "profiler" => Some(Self::Profiler),
             "export" | "pak" | "package" => Some(Self::Export),
             "plugins" | "plugin" | "wasm" | "dylib" => Some(Self::Plugins),
+            "net" | "multiplayer" | "codev" | "coop" => Some(Self::Multiplayer),
             _ => None,
         }
     }
@@ -112,13 +116,14 @@ pub enum LayoutPreset {
     WorldBuilder,
     AiUiLab,
     BuildAndProfile,
+    MultiplayerLab,
     Cinematics,
     BlueprintWorkspace,
     WideViewport,
 }
 
 impl LayoutPreset {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::DefaultStudio,
         Self::Mode2D,
         Self::ShaderStudio,
@@ -126,6 +131,7 @@ impl LayoutPreset {
         Self::WorldBuilder,
         Self::AiUiLab,
         Self::BuildAndProfile,
+        Self::MultiplayerLab,
         Self::Cinematics,
         Self::BlueprintWorkspace,
         Self::WideViewport,
@@ -140,6 +146,7 @@ impl LayoutPreset {
             Self::WorldBuilder => "World Builder",
             Self::AiUiLab => "AI & UI Lab",
             Self::BuildAndProfile => "Build & Profile",
+            Self::MultiplayerLab => "Multiplayer & Co-Dev",
             Self::Cinematics => "Cinematics",
             Self::BlueprintWorkspace => "Blueprint Workspace",
             Self::WideViewport => "Wide Viewport",
@@ -184,6 +191,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ]
                 } else {
                     vec![
@@ -196,6 +204,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ]
                 };
                 let [_top, _bottom] = tree.split_below(center, 0.66, bottom_tabs);
@@ -229,6 +238,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ],
                 );
                 let [_shader, _vp] = tree.split_right(top_row, 0.56, vec![EditorTab::Viewport]);
@@ -260,6 +270,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ],
                 );
                 let [_fx, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
@@ -291,6 +302,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ],
                 );
                 let [_terrain, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
@@ -324,6 +336,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ],
                 );
                 let [_lab, _vp] = tree.split_right(top_row, 0.50, vec![EditorTab::Viewport]);
@@ -354,9 +367,44 @@ impl LayoutPreset {
                         EditorTab::Sequencer,
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
+                        EditorTab::Multiplayer,
                     ],
                 );
                 let [_build_tabs, _vp] = tree.split_right(top_row, 0.58, vec![EditorTab::Viewport]);
+                state
+            }
+            Self::MultiplayerLab => {
+                // Side-by-side Net & Co-Dev + live Viewport, Profiler + Console bottom, Inspector + Outliner right.
+                let mut state = DockState::new(vec![EditorTab::Multiplayer]);
+                let tree = state.main_surface_mut();
+                let [main_left, _right] = tree.split_right(
+                    NodeIndex::root(),
+                    0.78,
+                    vec![EditorTab::Inspector, EditorTab::Outliner],
+                );
+                let [top_row, _bottom] = tree.split_below(
+                    main_left,
+                    0.68,
+                    vec![
+                        EditorTab::Profiler,
+                        EditorTab::Console,
+                        EditorTab::ContentBrowser,
+                        EditorTab::ShaderGraph,
+                        EditorTab::AetherFx,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
+                        EditorTab::Blueprint,
+                        EditorTab::Script,
+                        EditorTab::Sequencer,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
+                    ],
+                );
+                let [_net, _vp] = tree.split_right(top_row, 0.56, vec![EditorTab::Viewport]);
                 state
             }
             Self::Cinematics => {
@@ -389,6 +437,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ],
                 );
                 state
@@ -423,6 +472,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ],
                 );
                 state
@@ -457,6 +507,7 @@ impl LayoutPreset {
                         EditorTab::Profiler,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Multiplayer,
                     ],
                 );
                 state
@@ -485,9 +536,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn every_layout_preset_contains_all_nineteen_tabs_exactly_once() {
-        assert_eq!(EditorTab::ALL.len(), 19);
-        assert_eq!(LayoutPreset::ALL.len(), 10);
+    fn every_layout_preset_contains_all_twenty_tabs_exactly_once() {
+        assert_eq!(EditorTab::ALL.len(), 20);
+        assert_eq!(LayoutPreset::ALL.len(), 11);
         for preset in LayoutPreset::ALL {
             let state = preset.build();
             let tabs: Vec<EditorTab> = state.iter_all_tabs().map(|(_, &t)| t).collect();
@@ -526,6 +577,7 @@ mod tests {
             EditorTab::Blueprint,
             EditorTab::Export,
             EditorTab::Plugins,
+            EditorTab::Multiplayer,
         ] {
             assert!(focus_tab(&mut state, tab));
             let found = state.iter_all_tabs().find(|(_, &t)| t == tab);
@@ -566,6 +618,10 @@ mod tests {
         assert_eq!(EditorTab::from_cli_name("plugin"), Some(EditorTab::Plugins));
         assert_eq!(EditorTab::from_cli_name("wasm"), Some(EditorTab::Plugins));
         assert_eq!(EditorTab::from_cli_name("dylib"), Some(EditorTab::Plugins));
+        assert_eq!(EditorTab::from_cli_name("net"), Some(EditorTab::Multiplayer));
+        assert_eq!(EditorTab::from_cli_name("multiplayer"), Some(EditorTab::Multiplayer));
+        assert_eq!(EditorTab::from_cli_name("codev"), Some(EditorTab::Multiplayer));
+        assert_eq!(EditorTab::from_cli_name("coop"), Some(EditorTab::Multiplayer));
         assert_eq!(EditorTab::from_cli_name("unknown-panel"), None);
     }
 }

@@ -56,6 +56,19 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
         if ui.input(|i| i.pointer.primary_down()) {
             app.gizmo_drag = Some(drag);
         } else if let Some(cmd) = drag.into_command() {
+            if let aether_scene::EditorCommand::SetTransform {
+                entity: guid,
+                after,
+                ..
+            } = &cmd
+            {
+                app.broadcast_codev_op(aether_net::CoDevOp::SetTransform {
+                    guid: *guid,
+                    position: after.position,
+                    rotation: after.rotation,
+                    scale: after.scale,
+                });
+            }
             app.history.push(cmd);
         }
         consumed_by_gizmo = true;
@@ -331,5 +344,73 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             Color32::from_rgba_unmultiplied(0x0D, 0x11, 0x17, 0xB8),
         );
         vp_painter.galley(hint_rect.min + hint_pad, hint_galley, theme::TEXT_PRIMARY);
+    }
+
+    // Co-Dev 3D world callout pings & remote collaborator camera target pins.
+    if !app.mode_2d {
+        let local_peer = app.net_editor.codev.local_peer_id();
+        for peer in app.net_editor.codev.peers() {
+            if peer.peer_id == local_peer {
+                continue;
+            }
+            if let Some((pos, _)) = gizmo::project_point(&vp_cam, rect, peer.camera_target) {
+                if !rect.contains(pos) {
+                    continue;
+                }
+                let col = Color32::from_rgba_unmultiplied(
+                    (peer.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (peer.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (peer.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    235,
+                );
+                // Small diamond reticle + floating collaborator tag
+                let r = 5.0;
+                let diamond = vec![
+                    Pos2::new(pos.x, pos.y - r),
+                    Pos2::new(pos.x + r, pos.y),
+                    Pos2::new(pos.x, pos.y + r),
+                    Pos2::new(pos.x - r, pos.y),
+                ];
+                vp_painter.add(egui::Shape::closed_line(diamond, Stroke::new(1.4, col)));
+                let g = vp_painter.layout_no_wrap(peer.name.clone(), FontId::proportional(9.5), col);
+                let pad = egui::vec2(5.0, 2.0);
+                let tag_rect = Rect::from_min_size(pos + egui::vec2(8.0, -g.size().y * 0.5 - pad.y), g.size() + pad * 2.0);
+                vp_painter.rect_filled(tag_rect, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0x0D, 0x11, 0x17, 0xD0));
+                vp_painter.rect_stroke(tag_rect, CornerRadius::same(3), Stroke::new(1.0, col), StrokeKind::Inside);
+                vp_painter.galley(tag_rect.min + pad, g, col);
+            }
+        }
+
+        for ping in app.net_editor.codev.pings() {
+            if let Some((pos, _)) = gizmo::project_point(&vp_cam, rect, ping.position) {
+                if !rect.contains(pos) {
+                    continue;
+                }
+                let fade = (ping.ttl_secs / 1.5).clamp(0.25, 1.0);
+                let alpha = (fade * 255.0).round() as u8;
+                let col = Color32::from_rgba_unmultiplied(
+                    (ping.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (ping.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (ping.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    alpha,
+                );
+                vp_painter.circle_stroke(pos, 10.0, Stroke::new(1.6, col));
+                vp_painter.circle_filled(pos, 3.2, col);
+                let text = format!("● {}: {}", ping.sender_name, ping.label);
+                let g = vp_painter.layout_no_wrap(text, FontId::proportional(10.0), Color32::from_rgba_unmultiplied(0xF8, 0xFA, 0xFC, alpha));
+                let pad = egui::vec2(6.0, 2.5);
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(pos.x - (g.size().x + pad.x * 2.0) * 0.5, pos.y - 28.0),
+                    g.size() + pad * 2.0,
+                );
+                vp_painter.rect_filled(
+                    pill_rect,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(0x11, 0x14, 0x1B, (fade * 225.0).round() as u8),
+                );
+                vp_painter.rect_stroke(pill_rect, CornerRadius::same(4), Stroke::new(1.1, col), StrokeKind::Inside);
+                vp_painter.galley(pill_rect.min + pad, g, Color32::WHITE);
+            }
+        }
     }
 }

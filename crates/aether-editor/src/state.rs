@@ -12,6 +12,7 @@ use aether_core::{
 };
 use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
+use aether_net::{CoDevOp, CoDevRole};
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
 use aether_plugin::PluginHost;
 use aether_render::{RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportCamera};
@@ -42,6 +43,7 @@ use crate::fx_panel::{FxEditorState, FxPreset};
 use crate::gizmo::{GizmoAxis, GizmoDragState, GizmoSpace, GizmoTool};
 use crate::host_bridge::EditorScriptHost;
 use crate::input_panel::InputEditorState;
+use crate::net_panel::NetEditorState;
 use crate::plugins_panel::PluginsEditorState;
 use crate::profiler_panel::ProfilerUiState;
 use crate::sequencer_panel::{apply_sequence_to_scene, emit_sequence_events, SequencerEditorState};
@@ -411,9 +413,11 @@ pub struct EditorApp {
     pub input_editor: InputEditorState,
     pub export_editor: ExportEditorState,
     pub plugins_editor: PluginsEditorState,
+    pub net_editor: NetEditorState,
     pub profiler_ui: ProfilerUiState,
     pub show_navmesh: bool,
     pub show_ui_overlay: bool,
+    pub show_quick_guide: bool,
     pub blueprint_editor: BlueprintEditorState,
     pub script_editor: ScriptEditorState,
     pub sequencer_editor: SequencerEditorState,
@@ -665,9 +669,11 @@ impl EditorApp {
             input_editor,
             export_editor,
             plugins_editor,
+            net_editor: NetEditorState::default(),
             profiler_ui,
             show_navmesh: false,
             show_ui_overlay: has_ui_canvas || has_terrain,
+            show_quick_guide: false,
             blueprint_editor,
             script_editor,
             sequencer_editor,
@@ -959,6 +965,16 @@ impl EditorApp {
             self.ai_editor.crowd.step(dt, &self.ai_editor.navmesh);
             self.profiler.end_span();
         }
+
+        // Advance Co-Dev UDP session, optional demo teammate, and Multi-Client PIE harness.
+        self.profiler
+            .begin_span("NetCoDev", SpanCategory::Simulation);
+        let cam_pos = self.active_viewport_camera().position;
+        let cam_target = self.camera.pivot;
+        let selected_guid = self.selected_entity.and_then(|e| self.scene.guid_of(e));
+        self.net_editor
+            .tick(&mut self.scene, dt, cam_pos, cam_target, selected_guid);
+        self.profiler.end_span();
 
         if self.play_state == PlayState::Playing {
             let mut steps = 0usize;
@@ -2415,12 +2431,20 @@ impl EditorApp {
         self.set_toast(format!("Layout: {}", preset.label()));
     }
 
+    /// Broadcasts a local Co-Dev edit operation when connected to a Co-Dev session.
+    pub fn broadcast_codev_op(&mut self, op: CoDevOp) {
+        if self.net_editor.codev.role() != CoDevRole::Offline {
+            let _ = self.net_editor.codev.apply_local_op(&mut self.scene, op);
+        }
+    }
+
     pub fn spawn_primitive(&mut self, kind: PrimitiveKind) -> Entity {
         let before = SceneSnapshot::capture(&self.scene);
         let name = format!("{kind:?}");
-        let e = self.scene.spawn_entity(name);
+        let e = self.scene.spawn_entity(name.clone());
+        let pos = self.camera.pivot + Vec3::new(0.0, 0.5, 0.0);
         if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(e) {
-            tf.position = self.camera.pivot + Vec3::new(0.0, 0.5, 0.0);
+            tf.position = pos;
         }
         let _ = self.scene.world.insert_one(
             e,
@@ -2438,6 +2462,14 @@ impl EditorApp {
             },
         );
         self.scene.propagate_transforms();
+        if let Some(guid) = self.scene.guid_of(e) {
+            self.broadcast_codev_op(CoDevOp::SpawnEntity {
+                guid,
+                name,
+                position: pos,
+                primitive_name: format!("{kind:?}"),
+            });
+        }
         let after = SceneSnapshot::capture(&self.scene);
         self.history.push(EditorCommand::Snapshot {
             label: format!("Add {kind:?}"),
@@ -2749,6 +2781,30 @@ impl EditorApp {
                     tf.position.x += 1.0;
                 }
                 self.scene.propagate_transforms();
+                if let Some(guid) = self.scene.guid_of(new_e) {
+                    let name = self.entity_name(new_e);
+                    let pos = self
+                        .scene
+                        .world
+                        .get::<&Transform>(new_e)
+                        .map(|t| t.position)
+                        .unwrap_or(Vec3::ZERO);
+                    let primitive_name = self
+                        .scene
+                        .world
+                        .get::<&MeshRenderer>(new_e)
+                        .map(|mr| match &mr.mesh {
+                            MeshSource::Primitive(p) => format!("{p:?}"),
+                            MeshSource::Asset(_) => "Cube".to_string(),
+                        })
+                        .unwrap_or_else(|_| "Cube".to_string());
+                    self.broadcast_codev_op(CoDevOp::SpawnEntity {
+                        guid,
+                        name,
+                        position: pos,
+                        primitive_name,
+                    });
+                }
                 let after = SceneSnapshot::capture(&self.scene);
                 self.history.push(EditorCommand::Snapshot {
                     label: "Duplicate Entity".to_string(),
@@ -2768,9 +2824,19 @@ impl EditorApp {
         if !self.scene.is_alive(entity) {
             return;
         }
+        let del_guid = self.scene.guid_of(entity);
+        if let Some(guid) = del_guid {
+            if self.net_editor.codev.is_locked_by_other(guid) {
+                self.set_toast("Entity is soft-locked by another Co-Dev peer");
+                return;
+            }
+        }
         let before = SceneSnapshot::capture(&self.scene);
         self.scene.despawn_recursive(entity);
         self.scene.propagate_transforms();
+        if let Some(guid) = del_guid {
+            self.broadcast_codev_op(CoDevOp::DeleteEntity { guid });
+        }
         let after = SceneSnapshot::capture(&self.scene);
         self.history.push(EditorCommand::Snapshot {
             label: "Delete Entity".to_string(),
@@ -2899,7 +2965,7 @@ impl EditorApp {
         // Sync engine InputState for scripts/blueprints during PIE.
         sync_input_from_egui(ctx, &mut self.input);
 
-        let (ctrl, q, w, e, r, f, del, s, z, y, d, f5) = ctx.input(|i| {
+        let (ctrl, q, w, e, r, f, del, s, z, y, d, f1, f5) = ctx.input(|i| {
             let ctrl = i.modifiers.command || i.modifiers.ctrl;
             (
                 ctrl,
@@ -2913,12 +2979,18 @@ impl EditorApp {
                 i.key_pressed(egui::Key::Z),
                 i.key_pressed(egui::Key::Y),
                 i.key_pressed(egui::Key::D),
+                i.key_pressed(egui::Key::F1),
                 i.key_pressed(egui::Key::F5),
             )
         });
 
         // Allow WASD fly while RMB is held without hijacking tool switches.
         let rmb_held = ctx.input(|i| i.pointer.secondary_down());
+
+        if f1 {
+            self.show_quick_guide = !self.show_quick_guide;
+            return;
+        }
 
         if f5 {
             if self.play_state == PlayState::Editing {

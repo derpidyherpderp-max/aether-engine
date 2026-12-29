@@ -132,6 +132,7 @@ dependencies = [
  "aether-export",
  "aether-fx",
  "aether-material",
+ "aether-net",
  "aether-pak",
  "aether-physics",
  "aether-plugin",
@@ -203,6 +204,21 @@ dependencies = [
  "meshopt",
  "serde",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "aether-net"
+version = "0.1.0"
+dependencies = [
+ "aether-core",
+ "aether-scene",
+ "crc32fast",
+ "glam 0.34.4",
+ "lz4_flex",
+ "ron",
+ "serde",
+ "thiserror 2.0.27",
+ "tracing",
 ]
 
 [[package]]
@@ -282,6 +298,7 @@ dependencies = [
  "aether-export",
  "aether-fx",
  "aether-material",
+ "aether-net",
  "aether-pak",
  "aether-physics",
  "aether-plugin",

@@ -9,7 +9,8 @@ use aether_scene::{
     CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
     Collider3DShape, EditorCommand, FsmRef, Light2D, Light2DKind, LightComponent, LightKind,
     MaterialData, MeshRenderer, MeshSource, Name, NativePluginRef, NavAgentComponent,
-    ParticleEmitterComponent, PostProcessVolume, PrefabInstance, PrimitiveKind, RhaiScriptRef,
+    NetworkAuthority, NetworkIdentity, NetworkSyncState, ParticleEmitterComponent,
+    PostProcessVolume, PrefabInstance, PrimitiveKind, RhaiScriptRef,
     RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D,
     Tag, TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
     VoxelTerrainComponent, WasmScriptRef, WorldPartitionComponent,
@@ -119,6 +120,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut pending_open_ai = false;
     let mut pending_open_ui = false;
     let mut pending_open_plugins = false;
+    let mut pending_open_net = false;
     let mut remove_mesh = false;
     let mut remove_light = false;
     let mut remove_cam = false;
@@ -148,12 +150,40 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut remove_bt = false;
     let mut remove_fsm = false;
     let mut remove_ui_canvas = false;
+    let mut remove_net_id = false;
+    let mut remove_net_sync = false;
 
     ScrollArea::vertical()
         .id_salt("inspector_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
+
+            if let Some(guid) = app.scene.guid_of(entity) {
+                if app.net_editor.codev.is_locked_by_other(guid) {
+                    let owner = app
+                        .net_editor
+                        .codev
+                        .locked_by(guid)
+                        .map(|(_, n)| n)
+                        .unwrap_or_else(|| "Peer".to_string());
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 0x22))
+                        .stroke(Stroke::new(1.0, theme::ACCENT_AMBER))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Soft-locked by {owner} (Co-Dev) — edits are guarded until unlocked."
+                                ))
+                                .size(10.5)
+                                .strong()
+                                .color(theme::ACCENT_AMBER),
+                            );
+                        });
+                }
+            }
 
             // Identity Card: Name, Tag, Active, GUID
             theme::card_frame().show(ui, |ui| {
@@ -185,7 +215,10 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                         TextEdit::singleline(&mut name),
                     );
                     if resp.changed() {
-                        let _ = app.scene.world.insert_one(entity, Name(name));
+                        let _ = app.scene.world.insert_one(entity, Name(name.clone()));
+                        if let Some(guid) = app.scene.guid_of(entity) {
+                            app.broadcast_codev_op(aether_net::CoDevOp::SetName { guid, name });
+                        }
                     }
                 });
 
@@ -448,6 +481,12 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
                 if stopped {
                     if let Some(snap) = app.transform_edit_snapshot.take() {
+                        app.broadcast_codev_op(aether_net::CoDevOp::SetTransform {
+                            guid: snap.entity_guid,
+                            position: tf.position,
+                            rotation: tf.rotation,
+                            scale: tf.scale,
+                        });
                         app.history.push(EditorCommand::SetTransform {
                             entity: snap.entity_guid,
                             before: snap.before,
@@ -1735,6 +1774,94 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
 
+            // NetworkIdentity Card
+            if let Some(mut nid) = app
+                .scene
+                .world
+                .get::<&NetworkIdentity>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_net_id = section_header(ui, "Network Identity", theme::ACCENT_CYAN, true);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Net ID").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(DragValue::new(&mut nid.net_id).range(0..=u64::MAX))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Owner Peer").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(DragValue::new(&mut nid.owner_peer).range(0..=u64::MAX))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Authority").size(10.5).color(theme::TEXT_MUTED));
+                        ComboBox::from_id_salt("net_authority_combo")
+                            .width(120.0)
+                            .selected_text(format!("{:?}", nid.authority))
+                            .show_ui(ui, |ui| {
+                                for auth in [
+                                    NetworkAuthority::Server,
+                                    NetworkAuthority::ClientOwned,
+                                    NetworkAuthority::SharedCoDev,
+                                ] {
+                                    changed |= ui
+                                        .selectable_value(&mut nid.authority, auth, format!("{auth:?}"))
+                                        .changed();
+                                }
+                            });
+                    });
+                    changed |= ui
+                        .checkbox(&mut nid.replicate_transform, "Replicate Transform")
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Relevance").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut nid.relevance_radius)
+                                    .speed(1.0)
+                                    .range(0.0..=5000.0)
+                                    .suffix(" m"),
+                            )
+                            .changed();
+                    });
+                    if ui.small_button("Open Net & Co-Dev").clicked() {
+                        pending_open_net = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, nid);
+                }
+            }
+
+            // NetworkSyncState Card
+            if let Some(mut ns) = app
+                .scene
+                .world
+                .get::<&NetworkSyncState>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_net_sync = section_header(ui, "Network Sync State", theme::ACCENT_TEAL, true);
+                    changed |= ui.checkbox(&mut ns.interpolate, "Interpolate").changed();
+                    changed |= ui.checkbox(&mut ns.predict_local, "Predict Local").changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Send Rate").size(10.5).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(Slider::new(&mut ns.send_rate_hz, 1..=120).suffix(" Hz"))
+                            .changed();
+                    });
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, ns);
+                }
+            }
+
             ui.add_space(6.0);
 
             // "+ Add Component" popover
@@ -1934,6 +2061,22 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                             );
                             ui.close();
                         }
+                        if ui.button("Network Identity").clicked() {
+                            let next_id = app.scene.entity_count() as u64 + 1;
+                            let _ = app.scene.world.insert_one(
+                                entity,
+                                NetworkIdentity {
+                                    net_id: next_id,
+                                    owner_peer: app.net_editor.codev.local_peer_id().0,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Network Sync State").clicked() {
+                            let _ = app.scene.world.insert_one(entity, NetworkSyncState::default());
+                            ui.close();
+                        }
                         if ui.button("Audio Source").clicked() {
                             let _ = app.scene.world.insert_one(entity, AudioSourceDesc::default());
                             ui.close();
@@ -2035,6 +2178,12 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     if remove_ui_canvas {
         let _ = app.scene.world.remove_one::<UiCanvasComponent>(entity);
     }
+    if remove_net_id {
+        let _ = app.scene.world.remove_one::<NetworkIdentity>(entity);
+    }
+    if remove_net_sync {
+        let _ = app.scene.world.remove_one::<NetworkSyncState>(entity);
+    }
     if let Some(p) = pending_open_bp {
         app.open_blueprint(&p);
     }
@@ -2064,6 +2213,9 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if pending_open_plugins {
         focus_tab(&mut app.dock_state, EditorTab::Plugins);
+    }
+    if pending_open_net {
+        focus_tab(&mut app.dock_state, EditorTab::Multiplayer);
     }
 }
 

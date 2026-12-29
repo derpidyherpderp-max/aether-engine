@@ -34,6 +34,7 @@ fn kind_badge(kind: AssetKind) -> (&'static str, Color32) {
         AssetKind::NativePlugin => ("PLUGIN", theme::ACCENT_TEAL),
         AssetKind::PakArchive => ("PAK", theme::ACCENT_AMBER),
         AssetKind::ExportPreset => ("EXPORT", theme::ACCENT_CYAN),
+        AssetKind::NetConfig => ("NET", Color32::from_rgb(0x22, 0xD3, 0xEE)),
         AssetKind::Unknown => ("FILE", theme::TEXT_DIM),
     }
 }
@@ -57,6 +58,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut open_plugin: Option<PathBuf> = None;
     let mut inspect_pak: Option<PathBuf> = None;
     let mut open_export_preset: Option<PathBuf> = None;
+    let mut open_net_config: Option<PathBuf> = None;
     let mut spawn_prefab: Option<String> = None;
     let mut spawn_mesh: Option<String> = None;
     let mut rescan = false;
@@ -91,6 +93,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             (Some(AssetKind::NativePlugin), "Plugins"),
             (Some(AssetKind::PakArchive), "Paks"),
             (Some(AssetKind::ExportPreset), "Exports"),
+            (Some(AssetKind::NetConfig), "Net"),
             (Some(AssetKind::Mesh), "Meshes"),
         ] {
             let active = app.content_state.kind_filter == filter;
@@ -299,6 +302,9 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         AssetKind::ExportPreset if ui.small_button("Open").clicked() => {
                                             open_export_preset = Some(entry.abs_path.clone());
                                         }
+                                        AssetKind::NetConfig if ui.small_button("Open").clicked() => {
+                                            open_net_config = Some(entry.abs_path.clone());
+                                        }
                                         AssetKind::Prefab
                                             if ui.add(Button::new(RichText::new("Spawn").size(10.5))).clicked() =>
                                         {
@@ -334,6 +340,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 AssetKind::NativePlugin => open_plugin = Some(entry.abs_path.clone()),
                                 AssetKind::PakArchive => inspect_pak = Some(entry.abs_path.clone()),
                                 AssetKind::ExportPreset => open_export_preset = Some(entry.abs_path.clone()),
+                                AssetKind::NetConfig => open_net_config = Some(entry.abs_path.clone()),
                                 AssetKind::Prefab => spawn_prefab = Some(entry.rel_path.clone()),
                                 AssetKind::Mesh => spawn_mesh = Some(entry.rel_path.clone()),
                                 _ => {}
@@ -422,6 +429,20 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
         }
         crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Export);
+    }
+    if let Some(p) = open_net_config {
+        match aether_net::NetSessionConfig::load_ron(&p) {
+            Ok(cfg) => {
+                app.net_editor.apply_emulation(cfg.emulation);
+                app.net_editor.address = cfg.bind_addr;
+                app.net_editor.status_msg = format!("Loaded net config '{}'", p.display());
+                app.net_editor.last_error = None;
+            }
+            Err(e) => {
+                app.net_editor.last_error = Some(e.to_string());
+            }
+        }
+        crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Multiplayer);
     }
     if let Some(p) = spawn_prefab {
         app.spawn_prefab_asset(&p);

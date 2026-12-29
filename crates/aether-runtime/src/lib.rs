@@ -160,4 +160,150 @@ mod tests {
             .any(|p| p.0[0] > 8 || p.0[1] > 8 || p.0[2] > 8);
         assert!(non_black, "expected non-blank rendered PNG from pak boot");
     }
+
+    #[test]
+    fn headless_multi_pie_loopback_replicates_and_reconciles() {
+        use aether_scene::{NetworkAuthority, NetworkIdentity, NetworkSyncState};
+
+        let world_scene = build_demo_world_scene();
+        let net_entities: Vec<(String, NetworkIdentity, NetworkSyncState)> = world_scene
+            .world
+            .query::<(&aether_scene::Name, &NetworkIdentity, &NetworkSyncState)>()
+            .iter()
+            .map(|(n, id, sync)| (n.0.clone(), id.clone(), sync.clone()))
+            .collect();
+        assert_eq!(
+            net_entities.len(),
+            4,
+            "demo_world should contain exactly 4 NetworkIdentity entities, got {net_entities:?}"
+        );
+        for (name, expected_id, expected_auth, expected_rate) in [
+            ("Guard_Alpha", 101u64, NetworkAuthority::Server, 20u32),
+            ("Guard_Beta", 102u64, NetworkAuthority::Server, 20u32),
+            ("Guard_Gamma", 103u64, NetworkAuthority::Server, 20u32),
+            ("WasmOrbitalBeacon", 201u64, NetworkAuthority::SharedCoDev, 30u32),
+        ] {
+            let found = net_entities
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .unwrap_or_else(|| panic!("missing NetworkIdentity on {name}"));
+            assert_eq!(found.1.net_id, expected_id);
+            assert_eq!(found.1.authority, expected_auth);
+            assert!(found.1.replicate_transform);
+            assert_eq!(found.2.send_rate_hz, expected_rate);
+        }
+
+        let tmp = TempDir::new("aether_runtime_multipie_test");
+        let staged_assets = tmp.0.join("assets");
+        let paths = write_showcase_assets(&staged_assets).expect("write showcase assets");
+        assert!(paths.net_multiplayer_session.is_file());
+
+        let cfg = RunnerConfig {
+            scene_path: Some(paths.scene_world),
+            assets_root: Some(staged_assets),
+            net_multi_pie_clients: Some(3),
+            width: 320,
+            height: 180,
+            ..Default::default()
+        };
+        let mut runner = GameRunner::from_config_headless(&cfg).expect("boot Multi-PIE runner");
+        assert!(runner.is_net_active());
+        assert_eq!(runner.net_peer_count(), 3);
+
+        let _stats = runner
+            .run_headless(20, cfg.width, cfg.height, None)
+            .expect("run 20 headless Multi-PIE frames");
+
+        assert_eq!(runner.net_peer_count(), 3);
+        let (tx, rx) = runner.net_packet_totals();
+        assert!(tx > 0 && rx > 0, "expected non-zero UDP packets: tx={tx} rx={rx}");
+        assert!(
+            runner.net_lag_comp_shots() >= 1,
+            "expected automated lag-compensated shot to fire during Multi-PIE run"
+        );
+        let hit = runner
+            .net_last_hit()
+            .expect("expected a valid lag-compensation shot result");
+        assert!(
+            hit.rewound_ms >= 0.0,
+            "expected valid non-negative rewind duration in shot result: {hit:?}"
+        );
+        assert!(
+            runner.net_rtt_ms() > 0.0,
+            "expected positive RTT telemetry under broadband emulation, got {}",
+            runner.net_rtt_ms()
+        );
+    }
+
+    #[test]
+    fn net_server_and_client_replicate_demo_world_entities_over_udp() {
+        let tmp = TempDir::new("aether_runtime_server_client_test");
+        let staged_assets = tmp.0.join("assets");
+        let paths = write_showcase_assets(&staged_assets).expect("write showcase assets");
+
+        let server_cfg = RunnerConfig {
+            scene_path: Some(paths.scene_world.clone()),
+            assets_root: Some(staged_assets.clone()),
+            net_server_bind: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        };
+        let mut server = GameRunner::from_config_headless(&server_cfg).expect("start net server");
+        let server_addr = server
+            .net_server_local_addr()
+            .expect("bound server addr")
+            .to_string();
+
+        let client_cfg = RunnerConfig {
+            scene_path: Some(paths.scene_world),
+            assets_root: Some(staged_assets),
+            net_client_connect: Some(server_addr),
+            ..Default::default()
+        };
+        let mut client = GameRunner::from_config_headless(&client_cfg).expect("start net client");
+
+        // Move Guard_Alpha on the authoritative server (disable its AI steering so the test
+        // isolates network replication cleanly) and step both endpoints.
+        let alpha_server = server.scene.find_by_name("Guard_Alpha").expect("server Guard_Alpha");
+        let alpha_client = client.scene.find_by_name("Guard_Alpha").expect("client Guard_Alpha");
+        if let Ok(mut nav) = server
+            .scene
+            .world
+            .get::<&mut aether_scene::NavAgentComponent>(alpha_server)
+        {
+            nav.active = false;
+        }
+        if let Ok(mut nav) = client
+            .scene
+            .world
+            .get::<&mut aether_scene::NavAgentComponent>(alpha_client)
+        {
+            nav.active = false;
+        }
+        let target_pos = Vec3::new(12.5, 4.25, -7.75);
+        server
+            .scene
+            .world
+            .get::<&mut Transform>(alpha_server)
+            .unwrap()
+            .position = target_pos;
+        server.scene.propagate_transforms();
+
+        for _ in 0..16 {
+            server.step_fixed(1.0 / 60.0);
+            client.step_fixed(1.0 / 60.0);
+        }
+
+        assert_eq!(server.net_peer_count(), 1);
+        assert_eq!(client.net_peer_count(), 1);
+        let client_pos = client
+            .scene
+            .world
+            .get::<&Transform>(alpha_client)
+            .unwrap()
+            .position;
+        assert!(
+            client_pos.distance(target_pos) < 1e-3,
+            "expected client Guard_Alpha replicated to {target_pos:?}, got {client_pos:?}"
+        );
+    }
 }

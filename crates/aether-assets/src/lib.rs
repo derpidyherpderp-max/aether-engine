@@ -809,6 +809,52 @@ f 1/1 2/2 3/3
     }
 
     #[test]
+    fn m6_asset_kind_classifies_net_ron_suffix() {
+        assert_eq!(
+            AssetKind::from_path(std::path::Path::new("net/server.net.ron")),
+            AssetKind::NetConfig
+        );
+        assert_eq!(
+            AssetKind::from_path(std::path::Path::new("net/CLIENT.NET.RON")),
+            AssetKind::NetConfig
+        );
+        assert_eq!(
+            AssetKind::from_path(std::path::Path::new("net/plain.ron")),
+            AssetKind::Unknown
+        );
+
+        let tmp = TempDir::new("aether_m6_net");
+        fs::write(tmp.0.join("server.net.ron"), "()").expect("write net config");
+        fs::write(tmp.0.join("CLIENT.NET.RON"), "()").expect("write upper net config");
+        fs::write(tmp.0.join("plain.ron"), "()").expect("write plain ron");
+
+        let mut server = AssetServer::new(&tmp.0);
+        assert_eq!(server.scan().expect("scan"), 3);
+        assert_eq!(server.entries_of_kind(AssetKind::NetConfig).len(), 2);
+        assert_eq!(
+            server
+                .find_by_rel_path("server.net.ron")
+                .expect("find server net config")
+                .kind,
+            AssetKind::NetConfig
+        );
+        assert_eq!(
+            server
+                .find_by_rel_path("CLIENT.NET.RON")
+                .expect("find upper net config")
+                .kind,
+            AssetKind::NetConfig
+        );
+        assert_eq!(
+            server
+                .find_by_rel_path("plain.ron")
+                .expect("find plain ron")
+                .kind,
+            AssetKind::Unknown
+        );
+    }
+
+    #[test]
     fn vfs_mount_read_has_asset_and_unmount() {
         let tmp = TempDir::new("aether_vfs_mount");
         let pak_path = tmp.0.join("base.aetherpak");

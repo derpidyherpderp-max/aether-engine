@@ -11,17 +11,19 @@ use aether_core::{EntityGuid, FieldValue, InputMap};
 use aether_export::ExportConfig;
 use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
+use aether_net::NetSessionConfig;
 use aether_render::ViewportCamera;
 use aether_scene::serialization::pretty_config;
 use aether_scene::{
     create_prefab_variant, instantiate_prefab, save_prefab_ron, AudioListenerTag, BehaviorTreeRef,
     BlueprintRef, BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape,
     Collider3DDesc, Collider3DShape, FsmRef, Light2D, Light2DKind, LightComponent, LightKind,
-    MaterialData, MeshRenderer, MeshSource, Name, NavAgentComponent, ParticleEmitterComponent,
-    PostProcessVolume, PrefabData, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
-    Scene, SequencePlayerRef, SerializedScene, SkinnedMesh, SplineComponent, Sprite2D, Tag,
-    TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
-    VoxelTerrainComponent, WasmScriptRef, WorldPartitionComponent,
+    MaterialData, MeshRenderer, MeshSource, Name, NavAgentComponent, NetworkAuthority,
+    NetworkIdentity, NetworkSyncState, ParticleEmitterComponent, PostProcessVolume, PrefabData,
+    PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, SequencePlayerRef,
+    SerializedScene, SkinnedMesh, SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D,
+    Transform, UiCanvasComponent, VirtualCamera, VoxelTerrainComponent, WasmScriptRef,
+    WorldPartitionComponent,
 };
 use aether_scripting::BlueprintGraph;
 use aether_terrain::{build_terrain_mesh, Spline3D, TerrainAsset};
@@ -62,6 +64,7 @@ pub struct ShowcaseAssetPaths {
     pub ui_world_hud: PathBuf,
     pub input_gameplay: PathBuf,
     pub export_showcase_linux: PathBuf,
+    pub net_multiplayer_session: PathBuf,
 }
 
 /// Deterministic UUID generator so exported showcase assets stay byte-stable across runs.
@@ -1695,6 +1698,7 @@ pub fn build_demo_world_scene() -> Scene {
     // Three patrolling rigged biped guards spaced along the winding valley road.
     struct GuardSpec {
         seed: u128,
+        net_id: u64,
         name: &'static str,
         road_t: f32,
         color: [f32; 4],
@@ -1704,6 +1708,7 @@ pub fn build_demo_world_scene() -> Scene {
     let guard_specs = [
         GuardSpec {
             seed: 0x3020,
+            net_id: 101,
             name: "Guard_Alpha",
             road_t: 0.34,
             color: [0.68, 0.80, 0.96, 1.0],
@@ -1712,6 +1717,7 @@ pub fn build_demo_world_scene() -> Scene {
         },
         GuardSpec {
             seed: 0x3021,
+            net_id: 102,
             name: "Guard_Beta",
             road_t: 0.50,
             color: [0.92, 0.76, 0.42, 1.0],
@@ -1720,6 +1726,7 @@ pub fn build_demo_world_scene() -> Scene {
         },
         GuardSpec {
             seed: 0x3022,
+            net_id: 103,
             name: "Guard_Gamma",
             road_t: 0.62,
             color: [0.42, 0.84, 0.62, 1.0],
@@ -1730,6 +1737,7 @@ pub fn build_demo_world_scene() -> Scene {
     for spec in guard_specs {
         let GuardSpec {
             seed,
+            net_id,
             name,
             road_t,
             color,
@@ -1800,6 +1808,24 @@ pub fn build_demo_world_scene() -> Scene {
             FsmRef {
                 path: "ai/npc_guardian.fsm.ron".to_string(),
                 enabled: true,
+            },
+        );
+        let _ = scene.world.insert_one(
+            guard,
+            NetworkIdentity {
+                net_id,
+                owner_peer: 0,
+                authority: NetworkAuthority::Server,
+                replicate_transform: true,
+                relevance_radius: 120.0,
+            },
+        );
+        let _ = scene.world.insert_one(
+            guard,
+            NetworkSyncState {
+                interpolate: true,
+                predict_local: false,
+                send_rate_hz: 20,
             },
         );
     }
@@ -1935,6 +1961,24 @@ pub fn build_demo_world_scene() -> Scene {
             path: "scripts/orbital_beacon.wat".to_string(),
             enabled: true,
             fuel_budget: 500_000,
+        },
+    );
+    let _ = scene.world.insert_one(
+        wasm_beacon,
+        NetworkIdentity {
+            net_id: 201,
+            owner_peer: 0,
+            authority: NetworkAuthority::SharedCoDev,
+            replicate_transform: true,
+            relevance_radius: 120.0,
+        },
+    );
+    let _ = scene.world.insert_one(
+        wasm_beacon,
+        NetworkSyncState {
+            interpolate: true,
+            predict_local: false,
+            send_rate_hz: 30,
         },
     );
 
@@ -2113,9 +2157,9 @@ fn save_prefab_deterministic(prefab: &PrefabData, path: &Path) -> Result<()> {
     write_text_file(path, &sorted)
 }
 
-/// Writes all canonical M1 + M2 + M3 + M4 showcase scenes, Blueprint, Rhai scripts, material
-/// graphs, animation state machine, cinematic sequence, FX particle systems, prefabs, terrain,
-/// navmesh, AI assets, UI HUD document, and input map under `assets_root`.
+/// Writes all canonical M1–M6 showcase scenes, Blueprint, Rhai/WASM scripts, material graphs,
+/// animation state machine, cinematic sequence, FX particle systems, prefabs, terrain, navmesh,
+/// AI assets, UI HUD document, input map, export preset, and multiplayer net config under `assets_root`.
 pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let scene_3d = assets_root.join("scenes/demo_3d.aether.ron");
     let scene_2d = assets_root.join("scenes/demo_2d.aether.ron");
@@ -2141,6 +2185,7 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let ui_world_hud = assets_root.join("ui/world_hud.ui.ron");
     let input_gameplay = assets_root.join("input/gameplay.input.ron");
     let export_showcase_linux = assets_root.join("export/showcase_linux.export.ron");
+    let net_multiplayer_session = assets_root.join("net/multiplayer_session.net.ron");
 
     let bp = BlueprintGraph::demo_spin_and_bob();
     bp.save_ron(&blueprint_spin_bob)
@@ -2254,6 +2299,13 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     write_text_file(&export_showcase_linux, &linux_export_ron)?;
     write_asset_meta(&export_showcase_linux, 0x0109, AssetKind::ExportPreset)?;
 
+    // M6 multiplayer networking session configuration asset.
+    let net_session = NetSessionConfig::preset_default_multiplayer();
+    let net_session_ron = ron::ser::to_string_pretty(&net_session, ron::ser::PrettyConfig::default())
+        .with_context(|| format!("serialize net config {}", net_multiplayer_session.display()))?;
+    write_text_file(&net_multiplayer_session, &net_session_ron)?;
+    write_asset_meta(&net_multiplayer_session, 0x010A, AssetKind::NetConfig)?;
+
     Ok(ShowcaseAssetPaths {
         scene_3d,
         scene_2d,
@@ -2279,5 +2331,6 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
         ui_world_hud,
         input_gameplay,
         export_showcase_linux,
+        net_multiplayer_session,
     })
 }

@@ -11,8 +11,10 @@ use crate::content_panel;
 use crate::dock::EditorTab;
 use crate::export_panel;
 use crate::fx_panel;
+use crate::guide_window;
 use crate::input_panel;
 use crate::inspector_panel;
+use crate::net_panel;
 use crate::outliner_panel;
 use crate::plugins_panel;
 use crate::profiler_panel;
@@ -63,6 +65,7 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::Profiler => profiler_panel::show(self.app, ui),
             EditorTab::Export => export_panel::show(self.app, ui),
             EditorTab::Plugins => plugins_panel::show(self.app, ui),
+            EditorTab::Multiplayer => net_panel::show(self.app, ui),
         }
     }
 
@@ -90,7 +93,8 @@ impl TabViewer for EditorTabViewer<'_> {
             | EditorTab::Inspector
             | EditorTab::Profiler
             | EditorTab::Export
-            | EditorTab::Plugins => [false, false],
+            | EditorTab::Plugins
+            | EditorTab::Multiplayer => [false, false],
         }
     }
 }
@@ -145,4 +149,6 @@ pub fn draw_editor_ui(app: &mut EditorApp, ui: &mut Ui) {
                 .show_inside(ui, &mut viewer);
             app.dock_state = dock_state;
         });
+
+    guide_window::show(app, &ctx);
 }

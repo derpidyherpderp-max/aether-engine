@@ -286,7 +286,31 @@ fn draw_entity_row(
                         .selectable(false)
                         .sense(egui::Sense::click_and_drag()),
                 );
-                let name_w = (ui.available_width() - 22.0).max(40.0);
+                let entity_guid = app.scene.guid_of(entity);
+                let lock_info = entity_guid.and_then(|g| app.net_editor.codev.locked_by(g));
+                let selecting_peers: Vec<(Color32, &str)> = entity_guid
+                    .map(|g| {
+                        app.net_editor
+                            .codev
+                            .peers()
+                            .iter()
+                            .filter(|p| p.selected_entity == Some(g))
+                            .map(|p| {
+                                let c = p.color;
+                                let col = Color32::from_rgba_unmultiplied(
+                                    (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    255,
+                                );
+                                (col, p.name.as_str())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let extra_w = (if lock_info.is_some() { 40.0 } else { 0.0 })
+                    + (selecting_peers.len() as f32 * 11.0);
+                let name_w = (ui.available_width() - 22.0 - extra_w).max(40.0);
                 let name_resp = ui
                     .add_sized(
                         egui::vec2(name_w, 17.0),
@@ -331,6 +355,30 @@ fn draw_entity_row(
                         ui.close();
                     }
                 });
+
+                for (pcol, pname) in selecting_peers {
+                    ui.add(egui::Label::new(RichText::new("●").size(8.5).color(pcol)))
+                        .on_hover_text(format!("{pname} selected"));
+                }
+                if let Some((owner_id, owner_name)) = lock_info {
+                    let c = aether_net::peer_color(owner_id);
+                    let lcol = Color32::from_rgba_unmultiplied(
+                        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        255,
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("[LOCK]")
+                                .monospace()
+                                .strong()
+                                .size(8.5)
+                                .color(lcol),
+                        ),
+                    )
+                    .on_hover_text(format!("Soft-locked by {owner_name}"));
+                }
 
                 // Right-aligned active eye toggle
                 let eye = if is_active { "●" } else { "○" };

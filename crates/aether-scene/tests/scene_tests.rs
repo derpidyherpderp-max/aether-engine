@@ -7,12 +7,12 @@ use aether_scene::{
     BlueprintRef, BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape,
     Collider3DDesc, Collider3DShape, CommandHistory, EditorCommand, FsmRef, GlobalTransform,
     LayerMask, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
-    MeshSource, Name, NativePluginRef, NavAgentComponent, ParticleEmitterComponent,
-    PostProcessVolume, PrefabData, PrefabInstance, PrimitiveKind, ResolvedPostProcess,
-    RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, SceneError, SceneSnapshot,
-    SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D,
-    Transform, UiCanvasComponent, VirtualCamera, VirtualCameraBrain, VoxelTerrainComponent,
-    WasmScriptRef, WorldPartitionComponent,
+    MeshSource, Name, NativePluginRef, NavAgentComponent, NetworkAuthority, NetworkIdentity,
+    NetworkSyncState, ParticleEmitterComponent, PostProcessVolume, PrefabData, PrefabInstance,
+    PrimitiveKind, ResolvedPostProcess, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene,
+    SceneError, SceneSnapshot, SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D, Tag,
+    TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera, VirtualCameraBrain,
+    VoxelTerrainComponent, WasmScriptRef, WorldPartitionComponent,
 };
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::collections::HashMap;
@@ -1694,5 +1694,175 @@ fn m5_reflection_get_set_and_bounds() {
     assert!(!plugin.set_field("enabled", FieldValue::String("false".into())));
     assert!(!plugin.set_field("unknown", FieldValue::Bool(false)));
 }
+
+#[test]
+fn m6_components_round_trip_duplicate_and_backward_compat() {
+    // Empty RON falls back to Default values.
+    let default_id = ron::from_str::<NetworkIdentity>("()").unwrap();
+    assert_eq!(default_id, NetworkIdentity::default());
+    assert_eq!(default_id.net_id, 0);
+    assert_eq!(default_id.owner_peer, 0);
+    assert_eq!(default_id.authority, NetworkAuthority::Server);
+    assert!(default_id.replicate_transform);
+    assert_eq!(default_id.relevance_radius, 120.0);
+
+    let default_sync = ron::from_str::<NetworkSyncState>("()").unwrap();
+    assert_eq!(default_sync, NetworkSyncState::default());
+    assert!(default_sync.interpolate);
+    assert!(!default_sync.predict_local);
+    assert_eq!(default_sync.send_rate_hz, 20);
+
+    // Partial RON keeps defaults for omitted fields.
+    let partial_id: NetworkIdentity =
+        ron::from_str(r#"(net_id: 42, authority: SharedCoDev)"#).unwrap();
+    assert_eq!(partial_id.net_id, 42);
+    assert_eq!(partial_id.owner_peer, 0);
+    assert_eq!(partial_id.authority, NetworkAuthority::SharedCoDev);
+    assert!(partial_id.replicate_transform);
+    assert_eq!(partial_id.relevance_radius, 120.0);
+
+    let partial_sync: NetworkSyncState = ron::from_str(r#"(send_rate_hz: 60)"#).unwrap();
+    assert!(partial_sync.interpolate);
+    assert!(!partial_sync.predict_local);
+    assert_eq!(partial_sync.send_rate_hz, 60);
+
+    // Legacy .aether.ron lacking M6 fields deserializes cleanly.
+    let legacy_scene_ron = r#"(
+        version: 1,
+        name: "LegacyPreM6",
+        entities: [
+            (
+                guid: ("00000000-0000-0000-0000-000000000060"),
+                name: "OldEntity",
+                transform: Some((position: (0.0, 1.0, 2.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+                wasm_script_ref: Some((path: "scripts/old.wasm", enabled: true)),
+            ),
+        ],
+    )"#;
+    let legacy = from_ron_string(legacy_scene_ron).expect("legacy scene loads without M6 fields");
+    let old = legacy.find_by_name("OldEntity").unwrap();
+    assert!(legacy.world.get::<&WasmScriptRef>(old).is_ok());
+    assert!(legacy.world.get::<&NetworkIdentity>(old).is_err());
+    assert!(legacy.world.get::<&NetworkSyncState>(old).is_err());
+
+    // Round-trip & duplicate both M6 components and confirm skip_serializing_if omits None.
+    let net_id = NetworkIdentity {
+        net_id: 9001,
+        owner_peer: 7,
+        authority: NetworkAuthority::ClientOwned,
+        replicate_transform: false,
+        relevance_radius: 250.5,
+    };
+    let sync = NetworkSyncState {
+        interpolate: false,
+        predict_local: true,
+        send_rate_hz: 30,
+    };
+
+    let mut scene = Scene::new("M6RoundTrip");
+    let actor = scene.spawn_entity("M6Actor");
+    let plain = scene.spawn_entity("Plain");
+    scene.world.insert(actor, (net_id.clone(), sync.clone())).unwrap();
+
+    let dup = scene.duplicate_subtree(actor).unwrap();
+    assert_eq!(*scene.world.get::<&NetworkIdentity>(dup).unwrap(), net_id);
+    assert_eq!(*scene.world.get::<&NetworkSyncState>(dup).unwrap(), sync);
+
+    let ron_str = to_ron_string(&scene).unwrap();
+    assert_eq!(ron_str.matches("network_identity:").count(), 2);
+    assert_eq!(ron_str.matches("network_sync_state:").count(), 2);
+
+    let loaded = from_ron_string(&ron_str).unwrap();
+    let loaded_actor = loaded.find_by_name("M6Actor").unwrap();
+    let loaded_plain = loaded.find_by_name("Plain").unwrap();
+    assert_eq!(
+        *loaded.world.get::<&NetworkIdentity>(loaded_actor).unwrap(),
+        net_id
+    );
+    assert_eq!(
+        *loaded.world.get::<&NetworkSyncState>(loaded_actor).unwrap(),
+        sync
+    );
+    assert!(loaded.world.get::<&NetworkIdentity>(loaded_plain).is_err());
+    assert!(loaded.world.get::<&NetworkSyncState>(loaded_plain).is_err());
+    assert_eq!(plain, scene.find_by_name("Plain").unwrap());
+}
+
+#[test]
+fn m6_reflection_get_set_and_bounds() {
+    let mut id = NetworkIdentity::default();
+    assert_eq!(id.type_name(), "NetworkIdentity");
+    assert_eq!(id.fields().len(), 4);
+    assert_eq!(id.get_field("net_id"), Some(FieldValue::Int(0)));
+    assert_eq!(id.get_field("owner_peer"), Some(FieldValue::Int(0)));
+    assert_eq!(id.get_field("replicate_transform"), Some(FieldValue::Bool(true)));
+    assert_eq!(id.get_field("relevance_radius"), Some(FieldValue::Float(120.0)));
+    assert_eq!(id.get_field("nonexistent"), None);
+
+    assert!(id.set_field("net_id", FieldValue::Int(1234)));
+    assert!(id.set_field("owner_peer", FieldValue::Int(9)));
+    assert!(id.set_field("replicate_transform", FieldValue::Bool(false)));
+    assert!(id.set_field("relevance_radius", FieldValue::Float(75.0)));
+    assert_eq!(id.net_id, 1234);
+    assert_eq!(id.owner_peer, 9);
+    assert!(!id.replicate_transform);
+    assert_eq!(id.relevance_radius, 75.0);
+
+    // Negative values clamp to 0; > i64::MAX saturates on get_field.
+    assert!(id.set_field("net_id", FieldValue::Int(-10)));
+    assert_eq!(id.net_id, 0);
+    assert!(id.set_field("owner_peer", FieldValue::Int(-3)));
+    assert_eq!(id.owner_peer, 0);
+    id.net_id = u64::MAX;
+    id.owner_peer = u64::MAX;
+    assert_eq!(id.get_field("net_id"), Some(FieldValue::Int(i64::MAX)));
+    assert_eq!(id.get_field("owner_peer"), Some(FieldValue::Int(i64::MAX)));
+
+    // relevance_radius clamps finite negatives to 0.0 and rejects non-finite floats.
+    assert!(id.set_field("relevance_radius", FieldValue::Float(-40.0)));
+    assert_eq!(id.relevance_radius, 0.0);
+    assert!(id.set_field("relevance_radius", FieldValue::Float(50.0)));
+    assert!(!id.set_field("relevance_radius", FieldValue::Float(f32::NAN)));
+    assert!(!id.set_field("relevance_radius", FieldValue::Float(f32::INFINITY)));
+    assert!(!id.set_field("relevance_radius", FieldValue::Float(f32::NEG_INFINITY)));
+    assert_eq!(id.relevance_radius, 50.0);
+
+    // Wrong types and unknown names return false.
+    assert!(!id.set_field("net_id", FieldValue::Float(1.0)));
+    assert!(!id.set_field("owner_peer", FieldValue::String("9".into())));
+    assert!(!id.set_field("replicate_transform", FieldValue::Int(1)));
+    assert!(!id.set_field("relevance_radius", FieldValue::Int(50)));
+    assert!(!id.set_field("unknown", FieldValue::Bool(true)));
+
+    let mut sync = NetworkSyncState::default();
+    assert_eq!(sync.type_name(), "NetworkSyncState");
+    assert_eq!(sync.fields().len(), 3);
+    assert_eq!(sync.get_field("interpolate"), Some(FieldValue::Bool(true)));
+    assert_eq!(sync.get_field("predict_local"), Some(FieldValue::Bool(false)));
+    assert_eq!(sync.get_field("send_rate_hz"), Some(FieldValue::Int(20)));
+    assert_eq!(sync.get_field("nonexistent"), None);
+
+    assert!(sync.set_field("interpolate", FieldValue::Bool(false)));
+    assert!(sync.set_field("predict_local", FieldValue::Bool(true)));
+    assert!(sync.set_field("send_rate_hz", FieldValue::Int(60)));
+    assert!(!sync.interpolate);
+    assert!(sync.predict_local);
+    assert_eq!(sync.send_rate_hz, 60);
+
+    // send_rate_hz clamps to 1..=120.
+    assert!(sync.set_field("send_rate_hz", FieldValue::Int(0)));
+    assert_eq!(sync.send_rate_hz, 1);
+    assert!(sync.set_field("send_rate_hz", FieldValue::Int(-15)));
+    assert_eq!(sync.send_rate_hz, 1);
+    assert!(sync.set_field("send_rate_hz", FieldValue::Int(240)));
+    assert_eq!(sync.send_rate_hz, 120);
+
+    // Wrong types and unknown names return false.
+    assert!(!sync.set_field("interpolate", FieldValue::Int(0)));
+    assert!(!sync.set_field("predict_local", FieldValue::String("true".into())));
+    assert!(!sync.set_field("send_rate_hz", FieldValue::Float(60.0)));
+    assert!(!sync.set_field("unknown", FieldValue::Bool(false)));
+}
+
 
 

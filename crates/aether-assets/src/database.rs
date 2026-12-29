@@ -67,6 +67,7 @@ pub enum AssetKind {
     NativePlugin,
     PakArchive,
     ExportPreset,
+    NetConfig,
     Audio,
     Unknown,
 }
@@ -128,6 +129,9 @@ impl AssetKind {
         }
         if lower_name.ends_with(".export.ron") {
             return Self::ExportPreset;
+        }
+        if lower_name.ends_with(".net.ron") {
+            return Self::NetConfig;
         }
 
         let ext = path

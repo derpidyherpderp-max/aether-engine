@@ -377,6 +377,7 @@ pub struct LaunchOptions {
     pub render_path: Option<aether_render::RenderPath>,
     pub shading_mode: Option<aether_render::ShadingMode>,
     pub show_navmesh: bool,
+    pub show_guide: bool,
     pub no_ui: bool,
 }
 
@@ -415,6 +416,9 @@ pub fn run_screenshot_mode(opts: LaunchOptions, frames: u32, out_path: &Path) ->
     }
     if opts.show_navmesh {
         app.show_navmesh = true;
+    }
+    if opts.show_guide {
+        app.show_quick_guide = true;
     }
     if opts.no_ui {
         app.show_ui_overlay = false;
@@ -907,6 +911,9 @@ pub fn run_windowed_mode(opts: LaunchOptions) -> Result<()> {
     if opts.show_navmesh {
         app.show_navmesh = true;
     }
+    if opts.show_guide {
+        app.show_quick_guide = true;
+    }
     if opts.no_ui {
         app.show_ui_overlay = false;
     }
@@ -931,6 +938,7 @@ mod tests {
         tab: Option<EditorTab>,
         render_path: Option<RenderPath>,
         shading_mode: Option<ShadingMode>,
+        show_guide: bool,
         tag: &str,
     ) {
         let out = std::env::temp_dir().join(format!("aether_editor_headless_{tag}.png"));
@@ -943,6 +951,7 @@ mod tests {
                 render_path,
                 shading_mode,
                 show_navmesh: false,
+                show_guide,
                 no_ui: false,
             },
             3,
@@ -977,21 +986,24 @@ mod tests {
 
     #[test]
     fn headless_offscreen_editor_screenshots_render_tabs() {
-        verify_offscreen_tab_screenshot(Some(EditorTab::Viewport), None, None, "viewport");
+        verify_offscreen_tab_screenshot(Some(EditorTab::Viewport), None, None, false, "viewport");
         verify_offscreen_tab_screenshot(
             Some(EditorTab::Viewport),
             Some(RenderPath::Deferred),
             None,
+            false,
             "viewport_deferred",
         );
         verify_offscreen_tab_screenshot(
             Some(EditorTab::Viewport),
             None,
             Some(ShadingMode::Meshlets),
+            false,
             "viewport_meshlets",
         );
-        verify_offscreen_tab_screenshot(Some(EditorTab::AetherFx), None, None, "aether_fx");
-        verify_offscreen_tab_screenshot(Some(EditorTab::ShaderGraph), None, None, "shader_graph");
-        verify_offscreen_tab_screenshot(Some(EditorTab::Sequencer), None, None, "sequencer");
+        verify_offscreen_tab_screenshot(Some(EditorTab::AetherFx), None, None, false, "aether_fx");
+        verify_offscreen_tab_screenshot(Some(EditorTab::ShaderGraph), None, None, false, "shader_graph");
+        verify_offscreen_tab_screenshot(Some(EditorTab::Sequencer), None, None, false, "sequencer");
+        verify_offscreen_tab_screenshot(Some(EditorTab::Multiplayer), None, None, true, "net_guide");
     }
 }
