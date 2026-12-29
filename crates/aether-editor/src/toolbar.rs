@@ -40,6 +40,18 @@ pub fn show_menu_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
                 app.load_demo_world();
                 ui.close();
             }
+            ui.menu_button("New from Starter Kit", |ui| {
+                for template in aether_templates::StarterTemplate::ALL {
+                    if ui
+                        .button(template.title())
+                        .on_hover_text(template.tagline())
+                        .clicked()
+                    {
+                        app.load_starter_template(template);
+                        ui.close();
+                    }
+                }
+            });
             ui.separator();
             if ui.button("Save Scene   Ctrl+S").clicked() {
                 app.save_scene();

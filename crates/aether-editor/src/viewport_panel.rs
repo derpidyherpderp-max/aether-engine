@@ -1,12 +1,13 @@
 //! Live embedded 3D/2D GPU viewport with camera controls, entity picking, gizmos, and telemetry HUD.
 
-use aether_render::RenderPath;
+use aether_render::{RenderPath, ViewportCamera};
 use aether_scene::Transform;
+use aether_sdk::{GizmoDrawCommand, GizmoDrawContext};
 use egui::{
     load::SizedTexture, Align2, Color32, CornerRadius, FontId, Image, Pos2, Rect, Sense, Stroke,
     StrokeKind,
 };
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 
 use crate::gizmo;
 use crate::state::{EditorApp, PlayState};
@@ -173,6 +174,17 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.gizmo_hovered_axis,
             app.gizmo_drag.as_ref(),
         );
+    }
+
+    // Draw custom SDK viewport gizmo overlays clipped to the viewport rect.
+    let sdk_overlays = app.extensions.collect_gizmo_overlays(&GizmoDrawContext {
+        scene: &app.scene,
+        selected_entity: app.selected_entity,
+        camera_pos: vp_cam.position,
+    });
+    if !sdk_overlays.is_empty() {
+        let sdk_painter = ui.painter().with_clip_rect(rect);
+        draw_sdk_gizmo_overlays(&sdk_painter, &vp_cam, rect, sdk_overlays.commands());
     }
 
     // Subtle border — bright green while Playing, amber while Paused.
@@ -410,6 +422,142 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 );
                 vp_painter.rect_stroke(pill_rect, CornerRadius::same(4), Stroke::new(1.1, col), StrokeKind::Inside);
                 vp_painter.galley(pill_rect.min + pad, g, Color32::WHITE);
+            }
+        }
+    }
+}
+
+fn sdk_color_to_egui(c: [f32; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn draw_sdk_gizmo_overlays(
+    painter: &egui::Painter,
+    vp_cam: &ViewportCamera,
+    rect: Rect,
+    commands: &[GizmoDrawCommand],
+) {
+    const BOX_EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 3),
+        (3, 2),
+        (2, 0),
+        (4, 5),
+        (5, 7),
+        (7, 6),
+        (6, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+
+    for cmd in commands {
+        match cmd {
+            GizmoDrawCommand::Line {
+                start,
+                end,
+                color,
+                width,
+            } => {
+                if let (Some((a, _)), Some((b, _))) = (
+                    gizmo::project_point(vp_cam, rect, *start),
+                    gizmo::project_point(vp_cam, rect, *end),
+                ) {
+                    painter.line_segment([a, b], Stroke::new(width.max(0.5), sdk_color_to_egui(*color)));
+                }
+            }
+            GizmoDrawCommand::WireBox {
+                center,
+                half_extents,
+                rotation,
+                color,
+                width,
+            } => {
+                let mut corners = [None; 8];
+                for (idx, slot) in corners.iter_mut().enumerate() {
+                    let sx = if idx & 1 != 0 { 1.0 } else { -1.0 };
+                    let sy = if idx & 2 != 0 { 1.0 } else { -1.0 };
+                    let sz = if idx & 4 != 0 { 1.0 } else { -1.0 };
+                    let local = Vec3::new(
+                        half_extents.x * sx,
+                        half_extents.y * sy,
+                        half_extents.z * sz,
+                    );
+                    let world = *center + (*rotation * local);
+                    *slot = gizmo::project_point(vp_cam, rect, world).map(|(p, _)| p);
+                }
+                let stroke = Stroke::new(width.max(0.5), sdk_color_to_egui(*color));
+                for (i, j) in BOX_EDGES {
+                    if let (Some(a), Some(b)) = (corners[i], corners[j]) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            }
+            GizmoDrawCommand::WireCircle {
+                center,
+                normal,
+                radius,
+                segments,
+                color,
+                width,
+            } => {
+                if !radius.is_finite() || *radius <= 0.0 {
+                    continue;
+                }
+                let n = normal.normalize_or(Vec3::Y);
+                let ref_axis = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                let tangent = n.cross(ref_axis).normalize_or(Vec3::X);
+                let bitangent = n.cross(tangent).normalize_or(Vec3::Z);
+                let segs = (*segments).clamp(6, 128);
+                let stroke = Stroke::new(width.max(0.5), sdk_color_to_egui(*color));
+                let step = std::f32::consts::TAU / segs as f32;
+                let mut prev = gizmo::project_point(vp_cam, rect, *center + tangent * *radius)
+                    .map(|(p, _)| p);
+                for i in 1..=segs {
+                    let angle = i as f32 * step;
+                    let pt = *center + (tangent * angle.cos() + bitangent * angle.sin()) * *radius;
+                    let curr = gizmo::project_point(vp_cam, rect, pt).map(|(p, _)| p);
+                    if let (Some(a), Some(b)) = (prev, curr) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                    prev = curr;
+                }
+            }
+            GizmoDrawCommand::Label {
+                world_pos,
+                text,
+                color,
+            } => {
+                if let Some((pos, _)) = gizmo::project_point(vp_cam, rect, *world_pos) {
+                    if !rect.contains(pos) {
+                        continue;
+                    }
+                    let col = sdk_color_to_egui(*color);
+                    let galley = painter.layout_no_wrap(text.clone(), FontId::proportional(10.0), col);
+                    let pad = egui::vec2(5.0, 2.0);
+                    let tag_rect = Rect::from_min_size(
+                        Pos2::new(pos.x - (galley.size().x + pad.x * 2.0) * 0.5, pos.y - galley.size().y - pad.y * 2.0),
+                        galley.size() + pad * 2.0,
+                    );
+                    painter.rect_filled(
+                        tag_rect,
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(0x0D, 0x11, 0x17, 0xCC),
+                    );
+                    painter.rect_stroke(
+                        tag_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(0.9, col),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(tag_rect.min + pad, galley, col);
+                }
             }
         }
     }

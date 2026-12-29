@@ -4,17 +4,32 @@ use std::path::PathBuf;
 
 use aether_export::{ExportConfig, ExportPipeline, ExportTarget, PakCompressionPreset};
 use aether_render::{RenderPath, ShadingMode};
-use aether_runtime::{run_windowed, write_showcase_assets, GameRunner, RunnerConfig};
+use aether_runtime::{
+    run_visual_regression, run_windowed, write_showcase_assets, GameRunner, RunnerConfig,
+};
+use aether_templates::StarterTemplate;
 use anyhow::{bail, Context, Result};
 
 struct CliArgs {
     config: RunnerConfig,
+    template: Option<StarterTemplate>,
+    render_path_explicit: bool,
     headless_frames: Option<u32>,
     screenshot: Option<PathBuf>,
+    visual_regression: Option<PathBuf>,
+    visual_ref: Option<PathBuf>,
     export_showcase: Option<PathBuf>,
     export_target: Option<ExportTarget>,
     export_out: Option<PathBuf>,
     export_compression: PakCompressionPreset,
+}
+
+fn parse_template(val: &str) -> Result<StarterTemplate> {
+    StarterTemplate::from_cli_id(val).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid --template value '{val}' (expected: fps | third-person | platformer-2d | top-down-rpg)"
+        )
+    })
 }
 
 fn parse_render_path(val: &str) -> Result<RenderPath> {
@@ -72,8 +87,12 @@ fn normalize_export_entry_scene(scene_path: &std::path::Path, assets_dir: &std::
 
 fn parse_args() -> Result<CliArgs> {
     let mut config = RunnerConfig::default();
+    let mut template = None;
+    let mut render_path_explicit = false;
     let mut headless_frames = None;
     let mut screenshot = None;
+    let mut visual_regression = None;
+    let mut visual_ref = None;
     let mut export_showcase = None;
     let mut export_target = None;
     let mut export_out = None;
@@ -85,6 +104,26 @@ fn parse_args() -> Result<CliArgs> {
             "--scene" => {
                 let val = args.next().ok_or_else(|| anyhow::anyhow!("--scene requires a path"))?;
                 config.scene_path = Some(PathBuf::from(val));
+            }
+            "--template" => {
+                let val = args.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--template requires fps|third-person|platformer-2d|top-down-rpg"
+                    )
+                })?;
+                template = Some(parse_template(&val)?);
+            }
+            "--visual-regression" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--visual-regression requires an output dir"))?;
+                visual_regression = Some(PathBuf::from(val));
+            }
+            "--visual-ref" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--visual-ref requires a reference PNG dir"))?;
+                visual_ref = Some(PathBuf::from(val));
             }
             "--assets-root" => {
                 let val = args
@@ -189,6 +228,7 @@ fn parse_args() -> Result<CliArgs> {
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--render-path requires forward or deferred"))?;
                 config.render_path = parse_render_path(&val)?;
+                render_path_explicit = true;
             }
             "--shading-mode" => {
                 let val = args.next().ok_or_else(|| {
@@ -225,8 +265,12 @@ fn parse_args() -> Result<CliArgs> {
 
     Ok(CliArgs {
         config,
+        template,
+        render_path_explicit,
         headless_frames,
         screenshot,
+        visual_regression,
+        visual_ref,
         export_showcase,
         export_target,
         export_out,
@@ -244,6 +288,9 @@ USAGE:
 
 OPTIONS:
     --scene <path.aether.ron>    Scene file to load (defaults to examples/showcase/assets/scenes/demo_3d.aether.ron)
+    --template <id>              Boot a built-in genre starter kit: fps | third-person | platformer-2d | top-down-rpg
+    --visual-regression <dir>    Run 8-case headless visual regression CI suite and write PNGs + report RON to <dir>
+    --visual-ref <dir>           Optional reference PNG directory for RMSE/PSNR diffing during --visual-regression
     --assets-root <path>         Asset root directory (auto-inferred when scene is inside assets/scenes/)
     --pak <archive.aetherpak>    Mount a compressed .aetherpak virtual asset bundle before loading scene
     --plugin <path.so>           Load a native hot-reloadable gameplay plugin library (repeatable)
@@ -274,8 +321,34 @@ fn main() -> Result<()> {
 
     let cli = parse_args()?;
 
-    if let Some(dir) = cli.export_showcase {
-        let paths = write_showcase_assets(&dir)?;
+    if let Some(out_dir) = cli.visual_regression {
+        let report = run_visual_regression(
+            &out_dir,
+            cli.visual_ref.as_deref(),
+            cli.config.width,
+            cli.config.height,
+        )?;
+        let report_path = out_dir.join("visual_regression_report.ron");
+        tracing::info!(
+            "Visual regression suite finished: {}/{} passed, {} failed (report: {})",
+            report.passed,
+            report.total,
+            report.failed,
+            report_path.display()
+        );
+        if report.failed > 0 {
+            bail!(
+                "visual regression suite failed: {}/{} cases failed (see {})",
+                report.failed,
+                report.total,
+                report_path.display()
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(ref dir) = cli.export_showcase {
+        let paths = write_showcase_assets(dir)?;
         tracing::info!(
             "Exported M6 showcase assets under {}: 3D={}, 2D={}, world={}, bp={}, orbit={}, beacon={}, wasm_beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}, fx_sparks={}, fx_embers={}, fx_aura={}, terrain={}, navmesh={}, bt={}, fsm={}, ui={}, input={}, export_preset={}, net_config={}",
             dir.display(),
@@ -307,6 +380,7 @@ fn main() -> Result<()> {
         );
         if cli.headless_frames.is_none()
             && cli.config.scene_path.is_none()
+            && cli.template.is_none()
             && cli.export_target.is_none()
         {
             return Ok(());
@@ -359,7 +433,7 @@ fn main() -> Result<()> {
     }
 
     if let Some(frames) = cli.headless_frames {
-        let mut runner = GameRunner::from_config_headless(&cli.config)?;
+        let mut runner = build_runner(&cli, true)?;
         let stats = runner.run_headless(
             frames,
             cli.config.width,
@@ -409,6 +483,25 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let runner = GameRunner::from_config(&cli.config)?;
+    let runner = build_runner(&cli, false)?;
     run_windowed(runner, cli.config.width, cli.config.height)
+}
+
+fn build_runner(cli: &CliArgs, headless: bool) -> Result<GameRunner> {
+    if let Some(template) = cli.template {
+        let mut runner = GameRunner::from_starter_template(template, cli.config.fixed_dt, headless);
+        runner.show_grid = cli.config.show_grid;
+        runner.show_navmesh = cli.config.show_navmesh;
+        runner.show_ui_overlay = cli.config.show_ui_overlay;
+        runner.shading_mode = cli.config.shading_mode;
+        if cli.render_path_explicit {
+            runner.render_path = cli.config.render_path;
+        }
+        runner.attach_plugins_and_net(&cli.config)?;
+        Ok(runner)
+    } else if headless {
+        GameRunner::from_config_headless(&cli.config)
+    } else {
+        GameRunner::from_config(&cli.config)
+    }
 }

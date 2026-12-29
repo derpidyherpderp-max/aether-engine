@@ -139,6 +139,8 @@ dependencies = [
  "aether-render",
  "aether-scene",
  "aether-scripting",
+ "aether-sdk",
+ "aether-templates",
  "aether-terrain",
  "aether-ui",
  "aether-wasm",
@@ -181,6 +183,27 @@ dependencies = [
  "ron",
  "serde",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "aether-hub"
+version = "0.1.0"
+dependencies = [
+ "aether-render",
+ "aether-templates",
+ "anyhow",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "image",
+ "pollster",
+ "ron",
+ "serde",
+ "thiserror 2.0.27",
+ "tracing",
+ "tracing-subscriber",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]
@@ -305,6 +328,7 @@ dependencies = [
  "aether-render",
  "aether-scene",
  "aether-scripting",
+ "aether-templates",
  "aether-terrain",
  "aether-ui",
  "aether-wasm",
@@ -313,6 +337,7 @@ dependencies = [
  "image",
  "pollster",
  "ron",
+ "serde",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -341,6 +366,39 @@ dependencies = [
  "glam 0.34.4",
  "parking_lot 0.13.0",
  "rhai",
+ "ron",
+ "serde",
+ "thiserror 2.0.27",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aether-sdk"
+version = "0.1.0"
+dependencies = [
+ "aether-assets",
+ "aether-core",
+ "aether-scene",
+ "egui",
+ "glam 0.34.4",
+ "serde",
+ "thiserror 2.0.27",
+ "tracing",
+]
+
+[[package]]
+name = "aether-templates"
+version = "0.1.0"
+dependencies = [
+ "aether-ai",
+ "aether-assets",
+ "aether-core",
+ "aether-fx",
+ "aether-net",
+ "aether-scene",
+ "aether-ui",
+ "glam 0.34.4",
  "ron",
  "serde",
  "thiserror 2.0.27",

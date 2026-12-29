@@ -9,6 +9,7 @@ mod content_panel;
 mod default_scene;
 mod dock;
 mod export_panel;
+mod extensions_panel;
 mod fx_panel;
 mod gizmo;
 mod gpu_bridge;
@@ -115,7 +116,7 @@ where
                     .ok_or_else(|| anyhow::anyhow!("--focus-tab requires a tab name"))?;
                 let tab = EditorTab::from_cli_name(&name).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|terrain|world|ai|bt|navmesh|ui|hud|input|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|export|pak|package|plugins|plugin|wasm|dylib|net|multiplayer|codev|coop|outliner|inspector)"
+                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|terrain|world|ai|bt|navmesh|ui|hud|input|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|export|pak|package|plugins|plugin|wasm|dylib|net|multiplayer|codev|coop|extensions|sdk|templates|kits|outliner|inspector)"
                     )
                 })?;
                 focus_tab = Some(tab);
@@ -247,6 +248,10 @@ mod tests {
         assert_eq!(parse_args_from(["--focus-tab", "multiplayer"]).unwrap().focus_tab, Some(EditorTab::Multiplayer));
         assert_eq!(parse_args_from(["--focus-tab", "codev"]).unwrap().focus_tab, Some(EditorTab::Multiplayer));
         assert_eq!(parse_args_from(["--focus-tab", "coop"]).unwrap().focus_tab, Some(EditorTab::Multiplayer));
+        assert_eq!(parse_args_from(["--focus-tab", "extensions"]).unwrap().focus_tab, Some(EditorTab::Extensions));
+        assert_eq!(parse_args_from(["--focus-tab", "sdk"]).unwrap().focus_tab, Some(EditorTab::Extensions));
+        assert_eq!(parse_args_from(["--focus-tab", "templates"]).unwrap().focus_tab, Some(EditorTab::Extensions));
+        assert_eq!(parse_args_from(["--focus-tab", "kits"]).unwrap().focus_tab, Some(EditorTab::Extensions));
 
         assert!(parse_args_from(["--focus-tab", "does-not-exist"]).is_err());
         assert!(parse_args_from(["--focus-tab"]).is_err());

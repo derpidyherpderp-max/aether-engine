@@ -1,0 +1,22 @@
+[package]
+name = "aether-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-templates.workspace = true
+aether-render.workspace = true
+egui = { workspace = true, features = ["default_fonts"] }
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+image.workspace = true
+pollster.workspace = true
+serde.workspace = true
+ron.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

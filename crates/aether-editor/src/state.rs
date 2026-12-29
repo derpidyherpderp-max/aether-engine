@@ -16,6 +16,7 @@ use aether_net::{CoDevOp, CoDevRole};
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
 use aether_plugin::PluginHost;
 use aether_render::{RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportCamera};
+use aether_sdk::EditorExtensionRegistry;
 use aether_scene::{
     instantiate_prefab, load_prefab_ron, load_scene_ron, resolve_post_process, save_prefab_ron,
     save_scene_ron, Active, BehaviorTreeRef, BlueprintRef, CameraComponent, CameraProjection,
@@ -30,6 +31,9 @@ use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
     CompileDiagnostic, NodeId, PinId, RhaiScriptRuntime, ScriptDiagnostic,
 };
+use aether_templates::{
+    build_template_input_map, build_template_scene, build_template_ui_document, StarterTemplate,
+};
 use aether_terrain::{Spline3D, SplineControlPoint, SplineKind, WorldPartitionConfig};
 use aether_wasm::{demo_orbital_beacon_wat, WasmSandboxConfig, WasmScriptRuntime};
 use glam::{Quat, Vec2, Vec3};
@@ -39,6 +43,7 @@ use crate::ai_panel::AiEditorState;
 use crate::default_scene::{build_default_2d_scene, build_default_3d_scene};
 use crate::dock::{focus_tab, EditorTab, LayoutPreset};
 use crate::export_panel::ExportEditorState;
+use crate::extensions_panel::ExtensionsEditorState;
 use crate::fx_panel::{FxEditorState, FxPreset};
 use crate::gizmo::{GizmoAxis, GizmoDragState, GizmoSpace, GizmoTool};
 use crate::host_bridge::EditorScriptHost;
@@ -414,6 +419,8 @@ pub struct EditorApp {
     pub export_editor: ExportEditorState,
     pub plugins_editor: PluginsEditorState,
     pub net_editor: NetEditorState,
+    pub extensions: EditorExtensionRegistry,
+    pub extensions_editor: ExtensionsEditorState,
     pub profiler_ui: ProfilerUiState,
     pub show_navmesh: bool,
     pub show_ui_overlay: bool,
@@ -670,6 +677,8 @@ impl EditorApp {
             export_editor,
             plugins_editor,
             net_editor: NetEditorState::default(),
+            extensions: EditorExtensionRegistry::with_builtins(),
+            extensions_editor: ExtensionsEditorState::default(),
             profiler_ui,
             show_navmesh: false,
             show_ui_overlay: has_ui_canvas || has_terrain,
@@ -2341,6 +2350,69 @@ impl EditorApp {
                 .warn("scene", "demo_world.aether.ron not found — loaded Highland Valley preset");
             self.set_toast("Loaded Highland Valley preset");
         }
+    }
+
+    /// Loads one of the 4 built-in Genre Starter Kits (`aether-templates`) into the studio.
+    pub fn load_starter_template(&mut self, template: StarterTemplate) {
+        self.pie_stop();
+
+        let mut scene = build_template_scene(template);
+        scene.propagate_transforms();
+        let is_2d = template.is_2d();
+
+        let camera = if is_2d {
+            let mut cam = ViewportCameraState::default_2d();
+            if let Some((_e, gt, cam_cmp)) = scene.primary_camera() {
+                let (_, _, pos) = gt.0.to_scale_rotation_translation();
+                cam.ortho_center = pos.truncate();
+                if let CameraProjection::Orthographic { size } = cam_cmp.projection {
+                    cam.ortho_size = size;
+                }
+                cam.near = cam_cmp.near;
+                cam.far = cam_cmp.far.max(100.0);
+            }
+            cam.mode_2d = true;
+            cam
+        } else {
+            ViewportCameraState::from_scene_camera(&scene)
+                .unwrap_or_else(ViewportCameraState::hero_3d)
+        };
+
+        let ui_doc = build_template_ui_document(template);
+        self.ui_editor.selected_node = Some(ui_doc.root);
+        self.ui_editor.doc = ui_doc;
+        self.ui_editor.path = format!("ui/{}_hud.ui.ron", template.id());
+        self.ui_editor.dirty = false;
+        self.ui_editor.status_msg = format!("Loaded {} HUD", template.title());
+
+        self.input_editor.map = build_template_input_map(template);
+        self.input_editor.path = format!("input/{}_controls.input.ron", template.id());
+        self.input_editor.rebinding = None;
+        self.input_editor.dirty = false;
+        self.input_editor.status_msg = format!("Loaded {} controls", template.title());
+
+        self.scene = scene;
+        self.scene_path = None;
+        self.selected_entity = None;
+        self.gizmo_drag = None;
+        self.gizmo_hovered_axis = None;
+        self.transform_edit_snapshot = None;
+        self.camera = camera;
+        self.mode_2d = is_2d;
+        self.show_grid = !is_2d;
+        self.show_ui_overlay = true;
+        self.show_navmesh = false;
+        self.override_fog_density = false;
+        self.preview_virtual_camera = false;
+        self.terrain_editor.force_preview_in_viewport = false;
+        self.history.clear();
+        self.reset_m2_scene_caches();
+
+        let msg = format!("Loaded Starter Kit: {}", template.title());
+        self.extensions_editor.last_status = msg.clone();
+        self.extensions_editor.last_error = None;
+        self.console.info("templates", msg.clone());
+        self.set_toast(msg);
     }
 
     pub fn load_scene_file(&mut self, path: &Path) {

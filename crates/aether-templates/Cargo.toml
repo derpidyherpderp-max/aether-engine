@@ -1,0 +1,20 @@
+[package]
+name = "aether-templates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-core.workspace = true
+aether-scene.workspace = true
+aether-assets.workspace = true
+aether-ui.workspace = true
+aether-net.workspace = true
+aether-fx.workspace = true
+aether-ai.workspace = true
+glam.workspace = true
+serde.workspace = true
+ron.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -10,6 +10,7 @@ use crate::console_panel;
 use crate::content_panel;
 use crate::dock::EditorTab;
 use crate::export_panel;
+use crate::extensions_panel;
 use crate::fx_panel;
 use crate::guide_window;
 use crate::input_panel;
@@ -66,6 +67,7 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::Export => export_panel::show(self.app, ui),
             EditorTab::Plugins => plugins_panel::show(self.app, ui),
             EditorTab::Multiplayer => net_panel::show(self.app, ui),
+            EditorTab::Extensions => extensions_panel::show(self.app, ui),
         }
     }
 
@@ -94,7 +96,8 @@ impl TabViewer for EditorTabViewer<'_> {
             | EditorTab::Profiler
             | EditorTab::Export
             | EditorTab::Plugins
-            | EditorTab::Multiplayer => [false, false],
+            | EditorTab::Multiplayer
+            | EditorTab::Extensions => [false, false],
         }
     }
 }

@@ -6,7 +6,7 @@
 
 - **Godot-inspired**: Hierarchical Scene Tree backed by ECS entities, dynamic + typed `SignalBus`, clean git-diffable `.aether.ron` scenes, dedicated 2D + 3D pipelines, Godot-style anchor/flex **Retained UI Framework**, and hot-reloadable **Rhai** scripting.
 - **Unity-inspired**: Data-oriented archetype ECS (`hecs`) with parallel DAG system scheduling (`petgraph` + `rayon`), Action-based **Input Mapping** (keyboard/mouse/gamepad rebinding), Prefabs & overrides, reflection-driven Inspector, `.meta` GUID Asset Database, and deterministic `FixedUpdate` / `Update` / `LateUpdate` stages.
-- **Unreal-inspired**: **Aether Blueprints** visual node graph editor + bytecode compiler + sandboxed VM, node-based **PBR Material / Shader Graph** (`naga`-validated WGSL), **Sequencer / Timeline** keyframe editor, **Aether FX** Niagara-inspired GPU compute particle system, Heightmap & **Surface Nets Voxel Terrain** + **Catmull-Rom Splines** + GPU-instanced wind-sway foliage + async **World Partition** streaming, Recast-style **NavMesh** baker & crowd steering + visual **Behavior Tree / FSM** editor, `wgpu 30` **Clustered Forward+ & Deferred PBR Frame Render Graph** (22 `naga`-validated WGSL shaders, transient resource aliasing, `16×9×24` clustered lights up to 64 sources, `meshopt` virtualized meshlets with GPU frustum/cone/Hi-Z culling & `draw_indexed_indirect`, 3-cascade CSM, procedural IBL cubemaps, half-res SSAO, SSGI + SDFGI, Rayleigh/Mie/ozone sky atmosphere & 24-step CSM volumetric fog, multi-pass HDR Bloom, `PostProcessVolume` color grading & ACES Filmic tonemapping, `VirtualCameraBrain`, GPU skeletal skinning, `R32Uint` entity picking, beveled auto-tiled `Tilemap2D` + 16-light `Light2D`, hardware `TIMESTAMP_QUERY` GPU pass profiling), compressed **`.aetherpak`** virtual asset bundles, one-click multi-platform exporter (Linux, Windows, macOS, WebAssembly/WebGPU), stateful **hot-reloadable Rust `dylib` plugins**, **`wasmtime` WASM script sandbox**, built-in **multiplayer & concurrent co-development** (`aether-net` delta replication, RPCs, snapshot interpolation, client-side prediction & reconciliation, lag compensation, Multi-Client PIE, live Lamport LWW co-editing), and an `egui_dock` dark-slate AAA Studio with **20 tabs**, **11 workspace layouts**, interactive **CPU+GPU Flamegraph Profiler**, **`F1` Quick Start Guide**, interactive 3D gizmos, DAW Audio Mixer, and Play-in-Editor (PIE) snapshots.
+- **Unreal-inspired**: **Aether Blueprints** visual node graph editor + bytecode compiler + sandboxed VM, node-based **PBR Material / Shader Graph** (`naga`-validated WGSL), **Sequencer / Timeline** keyframe editor, **Aether FX** Niagara-inspired GPU compute particle system, Heightmap & **Surface Nets Voxel Terrain** + **Catmull-Rom Splines** + GPU-instanced wind-sway foliage + async **World Partition** streaming, Recast-style **NavMesh** baker & crowd steering + visual **Behavior Tree / FSM** editor, `wgpu 30` **Clustered Forward+ & Deferred PBR Frame Render Graph** (22 `naga`-validated WGSL shaders, transient resource aliasing, `16×9×24` clustered lights up to 64 sources, `meshopt` virtualized meshlets with GPU frustum/cone/Hi-Z culling & `draw_indexed_indirect`, 3-cascade CSM, procedural IBL cubemaps, half-res SSAO, SSGI + SDFGI, Rayleigh/Mie/ozone sky atmosphere & 24-step CSM volumetric fog, multi-pass HDR Bloom, `PostProcessVolume` color grading & ACES Filmic tonemapping, `VirtualCameraBrain`, GPU skeletal skinning, `R32Uint` entity picking, beveled auto-tiled `Tilemap2D` + 16-light `Light2D`, hardware `TIMESTAMP_QUERY` GPU pass profiling), compressed **`.aetherpak`** virtual asset bundles, one-click multi-platform exporter (Linux, Windows, macOS, WebAssembly/WebGPU), stateful **hot-reloadable Rust `dylib` plugins**, **`wasmtime` WASM script sandbox**, built-in **multiplayer & concurrent co-development** (`aether-net` delta replication, RPCs, snapshot interpolation, client-side prediction & reconciliation, lag compensation, Multi-Client PIE, live Lamport LWW co-editing), **Editor Extension SDK** (`aether-sdk`), **4 Genre Starter Kits** (`aether-templates`), **Aether Hub** launcher (`aether-hub`), automated **Visual Regression CI**, offline **Documentation Portal** (`docs/`), and an `egui_dock` dark-slate AAA Studio with **21 tabs**, **11 workspace layouts**, interactive **CPU+GPU Flamegraph Profiler**, **`F1` Quick Start Guide**, interactive 3D gizmos, DAW Audio Mixer, and Play-in-Editor (PIE) snapshots.
 
 ## Workspace Crates
 
@@ -28,22 +28,35 @@
 | `crates/aether-wasm` | Multi-language **WASM** script sandbox (`wasmtime 52`) supporting `.wasm`/`.wat`, fuel-budget infinite-loop protection, memory/table/instance caps, 16 `"aether"` host imports, safe bounds-checked memory reader, and live hot-reload telemetry |
 | `crates/aether-export` | One-click multi-platform target exporter (`LinuxX64`, `WindowsX64`, `MacOsArm64`, `MacOsX64`, `WebAssemblyWebGpu`), `.export.ron` presets, toolchain readiness probe, verified `game.aetherpak` packing, macOS `.app` bundle & WebGPU launcher templates |
 | `crates/aether-net` | Pure-Rust multiplayer & concurrent co-development stack (`ANET` v1 framing, LZ4 + CRC32, 32-bit ACK bitmask + Karn RTT + RTO, deterministic WAN emulation): delta `ReplicationServer` + spatial interest culling, `SnapshotBuffer` (`lerp`/`slerp`), authority-validated `RpcRouter`, `PredictedEntityController` + reconciliation replay, `LagCompensator` (120-frame rewind), chunked UDP `CoDevSession` (Lamport LWW, soft locks, pings, chat), and loopback `MultiPieSession` |
+| `crates/aether-sdk` | **Editor Extension SDK**: `EditorExtensionRegistry` for custom dock tabs (`EditorTabExtension`), viewport gizmo overlays (`ViewportGizmoExtension`), and asset importers (`AssetImporterExtension`); ships 4 built-in extensions (`SceneStatsExtension` + `audit_scene_health`, `BoundsAndLightGizmoExtension`, `AsciiHeightmapImporter`, `CsvWaypointImporter`) |
+| `crates/aether-templates` | **Genre Starter Kits** (`FpsArena`, `ThirdPersonAction`, `Platformer2D`, `TopDownRpg`): deterministic `.aether.ron` scene builders, conflict-free `InputMap`, non-overlapping Retained UI HUD, Rhai scripts, `ProjectManifest` (`aether_project.ron`), and `scaffold_project` with `.meta` GUID sidecars |
+| `crates/aether-hub` | **Aether Hub** standalone project launcher & engine version manager (`wgpu 30` + `egui 0.38`): `Projects` library, 2×2 `Starter Kits` scaffolding grid, `Installs` registry, pinning/search, offline docs link, and headless `--screenshot-after-frames` capture |
 | `crates/aether-scripting` | **Aether Blueprints** (typed graph AST, compiler, bytecode VM with loop guard), **Rhai** hot-reload runtime, `NativeScript` trait |
 | `crates/aether-physics` | Unified `rapier3d` + `rapier2d` fixed-step physics, bidirectional transform sync, collision signals, raycasting |
 | `crates/aether-render` | `wgpu 30` Clustered Forward+ & Deferred PBR Frame Render Graph (22 `naga`-validated WGSL shaders, transient resource aliasing, 64 clustered lights, GPU frustum/cone/Hi-Z culling, meshlets, instanced wind-sway foliage, dynamic terrain/voxel meshes, NavMesh debug overlay, post-tonemap Retained UI HUD, CSM, IBL, SSAO, SSGI/SDFGI, sky atmosphere, volumetric fog, GPU particles, HDR Bloom, `PostProcessVolume` grading, ACES Tonemap, 2D Sprites/Tilemaps/Light2D, Picking, hardware `TIMESTAMP_QUERY` `GpuTimestampProfiler`, Headless PNG capture) |
-| `crates/aether-editor` | Dockable AAA Studio (`winit` + `egui 0.38` + `egui_dock 0.23`, **20 tabs**, **11 layouts** including `MultiplayerLab` & `BuildAndProfile`): Viewport (`Fwd+`/`Deferred`, `Meshlets`/`GI`, `NavMesh`/`HUD`, Co-Dev 3D pins), Gizmos, Outliner (collaborator dots/locks), Inspector (with Prefab Diffs & M3–M6 cards), Shader Graph, Blueprints, Script Editor, **Aether FX**, **Terrain & World**, **AI & NavMesh**, **UI Designer**, **Input Map**, Sequencer, Tilemap Painter, Audio Mixer, Content Browser, Console, **CPU+GPU Flamegraph Profiler**, **Export & Pak**, **Plugins & WASM**, **Net & Co-Dev**, and **`F1` Quick Start Guide** |
-| `crates/aether-runtime` | Standalone zero-editor game runner with `--net-server`, `--net-client`, `--net-multi-pie`, loose assets or compressed `.aetherpak` bundles (`--pak`), WASM scripts + hot-reloadable native `dylib` plugins (`--plugin`), CLI exporter (`--export`), open-world terrain/voxel/foliage/World Partition, NavMesh/Crowd/BT/FSM, `InputMap`, Retained UI HUD, Deferred/Forward+ paths, meshlets, Aether FX, `VirtualCameraBrain`, `PostProcessVolume`, Shader Graph, skeletal animation, Sequencer, hardware GPU timestamps, and `--headless-frames` / `--screenshot` support |
+| `crates/aether-editor` | Dockable AAA Studio (`winit` + `egui 0.38` + `egui_dock 0.23`, **21 tabs**, **11 layouts** including `MultiplayerLab` & `BuildAndProfile`): Viewport (`Fwd+`/`Deferred`, `Meshlets`/`GI`, `NavMesh`/`HUD`, Co-Dev 3D pins, live SDK gizmo overlays), Gizmos, Outliner (collaborator dots/locks), Inspector (with Prefab Diffs & M3–M6 cards), Shader Graph, Blueprints, Script Editor, **Aether FX**, **Terrain & World**, **AI & NavMesh**, **UI Designer**, **Input Map**, Sequencer, Tilemap Painter, Audio Mixer, Content Browser, Console, **CPU+GPU Flamegraph Profiler**, **Export & Pak**, **Plugins & WASM**, **Net & Co-Dev**, **Extensions & Kits** (`File → New from Starter Kit`), and **`F1` Quick Start Guide** |
+| `crates/aether-runtime` | Standalone zero-editor game runner with `--template` (`fps`/`third-person`/`platformer-2d`/`top-down-rpg`), `--visual-regression` / `--visual-ref` 8-case automated visual regression suite, `--net-server`, `--net-client`, `--net-multi-pie`, loose assets or compressed `.aetherpak` bundles (`--pak`), WASM scripts + hot-reloadable native `dylib` plugins (`--plugin`), CLI exporter (`--export`), open-world terrain/voxel/foliage/World Partition, NavMesh/Crowd/BT/FSM, `InputMap`, Retained UI HUD (2D & 3D), Deferred/Forward+ paths, meshlets, Aether FX, `VirtualCameraBrain`, `PostProcessVolume`, Shader Graph, skeletal animation, Sequencer, hardware GPU timestamps, and `--headless-frames` / `--screenshot` support |
 | `examples/gameplay-plugin` | Sample hot-reloadable native Rust `cdylib` gameplay plugin (`aether-demo-plugin`) with binary state preservation across reloads |
 
 ## Quick Start
 
 ```bash
-# Run the AAA Aether Studio Editor (20 tabs, 11 workspace layouts; press F1 for Quick Start Guide)
+# Launch Aether Hub (Projects, 4 Starter Kits, Engine Installs & offline docs)
+cargo run --release -p aether-hub
+
+# Run the AAA Aether Studio Editor (21 tabs, 11 workspace layouts; press F1 for Quick Start Guide)
 cargo run --release -p aether-editor
 
-# Open straight into Net & Co-Dev Lab or with the Quick Start Guide open
+# Open straight into Extensions & Kits, Net & Co-Dev Lab, or with the Quick Start Guide open
+cargo run --release -p aether-editor -- --scene examples/showcase/assets/scenes/demo_world.aether.ron --focus-tab extensions
 cargo run --release -p aether-editor -- --scene examples/showcase/assets/scenes/demo_world.aether.ron --focus-tab net
 cargo run --release -p aether-editor -- --scene examples/showcase/assets/scenes/demo_world.aether.ron --show-guide
+
+# Launch any of the 4 Genre Starter Kits directly in the standalone runtime
+cargo run --release -p aether-runtime -- --template fps
+cargo run --release -p aether-runtime -- --template third-person
+cargo run --release -p aether-runtime -- --template platformer-2d
+cargo run --release -p aether-runtime -- --template top-down-rpg
 
 # Open the Highland Valley showcase directly into Profiler, Export & Pak, or Plugins & WASM
 cargo run --release -p aether-editor -- --scene examples/showcase/assets/scenes/demo_world.aether.ron --focus-tab profiler
@@ -70,16 +83,19 @@ cargo run --release -p aether-runtime -- --scene examples/showcase/assets/scenes
 cargo run --release -p aether-runtime -- --scene examples/showcase/assets/scenes/demo_3d.aether.ron --render-path deferred
 cargo run --release -p aether-runtime -- --scene examples/showcase/assets/scenes/demo_2d.aether.ron
 
-# Headless render capture (works on CI/servers with Mesa Lavapipe)
+# Headless render capture & 8-case automated visual regression CI (works on Mesa Lavapipe)
 cargo run -p aether-runtime -- --scene examples/showcase/assets/scenes/demo_world.aether.ron --render-path deferred --headless-frames 30 --screenshot demo_world.png
-cargo run -p aether-runtime -- --scene examples/showcase/assets/scenes/demo_3d.aether.ron --render-path deferred --shading-mode meshlets --headless-frames 10 --screenshot demo_3d_meshlets.png
+cargo run -p aether-runtime -- --visual-regression target/visual-regression
+./scripts/visual_regression.sh
 
-# Full workspace verification
+# Full workspace verification (25 crates)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-See [ROADMAP.md](ROADMAP.md) for Milestones 1 through 7.
+Open [`docs/index.html`](docs/index.html) in any browser for the full offline documentation portal (6 guides covering getting started, rendering & FX, world/AI/UI, scripting/plugins/WASM, multiplayer & co-dev, and Hub/SDK/Starter Kits), and see [docs/ci/github-actions-ci.yml](docs/ci/github-actions-ci.yml) for the ready-to-enable GitHub Actions CI workflow.
+
+See [ROADMAP.md](ROADMAP.md) for Milestones 1 through 7 (**all complete**).
 
 ## Coordinate System
 

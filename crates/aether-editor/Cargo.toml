@@ -23,6 +23,8 @@ aether-wasm.workspace = true
 aether-plugin.workspace = true
 aether-export.workspace = true
 aether-net.workspace = true
+aether-sdk.workspace = true
+aether-templates.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 egui = { workspace = true, features = ["default_fonts"] }

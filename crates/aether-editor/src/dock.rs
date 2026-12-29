@@ -25,11 +25,12 @@ pub enum EditorTab {
     Export,
     Plugins,
     Multiplayer,
+    Extensions,
 }
 
 impl EditorTab {
     #[cfg(test)]
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Viewport,
         Self::Outliner,
         Self::Inspector,
@@ -50,6 +51,7 @@ impl EditorTab {
         Self::Export,
         Self::Plugins,
         Self::Multiplayer,
+        Self::Extensions,
     ];
 
     pub fn title(self) -> &'static str {
@@ -74,6 +76,7 @@ impl EditorTab {
             Self::Export => "Export & Pak",
             Self::Plugins => "Plugins & WASM",
             Self::Multiplayer => "Net & Co-Dev",
+            Self::Extensions => "Extensions & Kits",
         }
     }
 
@@ -100,6 +103,7 @@ impl EditorTab {
             "export" | "pak" | "package" => Some(Self::Export),
             "plugins" | "plugin" | "wasm" | "dylib" => Some(Self::Plugins),
             "net" | "multiplayer" | "codev" | "coop" => Some(Self::Multiplayer),
+            "extensions" | "sdk" | "templates" | "kits" => Some(Self::Extensions),
             _ => None,
         }
     }
@@ -192,6 +196,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ]
                 } else {
                     vec![
@@ -205,6 +210,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ]
                 };
                 let [_top, _bottom] = tree.split_below(center, 0.66, bottom_tabs);
@@ -239,6 +245,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ],
                 );
                 let [_shader, _vp] = tree.split_right(top_row, 0.56, vec![EditorTab::Viewport]);
@@ -271,6 +278,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ],
                 );
                 let [_fx, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
@@ -303,6 +311,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ],
                 );
                 let [_terrain, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
@@ -337,6 +346,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ],
                 );
                 let [_lab, _vp] = tree.split_right(top_row, 0.50, vec![EditorTab::Viewport]);
@@ -368,6 +378,7 @@ impl LayoutPreset {
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ],
                 );
                 let [_build_tabs, _vp] = tree.split_right(top_row, 0.58, vec![EditorTab::Viewport]);
@@ -402,6 +413,7 @@ impl LayoutPreset {
                         EditorTab::AudioMixer,
                         EditorTab::Export,
                         EditorTab::Plugins,
+                        EditorTab::Extensions,
                     ],
                 );
                 let [_net, _vp] = tree.split_right(top_row, 0.56, vec![EditorTab::Viewport]);
@@ -438,6 +450,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ],
                 );
                 state
@@ -473,6 +486,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ],
                 );
                 state
@@ -508,6 +522,7 @@ impl LayoutPreset {
                         EditorTab::Export,
                         EditorTab::Plugins,
                         EditorTab::Multiplayer,
+                        EditorTab::Extensions,
                     ],
                 );
                 state
@@ -536,8 +551,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn every_layout_preset_contains_all_twenty_tabs_exactly_once() {
-        assert_eq!(EditorTab::ALL.len(), 20);
+    fn every_layout_preset_contains_all_twenty_one_tabs_exactly_once() {
+        assert_eq!(EditorTab::ALL.len(), 21);
         assert_eq!(LayoutPreset::ALL.len(), 11);
         for preset in LayoutPreset::ALL {
             let state = preset.build();
@@ -578,6 +593,7 @@ mod tests {
             EditorTab::Export,
             EditorTab::Plugins,
             EditorTab::Multiplayer,
+            EditorTab::Extensions,
         ] {
             assert!(focus_tab(&mut state, tab));
             let found = state.iter_all_tabs().find(|(_, &t)| t == tab);
@@ -622,6 +638,10 @@ mod tests {
         assert_eq!(EditorTab::from_cli_name("multiplayer"), Some(EditorTab::Multiplayer));
         assert_eq!(EditorTab::from_cli_name("codev"), Some(EditorTab::Multiplayer));
         assert_eq!(EditorTab::from_cli_name("coop"), Some(EditorTab::Multiplayer));
+        assert_eq!(EditorTab::from_cli_name("extensions"), Some(EditorTab::Extensions));
+        assert_eq!(EditorTab::from_cli_name("sdk"), Some(EditorTab::Extensions));
+        assert_eq!(EditorTab::from_cli_name("templates"), Some(EditorTab::Extensions));
+        assert_eq!(EditorTab::from_cli_name("kits"), Some(EditorTab::Extensions));
         assert_eq!(EditorTab::from_cli_name("unknown-panel"), None);
     }
 }

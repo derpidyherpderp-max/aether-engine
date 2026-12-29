@@ -1,0 +1,165 @@
+# Aether Engine v1.0 — GitHub Actions CI & Visual Regression Workflow
+# To enable on GitHub, copy this file to: .github/workflows/ci.yml
+
+name: Aether Engine CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Clippy & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux graphics & audio build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libasound2-dev libudev-dev \
+            libvulkan-dev mesa-vulkan-drivers pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting & Clippy warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full workspace test suite
+        run: cargo test --workspace
+
+      - name: Validate docs JS & CI script syntax
+        if: runner.os == 'Linux'
+        run: |
+          node --check docs/assets/docs.js
+          bash -n scripts/visual_regression.sh
+
+  visual-regression:
+    name: Visual Regression (Mesa Lavapipe)
+    runs-on: ubuntu-latest
+    needs: [lint-and-test]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Mesa Lavapipe (software Vulkan) & runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libasound2-dev libudev-dev \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify software Vulkan ICD availability
+        run: |
+          echo "Available Vulkan ICD manifests:"
+          ls -la /usr/share/vulkan/icd.d/ || true
+          vulkaninfo --summary 2>/dev/null | head -n 40 || true
+
+      - name: Run headless visual regression suite
+        env:
+          WGPU_BACKEND: vulkan
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          chmod +x scripts/visual_regression.sh
+          ./scripts/visual_regression.sh \
+            --skip-checks \
+            --out-dir target/visual-regression
+
+      - name: Upload visual regression report & screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-regression-artifacts
+          path: |
+            target/visual-regression/visual_regression_report.ron
+            target/visual-regression/*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+  build-release:
+    name: Build Release Binaries (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    needs: [lint-and-test]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x64
+            plugin_file: target/release/libaether_demo_plugin.so
+          - os: macos-latest
+            target_label: macos-arm64
+            plugin_file: target/release/libaether_demo_plugin.dylib
+          - os: windows-latest
+            target_label: windows-x64
+            plugin_file: target/release/aether_demo_plugin.dll
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux graphics & audio build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libasound2-dev libudev-dev \
+            libvulkan-dev mesa-vulkan-drivers pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Hub, Editor, Runtime & Sample Gameplay Plugin
+        run: |
+          cargo build --release -p aether-hub -p aether-editor -p aether-runtime -p aether-demo-plugin
+
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-engine-${{ matrix.target_label }}
+          path: |
+            target/release/aether-hub*
+            target/release/aether-editor*
+            target/release/aether-runtime*
+            ${{ matrix.plugin_file }}
+            examples/showcase/assets/
+          retention-days: 30

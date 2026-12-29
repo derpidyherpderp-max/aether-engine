@@ -78,10 +78,10 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                             });
                     });
 
-                    // 2. Test the 3 Built-In Demos
-                    section_card(ui, "2. Test the 3 Built-In Demos", theme::ACCENT_GREEN, |ui| {
+                    // 2. Test the 3 Built-In Demos & 4 Genre Starter Kits
+                    section_card(ui, "2. Test the 3 Built-In Demos & 4 Genre Starter Kits", theme::ACCENT_GREEN, |ui| {
                         ui.label(
-                            RichText::new("Switch scenes with one click to inspect open-world streaming, AAA PBR rendering, or 2D tilemaps:")
+                            RichText::new("Switch scenes with one click to inspect open-world streaming, AAA PBR rendering, 2D tilemaps, or launch any of the 4 Genre Starter Kits (FPS Arena, Third-Person Action, 2D Platformer, Top-Down RPG):")
                                 .size(10.5)
                                 .color(theme::TEXT_MUTED),
                         );
@@ -95,6 +95,9 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                             }
                             if accent_btn(ui, "Load 2D Tilemap", theme::ACCENT_TEAL).clicked() {
                                 app.load_demo_2d();
+                            }
+                            if accent_btn(ui, "Extensions & Kits", theme::ACCENT_GOLD).clicked() {
+                                focus_tab(&mut app.dock_state, EditorTab::Extensions);
                             }
                         });
                     });
@@ -187,6 +190,7 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                                     ("Profiler", EditorTab::Profiler),
                                     ("Export & Pak", EditorTab::Export),
                                     ("Plugins & WASM", EditorTab::Plugins),
+                                    ("Extensions & Kits", EditorTab::Extensions),
                                 ] {
                                     if ui.button(RichText::new(label).size(10.5)).clicked() {
                                         focus_tab(&mut app.dock_state, tab);

@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Aether Engine v1.0 — Documentation Portal</title>
+  <meta name="description" content="Offline-friendly documentation portal for Aether Engine v1.0 — unified 3D+2D pure-Rust game engine combining Godot, Unity, and Unreal pillars across 25 crates, 21 Studio tabs, 11 layouts, and 22 naga-validated WGSL shaders.">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <!-- Top Bar -->
+  <header class="topbar">
+    <button type="button" class="menu-toggle" id="menu-toggle" aria-label="Toggle navigation sidebar" aria-controls="sidebar" aria-expanded="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <line x1="4" y1="6" x2="20" y2="6"></line>
+        <line x1="4" y1="12" x2="20" y2="12"></line>
+        <line x1="4" y1="18" x2="20" y2="18"></line>
+      </svg>
+    </button>
+
+    <a href="#overview" class="topbar-brand">
+      <span class="brand-mark">Æ</span>
+      <span class="brand-meta">
+        <span class="brand-title">Aether Engine</span>
+        <span class="brand-sub">v1.0 Documentation</span>
+      </span>
+    </a>
+
+    <div class="search-wrap" role="search">
+      <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8"></circle>
+        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+      </svg>
+      <input type="search" id="doc-search" placeholder="Search crates, CLI flags, shaders, guides..." autocomplete="off" aria-label="Search documentation">
+      <span class="search-kbd">Ctrl+K</span>
+      <button type="button" class="search-clear" id="search-clear" aria-label="Clear search">&times;</button>
+    </div>
+
+    <div class="topbar-right">
+      <span class="search-status" id="search-status" aria-live="polite"></span>
+      <span class="badge badge-cyan">v1.0.0</span>
+      <span class="badge badge-green">Pure Rust</span>
+    </div>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <!-- Fixed Left Sidebar -->
+  <aside class="sidebar" id="sidebar" aria-label="Documentation Navigation">
+    <div class="sidebar-group">
+      <div class="sidebar-heading">Portal</div>
+      <ul class="sidebar-nav">
+        <li><a href="#overview"><span>Overview</span><span class="nav-tag">v1.0</span></a></li>
+        <li><a href="#guides"><span>Deep-Dive Guides</span><span class="nav-tag">6</span></a></li>
+        <li><a href="#pillars"><span>Architecture Pillars</span><span class="nav-tag">3</span></a></li>
+        <li><a href="#crates"><span>Workspace Crates</span><span class="nav-tag">25</span></a></li>
+        <li><a href="#milestones"><span>Milestones M1–M7</span><span class="nav-tag">7</span></a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-group">
+      <div class="sidebar-heading">Quick Reference</div>
+      <ul class="sidebar-nav">
+        <li><a href="#quickstart"><span>Cross-Platform Quickstart</span><span class="nav-tag">OS</span></a></li>
+        <li><a href="#cli"><span>CLI Reference</span><span class="nav-tag">3</span></a></li>
+        <li><a href="#shortcuts"><span>Studio Shortcuts</span><span class="nav-tag">F1</span></a></li>
+        <li><a href="#shaders"><span>WGSL Shader Roster</span><span class="nav-tag">22</span></a></li>
+        <li><a href="#ci"><span>Visual Regression &amp; CI</span><span class="nav-tag">CI</span></a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-group">
+      <div class="sidebar-heading">Markdown Guides</div>
+      <ul class="sidebar-nav">
+        <li><a href="guides/getting-started.md"><span>Getting Started</span><span class="nav-tag">.md</span></a></li>
+        <li><a href="guides/rendering-and-fx.md"><span>Rendering &amp; FX</span><span class="nav-tag">.md</span></a></li>
+        <li><a href="guides/world-ai-ui.md"><span>World, AI &amp; UI</span><span class="nav-tag">.md</span></a></li>
+        <li><a href="guides/scripting-plugins-wasm.md"><span>Scripting &amp; WASM</span><span class="nav-tag">.md</span></a></li>
+        <li><a href="guides/multiplayer-codev.md"><span>Multiplayer &amp; Co-Dev</span><span class="nav-tag">.md</span></a></li>
+        <li><a href="guides/ecosystem-hub-sdk.md"><span>Ecosystem, Hub &amp; SDK</span><span class="nav-tag">.md</span></a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-group">
+      <div class="sidebar-heading">CI &amp; Automation</div>
+      <ul class="sidebar-nav">
+        <li><a href="ci/github-actions-ci.yml"><span>GitHub Actions Workflow</span><span class="nav-tag">.yml</span></a></li>
+        <li><a href="../scripts/visual_regression.sh"><span>visual_regression.sh</span><span class="nav-tag">.sh</span></a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-footer">
+      <strong>Coordinate System</strong><br>
+      Right-handed Y-up (<code>+X</code> right, <code>+Y</code> up, <code>-Z</code> forward), matching <code>glam</code>, Godot, and glTF 2.0.<br><br>
+      <strong>Offline Ready:</strong> Zero CDN fonts, trackers, or external JS libraries.
+    </div>
+  </aside>
+
+  <!-- Main Content -->
+  <main class="layout-main">
+    <div class="content-container">
+      <div class="empty-search-banner" id="empty-search" role="alert">
+        <strong>No matching documentation sections.</strong> Try clearing your search (<kbd>Esc</kbd>) or searching for a crate name (e.g. <code>aether-net</code>), CLI flag (e.g. <code>--render-path</code>), or shortcut (e.g. <code>F1</code>).
+      </div>
+
+      <!-- Hero Overview -->
+      <section class="hero" id="overview" data-searchable data-keywords="aether engine v1.0 overview godot unity unreal rust 25 crates 21 studio tabs 11 layouts 22 wgsl shaders">
+        <div class="hero-eyebrow">
+          <span class="badge badge-cyan">Aether Engine v1.0</span>
+          <span class="badge badge-violet">Godot + Unity + Unreal</span>
+          <span class="badge badge-green">wgpu 30 · Rust 2021</span>
+          <span class="badge badge-amber">MIT OR Apache-2.0</span>
+        </div>
+        <h1>Unified 3D + 2D Pure-Rust Game Engine &amp; AAA Studio</h1>
+        <p class="hero-lead">
+          <strong>Aether Engine v1.0</strong> fuses Godot’s hierarchical scene ergonomics, Unity’s data-oriented ECS &amp; prefab tooling, and Unreal’s AAA rendering, Blueprints, World Partition, and live multiplayer co-development into one modular Rust workspace spanning <strong>25 crates</strong>, <strong>21 Studio tabs</strong>, <strong>11 layouts</strong>, and <strong>22 <code>naga</code>-validated WGSL shaders</strong>.
+        </p>
+        <div class="hero-actions">
+          <a href="guides/getting-started.md" class="btn btn-primary">Read Getting Started &rarr;</a>
+          <a href="#crates" class="btn">Explore 25 Crates</a>
+          <a href="#cli" class="btn">CLI Reference</a>
+          <a href="#shortcuts" class="btn">Studio Shortcuts</a>
+        </div>
+
+        <div class="stats-row">
+          <div class="stat-tile">
+            <div class="stat-value text-cyan">25</div>
+            <div class="stat-label">Workspace Crates</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-value text-violet">21</div>
+            <div class="stat-label">Studio Tabs</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-value text-green">11</div>
+            <div class="stat-label">Workspace Layouts</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-value text-amber">22</div>
+            <div class="stat-label">naga-Validated Shaders</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-value text-teal">4</div>
+            <div class="stat-label">Genre Starter Kits</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6 Guides Grid -->
+      <section class="doc-section" id="guides" data-searchable data-keywords="guides documentation markdown getting started rendering fx world ai ui scripting plugins wasm multiplayer codev ecosystem hub sdk">
+        <div class="section-header">
+          <h2><span class="section-bar"></span>Deep-Dive Guides</h2>
+          <p class="section-subtitle">6 offline-readable Markdown guides grounded directly in workspace crates &amp; CLI flags</p>
+        </div>
+
+        <div class="card-grid">
+          <a class="card" href="guides/getting-started.md">
+            <div class="card-top">
+              <span class="badge badge-cyan">Guide 01</span>
+              <span class="badge badge-muted">Setup &amp; PIE</span>
+            </div>
+            <h3>Getting Started</h3>
+            <p>Install dependencies, Windows 11 prebuilt zip, Aether Hub launcher, Studio viewport controls, <code>F1</code> Quick Start Guide, Play-in-Editor snapshots, and the 4 starter kits.</p>
+            <div class="card-link-hint">docs/guides/getting-started.md &rarr;</div>
+          </a>
+
+          <a class="card" href="guides/rendering-and-fx.md">
+            <div class="card-top">
+              <span class="badge badge-violet">Guide 02</span>
+              <span class="badge badge-muted">wgpu 30</span>
+            </div>
+            <h3>Rendering &amp; Aether FX</h3>
+            <p>Clustered Forward+ &amp; Deferred PBR, transient aliasing, <code>meshopt</code> meshlets, Hi-Z culling, CSM/IBL/SSAO/SSGI/SDFGI/Volumetric Fog/ACES, <code>PostProcessVolume</code>, <code>VirtualCameraBrain</code>, Shader Graph, particles, 2D Light2D, and GPU flamegraph profiling.</p>
+            <div class="card-link-hint">docs/guides/rendering-and-fx.md &rarr;</div>
+          </a>
+
+          <a class="card" href="guides/world-ai-ui.md">
+            <div class="card-top">
+              <span class="badge badge-green">Guide 03</span>
+              <span class="badge badge-muted">M4 Systems</span>
+            </div>
+            <h3>World Building, AI &amp; UI</h3>
+            <p>Heightmap/splatmap terrain, Surface Nets voxel caves, Catmull-Rom splines, GPU foliage, async World Partition, Recast-style NavMesh + <code>CrowdManager</code>, Behavior Trees &amp; FSM, Retained UI Framework, and Action <code>InputMap</code>.</p>
+            <div class="card-link-hint">docs/guides/world-ai-ui.md &rarr;</div>
+          </a>
+
+          <a class="card" href="guides/scripting-plugins-wasm.md">
+            <div class="card-top">
+              <span class="badge badge-amber">Guide 04</span>
+              <span class="badge badge-muted">4 Tiers</span>
+            </div>
+            <h3>Scripting, Native Plugins &amp; WASM</h3>
+            <p>Aether Blueprints visual node compiler &amp; VM, Rhai hot-reload scripting, native Rust <code>dylib</code> ABI with <code>export_aether_plugin!</code>, and <code>wasmtime 52</code> sandbox with all 16 <code>"aether"</code> host imports &amp; fuel guard.</p>
+            <div class="card-link-hint">docs/guides/scripting-plugins-wasm.md &rarr;</div>
+          </a>
+
+          <a class="card" href="guides/multiplayer-codev.md">
+            <div class="card-top">
+              <span class="badge badge-teal">Guide 05</span>
+              <span class="badge badge-muted">ANET v1</span>
+            </div>
+            <h3>Multiplayer &amp; Co-Dev</h3>
+            <p><code>aether-net</code> framing, LZ4 + CRC32, 32-bit ACK bitmask + Karn RTT + RTO, delta replication &amp; spatial interest culling, <code>SnapshotBuffer</code>, RPC authority, prediction/reconciliation, 120-frame lag comp, Multi-Client PIE, and Lamport LWW co-editing.</p>
+            <div class="card-link-hint">docs/guides/multiplayer-codev.md &rarr;</div>
+          </a>
+
+          <a class="card" href="guides/ecosystem-hub-sdk.md">
+            <div class="card-top">
+              <span class="badge badge-cyan">Guide 06</span>
+              <span class="badge badge-muted">M7 Shipping</span>
+            </div>
+            <h3>Ecosystem, Hub &amp; SDK</h3>
+            <p><code>EditorTabExtension</code> / <code>ViewportGizmoExtension</code> / <code>AssetImporterExtension</code>, Aether Hub, 4 Genre Starter Kits, <code>.aetherpak</code> VFS bundles, 5-target export pipeline, and automated Visual Regression CI.</p>
+            <div class="card-link-hint">docs/guides/ecosystem-hub-sdk.md &rarr;</div>
+          </a>
+        </div>
+      </section>
+
+      <!-- Architecture Pillars -->
+      <section class="doc-section" id="pillars" data-searchable data-keywords="architecture godot unity unreal scene tree signalbus ecs hecs petgraph rayon blueprint deferred pbr">
+        <div class="section-header">
+          <h2><span class="section-bar violet"></span>Architecture Pillars</h2>
+          <p class="section-subtitle">Best-of-breed design principles unified inside one pure-Rust workspace</p>
+        </div>
+
+        <div class="card-grid-3">
+          <div class="card">
+            <div class="card-top"><span class="badge badge-cyan">Godot-Inspired</span></div>
+            <h3>Expressive Scene &amp; UI Workflow</h3>
+            <p>Hierarchical Scene Tree over ECS entities, typed + dynamic <code>SignalBus</code>, git-diffable <code>.aether.ron</code> scenes, dedicated 2D + 3D pipelines, anchor/flex Retained UI Framework, and hot-reloadable Rhai scripts.</p>
+          </div>
+          <div class="card">
+            <div class="card-top"><span class="badge badge-green">Unity-Inspired</span></div>
+            <h3>Data-Oriented ECS &amp; Tooling</h3>
+            <p><code>hecs</code> archetype ECS with parallel DAG scheduling (<code>petgraph</code> + <code>rayon</code>), Action-based <code>InputMap</code> rebinding, Prefabs &amp; Variant diffs, reflection-driven Inspector, <code>.meta</code> GUID Asset Database, and deterministic <code>FixedUpdate</code>/<code>Update</code>/<code>LateUpdate</code> stages.</p>
+          </div>
+          <div class="card">
+            <div class="card-top"><span class="badge badge-violet">Unreal-Inspired</span></div>
+            <h3>AAA Rendering &amp; Collaboration</h3>
+            <p>Blueprints VM, Shader Graph, Sequencer timeline, Aether FX compute particles, Heightmap/Voxel Terrain, World Partition, NavMesh + BT/FSM, Deferred PBR + meshlets + GI, <code>.aetherpak</code> export, WASM/dylib plugins, and live Co-Dev editing.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 25-Crate Workspace Reference -->
+      <section class="doc-section" id="crates" data-searchable data-keywords="workspace crates cargo.toml aether-core aether-scene aether-assets aether-audio aether-scripting aether-physics aether-render aether-material aether-animation aether-meshlet aether-fx aether-terrain aether-ai aether-ui aether-pak aether-plugin aether-wasm aether-export aether-net aether-sdk aether-templates aether-hub aether-editor aether-runtime aether-demo-plugin">
+        <div class="section-header">
+          <h2><span class="section-bar green"></span>Full 25-Crate Workspace Reference</h2>
+          <p class="section-subtitle">Exact workspace members verified against root <code>Cargo.toml</code></p>
+        </div>
+
+        <div class="filter-bar" role="tablist" aria-label="Filter crates by subsystem">
+          <button type="button" class="filter-pill active" data-crate-filter="all">All (25)</button>
+          <button type="button" class="filter-pill" data-crate-filter="core">Core &amp; Data (5)</button>
+          <button type="button" class="filter-pill" data-crate-filter="render">Rendering &amp; FX (5)</button>
+          <button type="button" class="filter-pill" data-crate-filter="world">World, AI &amp; UI (4)</button>
+          <button type="button" class="filter-pill" data-crate-filter="scripting">Scripting &amp; Plugins (4)</button>
+          <button type="button" class="filter-pill" data-crate-filter="net">Networking (1)</button>
+          <button type="button" class="filter-pill" data-crate-filter="ecosystem">Ecosystem &amp; Apps (6)</button>
+        </div>
+
+        <div class="table-wrap">
+          <table id="crates-table">
+            <thead>
+              <tr>
+                <th class="col-num">#</th>
+                <th>Member Path / Crate</th>
+                <th>Category</th>
+                <th>Primary Responsibilities</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr data-category="core">
+                <td class="col-num">01</td>
+                <td><code>crates/aether-core</code></td>
+                <td><span class="badge badge-cyan">Core</span></td>
+                <td><code>hecs</code> ECS integration, parallel DAG <code>Schedule</code>, <code>SignalBus</code>, <code>Reflect</code>, <code>EngineTime</code>, <code>InputState</code>, Action-based <code>InputMap</code> (<code>.input.ron</code>), <code>FrameProfiler</code> (120-frame CPU+GPU ring), <code>ConsoleLogBuffer</code>.</td>
+              </tr>
+              <tr data-category="core">
+                <td class="col-num">02</td>
+                <td><code>crates/aether-scene</code></td>
+                <td><span class="badge badge-cyan">Core</span></td>
+                <td>Hierarchical <code>Scene</code> tree, 3D/2D/<code>Tilemap2D</code>/<code>Light2D</code>/<code>SkinnedMesh</code>/<code>PostProcessVolume</code>/<code>VirtualCamera</code>/M3–M6 components, <code>VirtualCameraBrain</code>, <code>.aether.ron</code> &amp; <code>.prefab.ron</code>, Prefab Variant diffs, Undo/Redo, PIE <code>SceneSnapshot</code>.</td>
+              </tr>
+              <tr data-category="core">
+                <td class="col-num">03</td>
+                <td><code>crates/aether-assets</code></td>
+                <td><span class="badge badge-cyan">Core</span></td>
+                <td>GUID <code>.meta</code> <code>AssetServer</code> with <code>.aetherpak</code> VFS mounting (loose-file override), glTF 2.0/GLB rigged &amp; unskinned + OBJ + texture loaders, procedural meshes, <code>AssetKind</code> classification (incl. <code>NetConfig</code>), <code>notify</code> hot-reload.</td>
+              </tr>
+              <tr data-category="core">
+                <td class="col-num">04</td>
+                <td><code>crates/aether-audio</code></td>
+                <td><span class="badge badge-cyan">Core</span></td>
+                <td><code>kira</code> spatial 3D/2D audio engine with <code>Master</code>/<code>Sfx</code>/<code>Music</code>/<code>Ui</code> buses (dB faders, mute/solo, VU meters, test tones) and graceful headless fallback.</td>
+              </tr>
+              <tr data-category="core">
+                <td class="col-num">05</td>
+                <td><code>crates/aether-physics</code></td>
+                <td><span class="badge badge-cyan">Core</span></td>
+                <td>Unified <code>rapier3d</code> + <code>rapier2d</code> fixed-step simulation, bidirectional transform sync, collision signals, and raycasting.</td>
+              </tr>
+              <tr data-category="render">
+                <td class="col-num">06</td>
+                <td><code>crates/aether-render</code></td>
+                <td><span class="badge badge-violet">Render</span></td>
+                <td><code>wgpu 30</code> Clustered Forward+ &amp; Deferred PBR Frame Render Graph, 22 <code>naga</code>-validated WGSL shaders, transient aliasing, 64 clustered lights, Hi-Z/GPU culling, meshlets, GI, fog, bloom, ACES, 2D sprites/tilemaps/<code>Light2D</code>, picking, <code>GpuTimestampProfiler</code>, PNG capture.</td>
+              </tr>
+              <tr data-category="render">
+                <td class="col-num">07</td>
+                <td><code>crates/aether-material</code></td>
+                <td><span class="badge badge-violet">Render</span></td>
+                <td>Node-based PBR Material / Shader Graph AST (34 node kinds, 3 presets) compiling via <code>compile_material_graph</code> into <code>naga</code>-validated WGSL spliced into <code>pbr.wgsl</code>.</td>
+              </tr>
+              <tr data-category="render">
+                <td class="col-num">08</td>
+                <td><code>crates/aether-animation</code></td>
+                <td><span class="badge badge-violet">Render</span></td>
+                <td>Skeletal rigs (<code>Skeleton</code>, <code>JointPose</code>), keyframe <code>AnimationClip</code>, 1D/2D blend trees, <code>AnimStateMachine</code>, and <code>SequenceAsset</code>/<code>SequencePlayer</code> timeline.</td>
+              </tr>
+              <tr data-category="render">
+                <td class="col-num">09</td>
+                <td><code>crates/aether-meshlet</code></td>
+                <td><span class="badge badge-violet">Render</span></td>
+                <td><code>meshopt</code> virtualized meshlet cluster DAG builder (64 verts / 124 tris), multi-LOD simplification, Gribb-Hartmann frustum &amp; normal-cone culling, pastel <code>cluster_debug_color</code>.</td>
+              </tr>
+              <tr data-category="render">
+                <td class="col-num">10</td>
+                <td><code>crates/aether-fx</code></td>
+                <td><span class="badge badge-violet">Render</span></td>
+                <td>Aether FX GPU compute particle system (5 shapes, 12 modules, 3 presets, up to 4096 particles/emitter), <code>.fx.ron</code> serialization, and CPU reference simulator.</td>
+              </tr>
+              <tr data-category="world">
+                <td class="col-num">11</td>
+                <td><code>crates/aether-terrain</code></td>
+                <td><span class="badge badge-green">World</span></td>
+                <td>Heightmap &amp; 4-layer splatmap sculpting (<code>.terrain.ron</code>), Surface Nets voxel caves &amp; CSG brushes, Catmull-Rom splines, 64B GPU-instanced foliage (5 species), and async <code>rayon</code> + <code>crossbeam</code> World Partition streaming.</td>
+              </tr>
+              <tr data-category="world">
+                <td class="col-num">12</td>
+                <td><code>crates/aether-ai</code></td>
+                <td><span class="badge badge-green">AI</span></td>
+                <td>Recast-style NavMesh baker (<code>.navmesh.ron</code>, A* + funnel pathfinding), pairwise-avoidance <code>CrowdManager</code>, visual Behavior Trees (<code>.bt.ron</code> + Blackboard), and FSMs (<code>.fsm.ron</code>).</td>
+              </tr>
+              <tr data-category="world">
+                <td class="col-num">13</td>
+                <td><code>crates/aether-ui</code></td>
+                <td><span class="badge badge-green">UI</span></td>
+                <td>Pure-Rust Retained UI Framework (<code>.ui.ron</code>): Godot anchors + nested flex layout, pointer events, embedded 8×8 ASCII bitmap font atlas, and 80B <code>GpuUiQuad</code> draw lists.</td>
+              </tr>
+              <tr data-category="world">
+                <td class="col-num">14</td>
+                <td><code>crates/aether-pak</code></td>
+                <td><span class="badge badge-green">VFS</span></td>
+                <td>Deterministic compressed <code>.aetherpak</code> bundles (<code>AETHPAK\0</code> 40B LE header, Store/LZ4/Deflate with auto-store fallback, TOC + payload CRC32 integrity, <code>.meta</code> GUID preservation).</td>
+              </tr>
+              <tr data-category="scripting">
+                <td class="col-num">15</td>
+                <td><code>crates/aether-scripting</code></td>
+                <td><span class="badge badge-amber">Script</span></td>
+                <td>Aether Blueprints (typed graph AST, bytecode compiler, loop-guarded VM), Rhai 1.28 hot-reload runtime, shared <code>ScriptHost</code> trait, and <code>NativeScript</code> trait.</td>
+              </tr>
+              <tr data-category="scripting">
+                <td class="col-num">16</td>
+                <td><code>crates/aether-plugin</code></td>
+                <td><span class="badge badge-amber">Plugin</span></td>
+                <td>Stable <code>#[repr(C)]</code> FFI ABI, safe <code>AetherGameplayPlugin</code> SDK, panic-safe <code>export_aether_plugin!</code> macro, and copy-on-load stateful hot-reload <code>PluginHost</code> (<code>libloading</code>).</td>
+              </tr>
+              <tr data-category="scripting">
+                <td class="col-num">17</td>
+                <td><code>crates/aether-wasm</code></td>
+                <td><span class="badge badge-amber">WASM</span></td>
+                <td>Hardened <code>wasmtime 52</code> sandbox for <code>.wasm</code>/<code>.wat</code> scripts with fuel budget (500k), 16 MiB memory cap, 16 <code>"aether"</code> host imports, bounds-checked guest strings, and live telemetry.</td>
+              </tr>
+              <tr data-category="scripting">
+                <td class="col-num">18</td>
+                <td><code>examples/gameplay-plugin</code><br><small style="color: var(--text-dim);">pkg: <code>aether-demo-plugin</code></small></td>
+                <td><span class="badge badge-amber">Sample</span></td>
+                <td>Sample hot-reloadable native Rust <code>cdylib</code> gameplay plugin with magic-header binary state serialization preserved across live reloads.</td>
+              </tr>
+              <tr data-category="net">
+                <td class="col-num">19</td>
+                <td><code>crates/aether-net</code></td>
+                <td><span class="badge badge-teal">Netcode</span></td>
+                <td><code>ANET</code> v1 UDP framing (LZ4 + CRC32, 32-bit ACK bitmask, Karn RTT, RTO), WAN emulation, delta <code>ReplicationServer</code> + interest culling, <code>SnapshotBuffer</code>, <code>RpcRouter</code>, prediction/reconciliation, 120-frame <code>LagCompensator</code>, <code>CoDevSession</code> (Lamport LWW, 900B chunks), and <code>MultiPieSession</code>.</td>
+              </tr>
+              <tr data-category="ecosystem">
+                <td class="col-num">20</td>
+                <td><code>crates/aether-export</code></td>
+                <td><span class="badge badge-cyan">Export</span></td>
+                <td>5-target exporter (<code>LinuxX64</code>, <code>WindowsX64</code>, <code>MacOsArm64</code>, <code>MacOsX64</code>, <code>WebAssemblyWebGpu</code>), <code>.export.ron</code> presets, <code>probe_target_toolchain</code>, verified <code>game.aetherpak</code>, macOS <code>.app</code> &amp; WebGPU launcher templates.</td>
+              </tr>
+              <tr data-category="ecosystem">
+                <td class="col-num">21</td>
+                <td><code>crates/aether-sdk</code></td>
+                <td><span class="badge badge-cyan">SDK</span></td>
+                <td>Editor Extension SDK providing <code>EditorTabExtension</code>, <code>ViewportGizmoExtension</code>, and <code>AssetImporterExtension</code> traits for custom Studio tooling.</td>
+              </tr>
+              <tr data-category="ecosystem">
+                <td class="col-num">22</td>
+                <td><code>crates/aether-templates</code></td>
+                <td><span class="badge badge-cyan">Templates</span></td>
+                <td>4 Genre Starter Kits (FPS, Third-Person Action, 2D Platformer, Top-Down RPG) and project manifest scaffolding.</td>
+              </tr>
+              <tr data-category="ecosystem">
+                <td class="col-num">23</td>
+                <td><code>crates/aether-hub</code></td>
+                <td><span class="badge badge-cyan">App</span></td>
+                <td>Aether Hub standalone GUI project launcher, engine version/install manager, and starter-kit creator.</td>
+              </tr>
+              <tr data-category="ecosystem">
+                <td class="col-num">24</td>
+                <td><code>crates/aether-editor</code></td>
+                <td><span class="badge badge-cyan">App</span></td>
+                <td>Dockable AAA Aether Studio (<code>winit</code> + <code>egui 0.38</code> + <code>egui_dock 0.23</code>): 20 core tabs (+ M7 Extensions tab = <strong>21 tabs</strong>), <strong>11 workspace layouts</strong>, GPU gizmos, <code>F1</code> Quick Start Guide, Flamegraph Profiler, Net &amp; Co-Dev Lab.</td>
+              </tr>
+              <tr data-category="ecosystem">
+                <td class="col-num">25</td>
+                <td><code>crates/aether-runtime</code></td>
+                <td><span class="badge badge-cyan">App</span></td>
+                <td>Standalone zero-editor game runner supporting loose assets or <code>--pak</code> bundles, <code>--plugin</code> dylibs, <code>--export</code> CLI, <code>--net-server</code>/<code>--net-client</code>/<code>--net-multi-pie</code>, headless PNG captures, and <code>--visual-regression</code> CI.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Milestones M1-M7 Matrix -->
+      <section class="doc-section" id="milestones" data-searchable data-keywords="milestones m1 m2 m3 m4 m5 m6 m7 roadmap complete feature matrix">
+        <div class="section-header">
+          <h2><span class="section-bar amber"></span>Milestones M1–M7 Feature Matrix</h2>
+          <p class="section-subtitle">Complete architectural progression from vertical slice to v1.0 ecosystem</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Milestone</th>
+                <th>Theme</th>
+                <th>Headline Deliverables</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="badge badge-cyan">M1</span></td>
+                <td><strong>Core Foundation &amp; Vertical Slice</strong></td>
+                <td>ECS + parallel DAG scheduler + <code>SignalBus</code> + reflection; Hierarchical Scene Tree + <code>.aether.ron</code> + Undo/Redo + PIE snapshots; <code>.meta</code> GUID Asset Server; <code>wgpu 30</code> PBR + 2D Sprite + GPU picking; Rapier 3D/2D; Blueprints VM + Rhai; Spatial audio; Dockable Studio &amp; Runtime.</td>
+                <td><span class="badge badge-green">Complete</span></td>
+              </tr>
+              <tr>
+                <td><span class="badge badge-cyan">M2</span></td>
+                <td><strong>Shader Graph, Lighting, Anim &amp; 2D</strong></td>
+                <td>34-node PBR Material / Shader Graph (<code>naga</code>-validated WGSL); 3-cascade CSM + IBL cubemaps + SSAO + HDR Bloom; Skeletal rigging &amp; blend trees; Sequencer timeline; Auto-tiled <code>Tilemap2D</code> + <code>Light2D</code>; Prefab Variant diff/apply/revert; DAW Audio Mixer UI.</td>
+                <td><span class="badge badge-green">Complete</span></td>
+              </tr>
+              <tr>
+                <td><span class="badge badge-cyan">M3</span></td>
+                <td><strong>Unreal-Class AAA Rendering</strong></td>
+                <td>Clustered Forward+ &amp; Deferred PBR with transient aliasing; GPU-driven indirect draw + Hi-Z occlusion culling; <code>meshopt</code> virtualized meshlets; SSGI + SDFGI; Volumetric fog &amp; Rayleigh/Mie sky; Aether FX GPU compute particles; <code>PostProcessVolume</code> &amp; <code>VirtualCameraBrain</code>.</td>
+                <td><span class="badge badge-green">Complete</span></td>
+              </tr>
+              <tr>
+                <td><span class="badge badge-cyan">M4</span></td>
+                <td><strong>World Building, AI &amp; Retained UI</strong></td>
+                <td>Heightmap &amp; splatmap terrain, Surface Nets voxel caves, Catmull-Rom splines, 64B GPU foliage; async World Partition streaming; Recast-style NavMesh + <code>CrowdManager</code>; Behavior Trees &amp; FSM; Action <code>InputMap</code>; Retained UI Framework (anchors/flex + 8×8 font atlas).</td>
+                <td><span class="badge badge-green">Complete</span></td>
+              </tr>
+              <tr>
+                <td><span class="badge badge-cyan">M5</span></td>
+                <td><strong>Export, WASM &amp; Hot-Reload Rust</strong></td>
+                <td>5-target exporter (Linux, Windows, macOS ARM64/x64, WebAssembly/WebGPU); stateful Rust <code>dylib</code> hot-reload ABI; <code>wasmtime 52</code> WASM sandbox (16 host imports + fuel guard); compressed <code>.aetherpak</code> VFS bundles; hardware <code>TIMESTAMP_QUERY</code> GPU flamegraph profiler.</td>
+                <td><span class="badge badge-green">Complete</span></td>
+              </tr>
+              <tr>
+                <td><span class="badge badge-cyan">M6</span></td>
+                <td><strong>Multiplayer &amp; Concurrent Co-Dev</strong></td>
+                <td><code>aether-net</code> <code>ANET</code> v1 UDP (LZ4 + CRC32, ACK bitmask, Karn RTT, RTO); delta replication + spatial interest culling; <code>SnapshotBuffer</code>; authority-checked RPCs; prediction/reconciliation; 120-frame lag comp; Multi-Client PIE; live Lamport LWW co-dev + 900B chunked scene sync; <code>F1</code> Quick Start Guide.</td>
+                <td><span class="badge badge-green">Complete</span></td>
+              </tr>
+              <tr>
+                <td><span class="badge badge-violet">M7</span></td>
+                <td><strong>Ecosystem, Hub &amp; Starter Templates</strong></td>
+                <td>Editor Extension SDK (<code>EditorTabExtension</code>, <code>ViewportGizmoExtension</code>, <code>AssetImporterExtension</code>); Aether Hub launcher &amp; version manager; 4 Genre Starter Kits (FPS, Third-Person Action, 2D Platformer, Top-Down RPG); Visual Regression CI &amp; v1.0 documentation portal.</td>
+                <td><span class="badge badge-violet">v1.0</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Cross-Platform Quickstart -->
+      <section class="doc-section" id="quickstart" data-searchable data-keywords="quickstart install linux ubuntu debian macos apple silicon windows 11 zip prebuilt cargo run">
+        <div class="section-header">
+          <h2><span class="section-bar"></span>Cross-Platform Quickstart</h2>
+          <p class="section-subtitle">Linux, macOS, and Windows 11 (prebuilt zip or source build)</p>
+        </div>
+
+        <h3>Linux (Ubuntu / Debian)</h3>
+        <div class="code-block">
+          <div class="code-header"><span>bash</span></div>
+          <pre><code><span class="tok-cmt"># 1. Install graphics, windowing, audio, and Vulkan dependencies</span>
+<span class="tok-cmd">sudo apt-get update</span> &amp;&amp; <span class="tok-cmd">sudo apt-get install</span> <span class="tok-flag">-y</span> \
+  libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libasound2-dev libudev-dev \
+  libvulkan-dev mesa-vulkan-drivers pkg-config
+
+<span class="tok-cmt"># 2. Launch Aether Hub, Studio, or the Highland Valley standalone runtime</span>
+<span class="tok-cmd">cargo run</span> <span class="tok-flag">--release -p</span> aether-hub
+<span class="tok-cmd">cargo run</span> <span class="tok-flag">--release -p</span> aether-editor <span class="tok-flag">-- --scene</span> examples/showcase/assets/scenes/demo_world.aether.ron <span class="tok-flag">--show-guide</span>
+<span class="tok-cmd">cargo run</span> <span class="tok-flag">--release -p</span> aether-runtime <span class="tok-flag">-- --scene</span> examples/showcase/assets/scenes/demo_world.aether.ron <span class="tok-flag">--render-path</span> deferred</code></pre>
+        </div>
+
+        <h3>macOS (Apple Silicon &amp; Intel)</h3>
+        <div class="code-block">
+          <div class="code-header"><span>zsh</span></div>
+          <pre><code><span class="tok-cmt"># Ensure Xcode Command Line Tools are installed (wgpu 30 uses Metal natively)</span>
+<span class="tok-cmd">xcode-select</span> <span class="tok-flag">--install</span>
+
+<span class="tok-cmt"># Launch Studio or build all release binaries</span>
+<span class="tok-cmd">cargo run</span> <span class="tok-flag">--release -p</span> aether-editor
+<span class="tok-cmd">cargo build</span> <span class="tok-flag">--release -p</span> aether-hub <span class="tok-flag">-p</span> aether-editor <span class="tok-flag">-p</span> aether-runtime <span class="tok-flag">-p</span> aether-demo-plugin</code></pre>
+        </div>
+
+        <h3>Windows 11 (Prebuilt Zip &amp; Source Build)</h3>
+        <div class="code-block">
+          <div class="code-header"><span>powershell</span></div>
+          <pre><code><span class="tok-cmt"># Option A: Prebuilt Windows 11 zip (zero Rust toolchain required)</span>
+<span class="tok-cmd">Expand-Archive</span> <span class="tok-flag">-Path</span> .\aether-engine-windows-x64.zip <span class="tok-flag">-DestinationPath</span> C:\AetherEngine\
+C:\AetherEngine\aether-hub.exe       <span class="tok-cmt"># Project Hub &amp; Starter Kits</span>
+C:\AetherEngine\aether-editor.exe    <span class="tok-cmt"># Aether Studio (press F1 for Quick Guide)</span>
+C:\AetherEngine\aether-runtime.exe   <span class="tok-cmt"># Standalone game runner</span>
+
+<span class="tok-cmt"># Option B: Build from source (requires MSVC C++ Build Tools + Rust stable)</span>
+<span class="tok-cmd">cargo run</span> <span class="tok-flag">--release -p</span> aether-editor <span class="tok-flag">-- --scene</span> examples/showcase/assets/scenes/demo_world.aether.ron</code></pre>
+        </div>
+      </section>
+
+      <!-- CLI Reference -->
+      <section class="doc-section" id="cli" data-searchable data-keywords="cli reference aether-hub aether-editor aether-runtime --scene --focus-tab --render-path --shading-mode --pak --plugin --net-server --net-client --net-multi-pie --export --headless-frames --screenshot --visual-regression --show-navmesh --show-guide --no-ui">
+        <div class="section-header">
+          <h2><span class="section-bar green"></span>CLI Reference</h2>
+          <p class="section-subtitle">Exact flags verified against <code>crates/aether-editor/src/main.rs</code> &amp; <code>crates/aether-runtime/src/main.rs</code></p>
+        </div>
+
+        <h3><code>aether-hub</code> — Project Hub &amp; Version Manager</h3>
+        <div class="callout amber">
+          <strong>GUI Launcher:</strong> Launch with <code>cargo run --release -p aether-hub</code> (or double-click <code>aether-hub.exe</code> on Windows). Run with <code>--help</code> on your built binary to check any launcher-specific options added in your build.
+        </div>
+
+        <h3><code>aether-editor</code> — Aether Studio</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Flag</th>
+                <th>Values / Arguments</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>--scene &lt;path&gt;</code></td><td><code>.aether.ron</code></td><td>Open the specified scene file on launch.</td></tr>
+              <tr><td><code>--focus-tab &lt;tab&gt;</code></td><td><code>viewport</code>, <code>outliner</code>, <code>inspector</code>, <code>shader-graph</code>, <code>fx</code>, <code>terrain</code>, <code>ai</code>, <code>ui</code>, <code>input</code>, <code>blueprint</code>, <code>script</code>, <code>sequencer</code>, <code>tilemap</code>, <code>audio-mixer</code>, <code>content</code>, <code>console</code>, <code>profiler</code>, <code>export</code>, <code>plugins</code>, <code>net</code> (plus aliases)</td><td>Activate the given Studio tab on startup.</td></tr>
+              <tr><td><code>--render-path &lt;path&gt;</code></td><td><code>forward</code> | <code>deferred</code></td><td>Initial render graph path (also accepts <code>forward+</code>, <code>fwd+</code>).</td></tr>
+              <tr><td><code>--shading-mode &lt;mode&gt;</code></td><td><code>lit</code> | <code>wireframe</code> | <code>unlit</code> | <code>normals</code> | <code>meshlets</code> | <code>gi</code></td><td>Initial viewport shading visualization mode.</td></tr>
+              <tr><td><code>--width &lt;W&gt;</code> / <code>--height &lt;H&gt;</code></td><td>Positive integer</td><td>Window dimensions in pixels (defaults: <code>1600</code> × <code>900</code>).</td></tr>
+              <tr><td><code>--screenshot-after-frames &lt;N&gt; &lt;out.png&gt;</code></td><td>Frame count + PNG path</td><td>Capture a Studio screenshot after <code>N</code> rendered frames and exit.</td></tr>
+              <tr><td><code>--show-navmesh</code></td><td>Flag</td><td>Enable the alpha-blended NavMesh debug overlay.</td></tr>
+              <tr><td><code>--show-guide</code></td><td>Flag</td><td>Open the floating Quick Start Guide (<code>F1</code>) on launch.</td></tr>
+              <tr><td><code>--no-ui</code></td><td>Flag</td><td>Hide the in-game Retained UI HUD overlay.</td></tr>
+              <tr><td><code>-h</code>, <code>--help</code></td><td>Flag</td><td>Print CLI usage and exit.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3><code>aether-runtime</code> — Standalone Zero-Editor Runner</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Flag</th>
+                <th>Values / Arguments</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>--scene &lt;path.aether.ron&gt;</code></td><td>Scene path</td><td>Scene to load (defaults to <code>examples/showcase/assets/scenes/demo_3d.aether.ron</code>).</td></tr>
+              <tr><td><code>--assets-root &lt;path&gt;</code></td><td>Directory path</td><td>Asset root directory (auto-inferred when inside <code>assets/scenes/</code>).</td></tr>
+              <tr><td><code>--pak &lt;archive.aetherpak&gt;</code></td><td>Archive path</td><td>Mount a compressed <code>.aetherpak</code> virtual asset bundle before loading the scene.</td></tr>
+              <tr><td><code>--plugin &lt;path.so&gt;</code></td><td>Shared library (repeatable)</td><td>Load native hot-reloadable gameplay plugin(s) (<code>.so</code> / <code>.dylib</code> / <code>.dll</code>).</td></tr>
+              <tr><td><code>--net-server &lt;bind_addr&gt;</code></td><td>e.g. <code>127.0.0.1:7777</code></td><td>Start authoritative UDP replication server.</td></tr>
+              <tr><td><code>--net-client &lt;server_addr&gt;</code></td><td>e.g. <code>127.0.0.1:7777</code></td><td>Connect runtime UDP replication client to server address.</td></tr>
+              <tr><td><code>--net-multi-pie &lt;N&gt;</code></td><td><code>2..=4</code></td><td>Run embedded loopback Multi-PIE session with broadband WAN emulation.</td></tr>
+              <tr><td><code>--export &lt;target&gt;</code></td><td><code>linux</code> | <code>windows</code> | <code>macos-arm64</code> | <code>macos-x64</code> | <code>webgpu</code></td><td>Build a verified platform bundle containing <code>game.aetherpak</code>.</td></tr>
+              <tr><td><code>--export-out &lt;dir&gt;</code></td><td>Directory path</td><td>Output directory for <code>--export</code> (default: <code>target/export/&lt;target&gt;</code>).</td></tr>
+              <tr><td><code>--export-compression &lt;mode&gt;</code></td><td><code>lz4</code> | <code>deflate</code> | <code>store</code></td><td>Archive compression method for <code>--export</code> (default: <code>lz4</code>).</td></tr>
+              <tr><td><code>--export-showcase [dir]</code></td><td>Optional dir</td><td>Write canonical showcase assets (default: <code>examples/showcase/assets</code>).</td></tr>
+              <tr><td><code>--headless-frames &lt;N&gt;</code></td><td>Integer</td><td>Step <code>N</code> fixed 60 Hz frames headlessly and exit with full stats summary.</td></tr>
+              <tr><td><code>--screenshot &lt;out.png&gt;</code></td><td>PNG path</td><td>Save rendered PNG at the end of a headless run.</td></tr>
+              <tr><td><code>--visual-regression &lt;dir&gt;</code></td><td>Output dir</td><td>Run M7 automated visual regression capture suite writing <code>visual_regression_report.ron</code> and PNG screenshots.</td></tr>
+              <tr><td><code>--width &lt;W&gt;</code> / <code>--height &lt;H&gt;</code></td><td>Positive integer</td><td>Viewport resolution in pixels (defaults: <code>1280</code> × <code>720</code>).</td></tr>
+              <tr><td><code>--render-path &lt;path&gt;</code></td><td><code>forward</code> | <code>deferred</code></td><td>Select render pipeline path (default: <code>forward</code>).</td></tr>
+              <tr><td><code>--shading-mode &lt;mode&gt;</code></td><td><code>lit</code> | <code>wireframe</code> | <code>unlit</code> | <code>normals</code> | <code>meshlets</code> | <code>gi</code></td><td>Select shading mode (default: <code>lit</code>).</td></tr>
+              <tr><td><code>--show-grid</code> / <code>--show-navmesh</code> / <code>--no-ui</code></td><td>Flags</td><td>Toggle infinite 3D ground grid, NavMesh overlay, or disable Retained UI HUD.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Studio Keyboard Shortcuts Cheatsheet -->
+      <section class="doc-section" id="shortcuts" data-searchable data-keywords="shortcuts keyboard cheatsheet f1 quick guide rmb wasd alt lmb mmb scroll q w e r ctrl z y d s play pause step stop f5 delete">
+        <div class="section-header">
+          <h2><span class="section-bar violet"></span>Studio Keyboard Shortcuts Cheatsheet</h2>
+          <p class="section-subtitle">Grounded in <code>guide_window.rs</code>, <code>viewport_panel.rs</code>, <code>toolbar.rs</code>, and <code>state.rs</code></p>
+        </div>
+
+        <div class="card-grid">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Camera &amp; Selection</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><kbd>RMB</kbd> + <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></td><td>Fly camera (<kbd>Shift</kbd> sprint 2.4×, <kbd>Q</kbd>/<kbd>E</kbd> down/up)</td></tr>
+                <tr><td><kbd>Alt</kbd> + <kbd>LMB</kbd></td><td>Orbit camera around scene pivot</td></tr>
+                <tr><td><kbd>MMB</kbd></td><td>Pan camera laterally</td></tr>
+                <tr><td><kbd>Scroll</kbd></td><td>Zoom camera in / out</td></tr>
+                <tr><td><kbd>LMB</kbd></td><td>Select entity (GPU <code>R32Uint</code> ID picking)</td></tr>
+                <tr><td><kbd>F</kbd></td><td>Focus camera on selected entity</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Gizmos, Editing &amp; PIE</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><kbd>Q</kbd> / <kbd>W</kbd> / <kbd>E</kbd> / <kbd>R</kbd></td><td>Select / Move / Rotate / Scale gizmo tools</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Undo / Redo scene &amp; transform edits</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd> / <kbd>Delete</kbd></td><td>Duplicate / Delete selected entity</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save active <code>.aether.ron</code> scene</td></tr>
+                <tr><td><kbd>F5</kbd> · Toolbar</td><td><strong>Play</strong> / <strong>Pause</strong> / <strong>Step</strong> / <strong>Stop</strong> (restores PIE snapshot)</td></tr>
+                <tr><td><kbd>F1</kbd></td><td>Toggle interactive Quick Start Guide</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 22 WGSL Shaders -->
+      <section class="doc-section" id="shaders" data-searchable data-keywords="wgsl shaders naga shadow sky pbr grid sprite2d ssao bloom_extract bloom_blur tonemap picking clustered_lights gbuffer deferred_lighting hiz_build gpu_cull meshlet ssgi_sdfgi volumetric_fog particles_sim particles_render foliage ui">
+        <div class="section-header">
+          <h2><span class="section-bar amber"></span>22 <code>naga</code>-Validated WGSL Shaders</h2>
+          <p class="section-subtitle">Strict WebGPU core validation (<code>naga::valid::Capabilities::empty()</code>) in <code>crates/aether-render/src/shaders/</code></p>
+        </div>
+
+        <div class="shader-grid">
+          <div class="shader-chip">shadow.wgsl<span>3-cascade CSM + skinning</span></div>
+          <div class="shader-chip">sky.wgsl<span>Rayleigh/Ozone/Mie sky</span></div>
+          <div class="shader-chip">pbr.wgsl<span>Forward+ GGX + MatGraph</span></div>
+          <div class="shader-chip">grid.wgsl<span>Infinite XZ editor grid</span></div>
+          <div class="shader-chip">sprite2d.wgsl<span>2D sprites, Tilemap &amp; Light2D</span></div>
+          <div class="shader-chip">ssao.wgsl<span>Half-res 12-tap SSAO</span></div>
+          <div class="shader-chip">bloom_extract.wgsl<span>HDR bloom bright-pass</span></div>
+          <div class="shader-chip">bloom_blur.wgsl<span>9-tap Gaussian ping-pong</span></div>
+          <div class="shader-chip">tonemap.wgsl<span>GI + Fog + Grade + ACES</span></div>
+          <div class="shader-chip">picking.wgsl<span>Flat R32Uint entity ID</span></div>
+          <div class="shader-chip">clustered_lights.wgsl<span>16×9×24 (64 lights)</span></div>
+          <div class="shader-chip">gbuffer.wgsl<span>20 B/sample MRT G-Buffer</span></div>
+          <div class="shader-chip">deferred_lighting.wgsl<span>Deferred clustered PBR</span></div>
+          <div class="shader-chip">hiz_build.wgsl<span>5-mip R32Float Hi-Z</span></div>
+          <div class="shader-chip">gpu_cull.wgsl<span>Frustum/cone/Hi-Z indirect</span></div>
+          <div class="shader-chip">meshlet.wgsl<span>Virtualized cluster draw</span></div>
+          <div class="shader-chip">ssgi_sdfgi.wgsl<span>Half-res SSGI + SDFGI</span></div>
+          <div class="shader-chip">volumetric_fog.wgsl<span>24-step CSM raymarch fog</span></div>
+          <div class="shader-chip">particles_sim.wgsl<span>Aether FX GPU compute sim</span></div>
+          <div class="shader-chip">particles_render.wgsl<span>HDR billboard particles</span></div>
+          <div class="shader-chip">foliage.wgsl<span>Instanced foliage + NavMesh</span></div>
+          <div class="shader-chip">ui.wgsl<span>Retained UI SDF + font</span></div>
+        </div>
+      </section>
+
+      <!-- Visual Regression & CI -->
+      <section class="doc-section" id="ci" data-searchable data-keywords="ci visual regression mesa lavapipe github actions visual_regression.sh visual_regression_report.ron clippy test">
+        <div class="section-header">
+          <h2><span class="section-bar teal"></span>Visual Regression &amp; CI</h2>
+          <p class="section-subtitle">Automated clippy, workspace tests, and headless Mesa Lavapipe rendering verification</p>
+        </div>
+
+        <p>Run the local CI script at <a href="../scripts/visual_regression.sh"><code>scripts/visual_regression.sh</code></a> or copy <a href="ci/github-actions-ci.yml"><code>docs/ci/github-actions-ci.yml</code></a> into <code>.github/workflows/ci.yml</code> to enable multi-OS GitHub Actions CI.</p>
+
+        <div class="code-block">
+          <div class="code-header"><span>bash</span></div>
+          <pre><code><span class="tok-cmt"># Full CI: clippy (-D warnings) + cargo test --workspace + build aether-runtime + visual regression</span>
+<span class="tok-cmd">./scripts/visual_regression.sh</span>
+
+<span class="tok-cmt"># Fast render-only pass comparing against baseline PNGs</span>
+<span class="tok-cmd">./scripts/visual_regression.sh</span> <span class="tok-flag">--skip-checks --ref-dir</span> baselines/v1 <span class="tok-flag">--out-dir</span> target/visual-regression
+
+<span class="tok-cmt"># Validate docs JS and shell script syntax</span>
+<span class="tok-cmd">node</span> <span class="tok-flag">--check</span> docs/assets/docs.js
+<span class="tok-cmd">bash</span> <span class="tok-flag">-n</span> scripts/visual_regression.sh</code></pre>
+        </div>
+      </section>
+
+      <footer class="site-footer">
+        <span>Aether Engine v1.0 · Unified 3D + 2D Pure-Rust Game Engine</span>
+        <span>Dual-licensed under MIT OR Apache-2.0 · Zero-dependency offline documentation</span>
+      </footer>
+    </div>
+  </main>
+
+  <script src="assets/docs.js"></script>
+</body>
+</html>

@@ -52,6 +52,10 @@ use aether_terrain::{
     FoliageKind, FoliageSpecies, GpuFoliageInstance, Spline3D, SplineControlPoint, SplineKind,
     TerrainAsset, VoxelVolume, WorldPartitionConfig, WorldPartitionGrid, WorldPartitionStats,
 };
+use aether_templates::{
+    build_template_input_map, build_template_scene, build_template_ui_document,
+    template_script_source, StarterTemplate,
+};
 use aether_ui::{build_ui_draw_list, compute_layout, UiDocument, UiInteractionState};
 use aether_wasm::WasmScriptRuntime;
 use anyhow::{Context, Result};
@@ -784,28 +788,34 @@ impl GameRunner {
         runner.render_path = config.render_path;
         runner.shading_mode = config.shading_mode;
 
+        runner.attach_plugins_and_net(config)?;
+        Ok(runner)
+    }
+
+    /// Loads any configured native plugins and starts server/client/Multi-PIE networking modes.
+    pub fn attach_plugins_and_net(&mut self, config: &RunnerConfig) -> Result<()> {
         for plugin_path in &config.plugin_paths {
-            runner.plugins.load_plugin(plugin_path).with_context(|| {
+            self.plugins.load_plugin(plugin_path).with_context(|| {
                 format!("failed to load native plugin {}", plugin_path.display())
             })?;
-            runner.plugin_loaded_paths.insert(plugin_path.clone());
+            self.plugin_loaded_paths.insert(plugin_path.clone());
         }
 
         if let Some(bind_addr) = &config.net_server_bind {
-            let server = NetServerState::start(bind_addr, &runner.scene)?;
+            let server = NetServerState::start(bind_addr, &self.scene)?;
             let local_addr = server.endpoint.local_addr();
             tracing::info!(
                 "Started authoritative UDP net server on {local_addr} ({} replicated entities)",
                 server.replication.entity_count()
             );
-            runner.logs.info(
+            self.logs.info(
                 "net",
                 format!(
                     "authoritative server listening on {local_addr} ({} entities)",
                     server.replication.entity_count()
                 ),
             );
-            runner.net_server = Some(server);
+            self.net_server = Some(server);
         }
 
         if let Some(server_addr) = &config.net_client_connect {
@@ -815,7 +825,7 @@ impl GameRunner {
                 client.endpoint.local_addr(),
                 client.server_addr
             );
-            runner.logs.info(
+            self.logs.info(
                 "net",
                 format!(
                     "client bound on {}, connecting to {}",
@@ -823,24 +833,95 @@ impl GameRunner {
                     client.server_addr
                 ),
             );
-            runner.net_client = Some(client);
+            self.net_client = Some(client);
         }
 
         if let Some(count) = config.net_multi_pie_clients {
             let clamped = count.clamp(2, 4);
             let session = MultiPieSession::start(clamped, NetEmulationConfig::broadband())
-                .with_context(|| format!("failed to start Multi-PIE loopback session ({clamped} clients)"))?;
+                .with_context(|| {
+                    format!("failed to start Multi-PIE loopback session ({clamped} clients)")
+                })?;
             tracing::info!(
                 "Started Multi-PIE loopback session ({clamped} clients, broadband emulation)"
             );
-            runner.logs.info(
+            self.logs.info(
                 "net",
                 format!("Multi-PIE session started ({clamped} clients, broadband emulation)"),
             );
-            runner.net_multi_pie = Some(session);
+            self.net_multi_pie = Some(session);
         }
 
-        Ok(runner)
+        Ok(())
+    }
+
+    /// Builds a runner directly from a built-in [`StarterTemplate`] with its scene, HUD UI
+    /// document, conflict-free [`InputMap`], Rhai gameplay script, and companion FX/AI presets
+    /// installed in memory so no loose project files on disk are required.
+    pub fn from_starter_template(
+        template: StarterTemplate,
+        fixed_dt: f32,
+        force_headless_audio: bool,
+    ) -> Self {
+        let scene = build_template_scene(template);
+        let audio = if force_headless_audio {
+            AudioEngine::new_headless()
+        } else {
+            AudioEngine::new()
+        };
+        let assets = AssetServer::new(PathBuf::new());
+        let mut runner = Self::from_scene_with_assets(scene, assets, false, fixed_dt, audio);
+
+        runner.input_map = build_template_input_map(template);
+        runner.ui_document = Some(build_template_ui_document(template));
+        runner.ui_doc_path = Some("ui/hud.ui.ron".to_string());
+        runner.show_ui_overlay = true;
+        runner.render_path = if template.is_2d() {
+            RenderPath::ForwardPlus
+        } else {
+            RenderPath::Deferred
+        };
+        runner.shading_mode = ShadingMode::Lit;
+
+        if let Err(diag) = runner
+            .rhai
+            .compile_source("scripts/gameplay.rhai", template_script_source(template))
+        {
+            runner.logs.error(
+                "rhai",
+                format!("starter script scripts/gameplay.rhai: {}", diag.message),
+            );
+        }
+
+        match template {
+            StarterTemplate::FpsArena | StarterTemplate::Platformer2D => {}
+            StarterTemplate::ThirdPersonAction => {
+                runner.loaded_fx_systems.insert(
+                    "fx/magic_aura.fx.ron".to_string(),
+                    FxSystemAsset::preset_magic_aura(),
+                );
+                runner.behavior_trees.insert(
+                    "ai/patrol_guard.bt.ron".to_string(),
+                    BehaviorTreeAsset::preset_patrol_guard(),
+                );
+            }
+            StarterTemplate::TopDownRpg => {
+                runner.loaded_fx_systems.insert(
+                    "fx/ember_fountain.fx.ron".to_string(),
+                    FxSystemAsset::preset_ember_fountain(),
+                );
+                runner.behavior_trees.insert(
+                    "ai/patrol_guard.bt.ron".to_string(),
+                    BehaviorTreeAsset::preset_patrol_guard(),
+                );
+                runner.fsms.insert(
+                    "ai/npc_guardian.fsm.ron".to_string(),
+                    FsmAsset::preset_npc_guardian(),
+                );
+            }
+        }
+
+        runner
     }
 
     /// Builds a runner directly from an in-memory [`Scene`] with default audio fallback.
@@ -2427,22 +2508,26 @@ impl GameRunner {
             .collect();
         ui_entries.sort();
         if let Some((_, _, path)) = ui_entries.into_iter().next() {
-            match self
-                .assets
-                .read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|text| UiDocument::from_ron_string(&text).map_err(|e| e.to_string()))
-            {
-                Ok(doc) => {
-                    self.ui_document = Some(doc);
-                    self.ui_doc_path = Some(path);
-                }
-                Err(err) => {
-                    self.ui_document = None;
-                    self.ui_doc_path = None;
-                    let msg = format!("failed to load UI document '{path}': {err}");
-                    self.logs.warn("ui", msg.clone());
-                    tracing::warn!(target: "aether_runtime::ui", "{msg}");
+            if self.ui_document.is_some() && self.ui_doc_path.as_deref() == Some(path.as_str()) {
+                // Keep pre-populated in-memory HUD (e.g. StarterTemplate) without disk lookup.
+            } else {
+                match self
+                    .assets
+                    .read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| UiDocument::from_ron_string(&text).map_err(|e| e.to_string()))
+                {
+                    Ok(doc) => {
+                        self.ui_document = Some(doc);
+                        self.ui_doc_path = Some(path);
+                    }
+                    Err(err) => {
+                        self.ui_document = None;
+                        self.ui_doc_path = None;
+                        let msg = format!("failed to load UI document '{path}': {err}");
+                        self.logs.warn("ui", msg.clone());
+                        tracing::warn!(target: "aether_runtime::ui", "{msg}");
+                    }
                 }
             }
         } else {
@@ -2750,7 +2835,7 @@ impl GameRunner {
 
     /// Refreshes HUD status labels with live WP/AI/Nav counts and uploads the UI draw list.
     fn sync_ui_overlay_into(&mut self, renderer: &mut ViewportRenderer) {
-        if !self.show_ui_overlay || self.mode_2d {
+        if !self.show_ui_overlay {
             renderer.set_ui_draw_list(None);
             return;
         }
@@ -3051,7 +3136,7 @@ impl GameRunner {
             post_process: post,
             delta_time: dt,
             show_navmesh: self.show_navmesh && !self.mode_2d,
-            show_ui_overlay: self.show_ui_overlay && !self.mode_2d,
+            show_ui_overlay: self.show_ui_overlay,
         }
     }
 

@@ -1005,5 +1005,6 @@ mod tests {
         verify_offscreen_tab_screenshot(Some(EditorTab::ShaderGraph), None, None, false, "shader_graph");
         verify_offscreen_tab_screenshot(Some(EditorTab::Sequencer), None, None, false, "sequencer");
         verify_offscreen_tab_screenshot(Some(EditorTab::Multiplayer), None, None, true, "net_guide");
+        verify_offscreen_tab_screenshot(Some(EditorTab::Extensions), None, None, false, "extensions");
     }
 }

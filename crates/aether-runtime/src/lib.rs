@@ -3,6 +3,7 @@
 pub mod host_bridge;
 pub mod runner;
 pub mod showcase;
+pub mod visual_regression;
 pub mod window;
 
 pub use host_bridge::{script_value_to_payload, SceneScriptHost};
@@ -14,6 +15,9 @@ pub use showcase::{
     build_carved_highland_valley, build_demo_2d_scene, build_demo_3d_scene, build_demo_world_scene,
     build_gold_crate_variant_prefab, build_physics_crate_prefab, demo_beacon_2d_rhai,
     demo_orbit_light_rhai, write_showcase_assets, ShowcaseAssetPaths,
+};
+pub use visual_regression::{
+    compute_image_metrics, run_visual_regression, VisualCaseMetrics, VisualRegressionReport,
 };
 pub use window::run_windowed;
 
@@ -305,5 +309,101 @@ mod tests {
             client_pos.distance(target_pos) < 1e-3,
             "expected client Guard_Alpha replicated to {target_pos:?}, got {client_pos:?}"
         );
+    }
+
+    #[test]
+    fn compute_image_metrics_detects_blank_and_identical_images() {
+        let w = 16u32;
+        let h = 16u32;
+        let blank = vec![0u8; (w * h * 4) as usize];
+        let blank_m = compute_image_metrics(&blank, w, h, None, "blank");
+        assert!(!blank_m.passed, "blank image must fail metrics: {blank_m:?}");
+        assert!(blank_m.luma_stddev < 5.0);
+        assert_eq!(blank_m.unique_color_buckets, 1);
+        assert!((blank_m.dark_ratio - 1.0).abs() < 1e-6);
+
+        // Build a rich multi-color gradient covering >= 16 quantized color buckets.
+        let mut rich = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (x * 17) as u8;
+                let g = (y * 17) as u8;
+                let b = (((x + y) * 8) & 0xFF) as u8;
+                rich.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let same_m = compute_image_metrics(&rich, w, h, Some(&rich), "identical");
+        assert!(same_m.passed, "identical rich image must pass: {same_m:?}");
+        assert!(same_m.luma_stddev >= 5.0);
+        assert!(same_m.unique_color_buckets >= 16);
+        assert_eq!(same_m.rmse_vs_ref, Some(0.0));
+        assert_eq!(same_m.psnr_db, Some(100.0));
+
+        // Drastically inverted reference must fail the RMSE > 28.0 threshold.
+        let inverted: Vec<u8> = rich
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [255 - px[0], 255 - px[1], 255 - px[2], 255])
+            .collect();
+        let diff_m = compute_image_metrics(&rich, w, h, Some(&inverted), "diverged");
+        assert!(!diff_m.passed, "inverted reference must fail RMSE: {diff_m:?}");
+        assert!(diff_m.rmse_vs_ref.unwrap() > 28.0);
+        assert!(diff_m.psnr_db.unwrap() < 25.0);
+
+        // Short/mismatched buffer must fail cleanly without panicking.
+        let bad_len = compute_image_metrics(&[1, 2, 3], w, h, None, "bad_len");
+        assert!(!bad_len.passed);
+    }
+
+    #[test]
+    fn visual_regression_suite_passes_for_all_four_starter_kits() {
+        use aether_templates::StarterTemplate;
+
+        let tmp = TempDir::new("aether_runtime_starter_visual_qa");
+        let width = 640u32;
+        let height = 360u32;
+
+        for template in StarterTemplate::ALL {
+            let mut runner = GameRunner::from_starter_template(template, 1.0 / 60.0, true);
+            assert!(runner.input_map().find_conflicts().is_empty());
+            assert!(runner.loaded_ui_document_name().is_some());
+            assert!(runner.rhai.has_script("scripts/gameplay.rhai"));
+            assert_eq!(runner.is_2d_mode(), template.is_2d());
+
+            let out_png = tmp.0.join(format!("starter_{}.png", template.id()));
+            let stats = runner
+                .run_headless(4, width, height, Some(&out_png))
+                .unwrap_or_else(|e| panic!("headless run failed for {}: {e}", template.id()));
+            assert!(
+                stats.draw_calls > 0,
+                "expected draw_calls > 0 for {}, got {stats:?}",
+                template.id()
+            );
+            assert!(
+                stats.ui_quads > 0,
+                "expected ui_quads > 0 for {}, got {stats:?}",
+                template.id()
+            );
+
+            let img = image::open(&out_png)
+                .unwrap_or_else(|e| panic!("decode PNG for {}: {e}", template.id()))
+                .to_rgba8();
+            assert_eq!(img.dimensions(), (width, height));
+
+            let metrics = compute_image_metrics(
+                img.as_raw(),
+                width,
+                height,
+                None,
+                template.id(),
+            );
+            assert!(
+                metrics.passed,
+                "starter kit '{}' failed visual quality gate: {metrics:?}",
+                template.id()
+            );
+        }
     }
 }
