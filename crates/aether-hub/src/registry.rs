@@ -206,17 +206,25 @@ impl HubRegistry {
         }
 
         let mut installs = Vec::new();
+        let bin_dir = workspace_root.join("bin");
         let release_dir = workspace_root.join("target").join("release");
         let debug_dir = workspace_root.join("target").join("debug");
         let editor_name = exe_name("aether-editor");
         let runtime_name = exe_name("aether-runtime");
 
-        let release_has_bins =
-            release_dir.join(&editor_name).is_file() || release_dir.join(&runtime_name).is_file();
-        let debug_has_bins =
-            debug_dir.join(&editor_name).is_file() || debug_dir.join(&runtime_name).is_file();
+        let has_bins = |dir: &Path| {
+            dir.join(&editor_name).is_file() || dir.join(&runtime_name).is_file()
+        };
+        let root_has_bins = has_bins(workspace_root);
+        let bin_has_bins = has_bins(&bin_dir);
+        let release_has_bins = has_bins(&release_dir);
+        let debug_has_bins = has_bins(&debug_dir);
 
-        let selected = if release_has_bins {
+        let selected = if root_has_bins {
+            Some((workspace_root.to_path_buf(), "Bundled Release"))
+        } else if bin_has_bins {
+            Some((bin_dir, "Bundled Release"))
+        } else if release_has_bins {
             Some((release_dir, "Local Release Build"))
         } else if debug_has_bins {
             Some((debug_dir, "Local Debug Build"))
@@ -442,6 +450,20 @@ fn detect_workspace_root() -> PathBuf {
     for ancestor in cwd.ancestors() {
         if ancestor.join("examples").join("showcase").is_dir() {
             return ancestor.to_path_buf();
+        }
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let editor_name = exe_name("aether-editor");
+            let runtime_name = exe_name("aether-runtime");
+            for ancestor in exe_dir.ancestors() {
+                if ancestor.join("examples").join("showcase").is_dir()
+                    || ancestor.join(&editor_name).is_file()
+                    || ancestor.join(&runtime_name).is_file()
+                {
+                    return ancestor.to_path_buf();
+                }
+            }
         }
     }
     cwd

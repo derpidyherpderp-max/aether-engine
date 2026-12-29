@@ -129,6 +129,36 @@ fn discover_workspace_defaults_finds_showcases_and_prefers_release() {
 }
 
 #[test]
+fn discover_workspace_defaults_finds_packaged_root_binaries() {
+    let tmp = TempDir::new("packaged");
+    let root = tmp.path();
+    let editor_name = exe_name("aether-editor");
+    let runtime_name = exe_name("aether-runtime");
+
+    // Packaged binaries inside bin/ are discovered as Bundled Release.
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    fs::write(bin_dir.join(&editor_name), b"stub").expect("write bin editor");
+    let reg_bin = HubRegistry::discover_workspace_defaults(root);
+    assert_eq!(reg_bin.installs.len(), 1);
+    assert_eq!(reg_bin.installs[0].root_dir, bin_dir);
+    assert_eq!(reg_bin.installs[0].label, "Bundled Release");
+    assert_eq!(reg_bin.installs[0].binaries_present(), (true, false));
+
+    // Packaged binaries directly beside aether-hub take top priority over bin/ and target/.
+    let rel_dir = root.join("target/release");
+    fs::create_dir_all(&rel_dir).expect("create release dir");
+    fs::write(rel_dir.join(&editor_name), b"stub").expect("write rel editor");
+    fs::write(root.join(&editor_name), b"stub").expect("write root editor");
+    fs::write(root.join(&runtime_name), b"stub").expect("write root runtime");
+    let reg_root = HubRegistry::discover_workspace_defaults(root);
+    assert_eq!(reg_root.installs.len(), 1);
+    assert_eq!(reg_root.installs[0].root_dir, root);
+    assert_eq!(reg_root.installs[0].label, "Bundled Release");
+    assert_eq!(reg_root.installs[0].binaries_present(), (true, true));
+}
+
+#[test]
 fn create_project_from_all_four_templates_prepends_entries() {
     let tmp = TempDir::new("templates");
     let mut reg = HubRegistry {
