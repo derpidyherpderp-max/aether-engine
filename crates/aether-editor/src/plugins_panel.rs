@@ -34,8 +34,17 @@ pub struct PluginsEditorState {
 impl Default for PluginsEditorState {
     fn default() -> Self {
         let filename = shared_library_filename("aether_demo_plugin");
+        let packaged = PathBuf::from(&filename);
+        let plugins_dir = PathBuf::from("plugins").join(&filename);
+        let plugin_path = if packaged.exists() {
+            filename
+        } else if plugins_dir.exists() {
+            format!("plugins/{filename}")
+        } else {
+            format!("target/debug/{filename}")
+        };
         Self {
-            plugin_path: format!("target/debug/{filename}"),
+            plugin_path,
             auto_watch: false,
             wasm_source_key: "scripts/orbital_beacon.wat".to_string(),
             wasm_code: demo_orbital_beacon_wat().to_string(),
