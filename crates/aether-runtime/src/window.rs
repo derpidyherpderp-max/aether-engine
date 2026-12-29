@@ -117,6 +117,9 @@ impl WindowGfx {
         if adapter.features().contains(wgpu::Features::POLYGON_MODE_LINE) {
             required_features |= wgpu::Features::POLYGON_MODE_LINE;
         }
+        if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("aether-runtime device"),
@@ -437,11 +440,16 @@ impl ApplicationHandler for WindowedApp {
                 let dt = (now - self.last_frame).as_secs_f32();
                 self.last_frame = now;
 
+                self.runner.profiler.begin_frame();
                 self.runner.update_frame(dt);
                 if let Some(gfx) = self.gfx.as_mut() {
                     gfx.present(&mut self.runner);
+                    self.runner
+                        .profiler
+                        .record_gpu_timings(gfx.renderer.last_gpu_timings().to_vec());
                     gfx.window.request_redraw();
                 }
+                self.runner.profiler.end_frame();
                 self.runner.input.begin_frame();
             }
             _ => {}

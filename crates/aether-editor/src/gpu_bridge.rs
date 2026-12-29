@@ -78,7 +78,16 @@ impl ViewportDisplayBridge {
         self.size = (w, h);
     }
 
+    fn flush_and_record_gpu_timings(&mut self, app: &mut EditorApp) {
+        self.renderer.flush_gpu_timings();
+        app.profiler
+            .record_gpu_timings(self.renderer.last_gpu_timings().to_vec());
+    }
+
     fn render_and_sync(&mut self, app: &mut EditorApp) {
+        app.profiler
+            .begin_span("WorldSync", aether_core::SpanCategory::Simulation);
+
         // Flush any pending live MaterialGraph edits straight into ViewportRenderer.
         let pending = std::mem::take(&mut app.pending_material_graphs);
         for (key, graph) in pending {
@@ -175,25 +184,37 @@ impl ViewportDisplayBridge {
             self.renderer.set_ui_draw_list(None);
         }
 
+        app.profiler.end_span(); // WorldSync
+
         let cam = app.active_viewport_camera();
         let opts = app.render_options();
 
         // Fulfill any queued viewport LMB entity-picking request on GPU.
         if let Some((px, py)) = app.pending_pick_px.take() {
+            app.profiler
+                .begin_span("Picking", aether_core::SpanCategory::Render);
             let hit = self
                 .renderer
                 .pick_entity_at(&app.scene, &mut app.assets, &cam, &opts, px, py);
             app.selected_entity = hit;
+            app.profiler.end_span();
         }
 
         let t0 = Instant::now();
+        app.profiler
+            .begin_span("Render", aether_core::SpanCategory::Render);
+        app.profiler
+            .begin_span("RenderEncodeSubmit", aether_core::SpanCategory::Render);
         let stats = self
             .renderer
             .render_scene(&app.scene, &mut app.assets, &cam, &opts);
         app.last_render_stats = stats;
         app.profiler.draw_calls = stats.draw_calls;
         app.profiler.triangles = stats.triangles as u64;
+        app.profiler.end_span(); // RenderEncodeSubmit
 
+        app.profiler
+            .begin_span("ViewportCopy", aether_core::SpanCategory::Gpu);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -219,6 +240,11 @@ impl ViewportDisplayBridge {
             },
         );
         self.queue.submit(std::iter::once(encoder.finish()));
+        app.profiler.end_span(); // ViewportCopy
+        app.profiler.end_span(); // Render
+
+        app.profiler
+            .record_gpu_timings(self.renderer.last_gpu_timings().to_vec());
         app.profiler
             .record_scope("Render", t0.elapsed().as_secs_f32() * 1000.0);
         app.viewport_texture_id = Some(self.egui_tex_id);
@@ -410,6 +436,10 @@ pub fn run_screenshot_mode(opts: LaunchOptions, frames: u32, out_path: &Path) ->
     };
 
     for frame_idx in 0..total_frames {
+        app.profiler.begin_frame();
+        app.profiler
+            .begin_span("Frame", aether_core::SpanCategory::Frame);
+
         app.tick_frame(1.0 / 60.0);
 
         // Ensure viewport texture matches the exact docked panel rect computed on the previous pass.
@@ -419,6 +449,10 @@ pub fn run_screenshot_mode(opts: LaunchOptions, frames: u32, out_path: &Path) ->
             app.viewport_desired_size.1,
         );
         vp_bridge.render_and_sync(&mut app);
+
+        if frame_idx + 2 >= total_frames {
+            vp_bridge.flush_and_record_gpu_timings(&mut app);
+        }
 
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -432,10 +466,13 @@ pub fn run_screenshot_mode(opts: LaunchOptions, frames: u32, out_path: &Path) ->
         };
 
         let t_ui = Instant::now();
+        app.profiler
+            .begin_span("EditorUI", aether_core::SpanCategory::Ui);
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             draw_editor_ui(&mut app, ui);
         });
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        app.profiler.end_span(); // EditorUI
         app.profiler
             .record_scope("UI", t_ui.elapsed().as_secs_f32() * 1000.0);
 
@@ -491,6 +528,9 @@ pub fn run_screenshot_mode(opts: LaunchOptions, frames: u32, out_path: &Path) ->
             egui_renderer.free_texture(id);
         }
         full_output.textures_delta.clear();
+
+        app.profiler.end_span(); // Frame
+        app.profiler.end_frame();
     }
 
     let rgba = readback_texture_rgba(&gpu.device, &gpu.queue, &target_tex, w, h)?;
@@ -592,6 +632,9 @@ impl ApplicationHandler for EditorWindowApp {
         let mut required_features = wgpu::Features::empty();
         if adapter.features().contains(wgpu::Features::POLYGON_MODE_LINE) {
             required_features |= wgpu::Features::POLYGON_MODE_LINE;
+        }
+        if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
         let Ok((device, queue)) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -710,9 +753,15 @@ impl ApplicationHandler for EditorWindowApp {
                 let now = Instant::now();
                 let dt = now.duration_since(gfx.last_frame).as_secs_f32();
                 gfx.last_frame = now;
+                self.app.profiler.begin_frame();
+                self.app
+                    .profiler
+                    .begin_span("Frame", aether_core::SpanCategory::Frame);
                 self.app.tick_frame(dt);
 
                 if self.app.should_exit {
+                    self.app.profiler.end_span();
+                    self.app.profiler.end_frame();
                     event_loop.exit();
                     return;
                 }
@@ -726,6 +775,9 @@ impl ApplicationHandler for EditorWindowApp {
 
                 let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
                 let t_ui = Instant::now();
+                self.app
+                    .profiler
+                    .begin_span("EditorUI", aether_core::SpanCategory::Ui);
                 let mut full_output = gfx.egui_ctx.run_ui(raw_input, |ui| {
                     draw_editor_ui(&mut self.app, ui);
                 });
@@ -734,6 +786,7 @@ impl ApplicationHandler for EditorWindowApp {
                 let paint_jobs = gfx
                     .egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
+                self.app.profiler.end_span(); // EditorUI
                 self.app
                     .profiler
                     .record_scope("UI", t_ui.elapsed().as_secs_f32() * 1000.0);
@@ -744,10 +797,14 @@ impl ApplicationHandler for EditorWindowApp {
                     wgpu::CurrentSurfaceTexture::Outdated => {
                         full_output.textures_delta.clear();
                         gfx.surface.configure(&gfx.device, &gfx.surface_config);
+                        self.app.profiler.end_span();
+                        self.app.profiler.end_frame();
                         return;
                     }
                     _ => {
                         full_output.textures_delta.clear();
+                        self.app.profiler.end_span();
+                        self.app.profiler.end_frame();
                         return;
                     }
                 };
@@ -813,6 +870,8 @@ impl ApplicationHandler for EditorWindowApp {
                     gfx.egui_renderer.free_texture(id);
                 }
                 full_output.textures_delta.clear();
+                self.app.profiler.end_span(); // Frame
+                self.app.profiler.end_frame();
                 gfx.window.request_redraw();
             }
             _ => {}

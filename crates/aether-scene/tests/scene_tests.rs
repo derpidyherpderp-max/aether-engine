@@ -7,11 +7,12 @@ use aether_scene::{
     BlueprintRef, BodyType, CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape,
     Collider3DDesc, Collider3DShape, CommandHistory, EditorCommand, FsmRef, GlobalTransform,
     LayerMask, Light2D, Light2DKind, LightComponent, LightKind, MaterialData, MeshRenderer,
-    MeshSource, Name, NavAgentComponent, ParticleEmitterComponent, PostProcessVolume, PrefabData,
-    PrefabInstance, PrimitiveKind, ResolvedPostProcess, RhaiScriptRef, RigidBody2DDesc,
-    RigidBody3DDesc, Scene, SceneError, SceneSnapshot, SequencePlayerRef, SkinnedMesh,
-    SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D, Transform, UiCanvasComponent,
-    VirtualCamera, VirtualCameraBrain, VoxelTerrainComponent, WorldPartitionComponent,
+    MeshSource, Name, NativePluginRef, NavAgentComponent, ParticleEmitterComponent,
+    PostProcessVolume, PrefabData, PrefabInstance, PrimitiveKind, ResolvedPostProcess,
+    RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, Scene, SceneError, SceneSnapshot,
+    SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D,
+    Transform, UiCanvasComponent, VirtualCamera, VirtualCameraBrain, VoxelTerrainComponent,
+    WasmScriptRef, WorldPartitionComponent,
 };
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::collections::HashMap;
@@ -1553,4 +1554,145 @@ fn m4_reflection_coverage_for_all_new_components() {
     assert!(ui.set_field("sort_order", FieldValue::Int(-3)));
     assert_eq!(ui.sort_order, -3);
 }
+
+#[test]
+fn m5_components_round_trip_duplicate_and_backward_compat() {
+    // Empty RON falls back to Default values.
+    let default_wasm = ron::from_str::<WasmScriptRef>("()").unwrap();
+    assert_eq!(default_wasm, WasmScriptRef::default());
+    assert_eq!(default_wasm.path, "");
+    assert!(default_wasm.enabled);
+    assert_eq!(default_wasm.fuel_budget, 500_000);
+
+    let default_plugin = ron::from_str::<NativePluginRef>("()").unwrap();
+    assert_eq!(default_plugin, NativePluginRef::default());
+    assert_eq!(default_plugin.library_path, "");
+    assert!(default_plugin.enabled);
+
+    // Partial RON keeps default_wasm_fuel() and enabled=true.
+    let partial_wasm: WasmScriptRef =
+        ron::from_str(r#"(path: "scripts/orbit.wasm", enabled: false)"#).unwrap();
+    assert_eq!(partial_wasm.path, "scripts/orbit.wasm");
+    assert!(!partial_wasm.enabled);
+    assert_eq!(partial_wasm.fuel_budget, 500_000);
+
+    let partial_plugin: NativePluginRef =
+        ron::from_str(r#"(library_path: "plugins/libdemo.so")"#).unwrap();
+    assert_eq!(partial_plugin.library_path, "plugins/libdemo.so");
+    assert!(partial_plugin.enabled);
+
+    // Legacy .aether.ron lacking M5 fields deserializes cleanly.
+    let legacy_scene_ron = r#"(
+        version: 1,
+        name: "LegacyPreM5",
+        entities: [
+            (
+                guid: ("00000000-0000-0000-0000-000000000042"),
+                name: "OldEntity",
+                transform: Some((position: (0.0, 1.0, 2.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+                rhai_script_ref: Some((path: "scripts/old.rhai", enabled: true)),
+            ),
+        ],
+    )"#;
+    let legacy = from_ron_string(legacy_scene_ron).expect("legacy scene loads without M5 fields");
+    let old = legacy.find_by_name("OldEntity").unwrap();
+    assert!(legacy.world.get::<&RhaiScriptRef>(old).is_ok());
+    assert!(legacy.world.get::<&WasmScriptRef>(old).is_err());
+    assert!(legacy.world.get::<&NativePluginRef>(old).is_err());
+
+    // Round-trip & duplicate both M5 components and confirm skip_serializing_if omits None.
+    let wasm = WasmScriptRef {
+        path: "scripts/spinner.wasm".into(),
+        enabled: true,
+        fuel_budget: 750_000,
+    };
+    let plugin = NativePluginRef {
+        library_path: "target/debug/libaether_demo_plugin.so".into(),
+        enabled: false,
+    };
+
+    let mut scene = Scene::new("M5RoundTrip");
+    let actor = scene.spawn_entity("M5Actor");
+    let plain = scene.spawn_entity("Plain");
+    scene
+        .world
+        .insert(actor, (wasm.clone(), plugin.clone()))
+        .unwrap();
+
+    let dup = scene.duplicate_subtree(actor).unwrap();
+    assert_eq!(*scene.world.get::<&WasmScriptRef>(dup).unwrap(), wasm);
+    assert_eq!(*scene.world.get::<&NativePluginRef>(dup).unwrap(), plugin);
+
+    let ron_str = to_ron_string(&scene).unwrap();
+    assert!(ron_str.contains("wasm_script_ref"));
+    assert!(ron_str.contains("native_plugin_ref"));
+
+    let loaded = from_ron_string(&ron_str).unwrap();
+    let loaded_actor = loaded.find_by_name("M5Actor").unwrap();
+    let loaded_plain = loaded.find_by_name("Plain").unwrap();
+    assert_eq!(
+        *loaded.world.get::<&WasmScriptRef>(loaded_actor).unwrap(),
+        wasm
+    );
+    assert_eq!(
+        *loaded.world.get::<&NativePluginRef>(loaded_actor).unwrap(),
+        plugin
+    );
+    assert!(loaded.world.get::<&WasmScriptRef>(loaded_plain).is_err());
+    assert!(loaded.world.get::<&NativePluginRef>(loaded_plain).is_err());
+    assert_eq!(plain, scene.find_by_name("Plain").unwrap());
+}
+
+#[test]
+fn m5_reflection_get_set_and_bounds() {
+    let mut wasm = WasmScriptRef::default();
+    assert_eq!(wasm.type_name(), "WasmScriptRef");
+    assert_eq!(wasm.fields().len(), 3);
+    assert_eq!(wasm.get_field("path"), Some(FieldValue::String(String::new())));
+    assert_eq!(wasm.get_field("enabled"), Some(FieldValue::Bool(true)));
+    assert_eq!(wasm.get_field("fuel_budget"), Some(FieldValue::Int(500_000)));
+    assert_eq!(wasm.get_field("nonexistent"), None);
+
+    assert!(wasm.set_field("path", FieldValue::String("scripts/ai.wasm".into())));
+    assert!(wasm.set_field("enabled", FieldValue::Bool(false)));
+    assert!(wasm.set_field("fuel_budget", FieldValue::Int(1_250_000)));
+    assert_eq!(wasm.path, "scripts/ai.wasm");
+    assert!(!wasm.enabled);
+    assert_eq!(wasm.fuel_budget, 1_250_000);
+
+    // Negative fuel_budget clamps cleanly to 0; > i64::MAX saturates on get_field.
+    assert!(wasm.set_field("fuel_budget", FieldValue::Int(-10)));
+    assert_eq!(wasm.fuel_budget, 0);
+    wasm.fuel_budget = u64::MAX;
+    assert_eq!(wasm.get_field("fuel_budget"), Some(FieldValue::Int(i64::MAX)));
+
+    // Wrong types and unknown names return false.
+    assert!(!wasm.set_field("path", FieldValue::Bool(true)));
+    assert!(!wasm.set_field("enabled", FieldValue::Int(1)));
+    assert!(!wasm.set_field("fuel_budget", FieldValue::Float(100.0)));
+    assert!(!wasm.set_field("unknown", FieldValue::Bool(true)));
+
+    let mut plugin = NativePluginRef::default();
+    assert_eq!(plugin.type_name(), "NativePluginRef");
+    assert_eq!(plugin.fields().len(), 2);
+    assert_eq!(
+        plugin.get_field("library_path"),
+        Some(FieldValue::String(String::new()))
+    );
+    assert_eq!(plugin.get_field("enabled"), Some(FieldValue::Bool(true)));
+    assert_eq!(plugin.get_field("nonexistent"), None);
+
+    assert!(plugin.set_field(
+        "library_path",
+        FieldValue::String("plugins/demo.dylib".into())
+    ));
+    assert!(plugin.set_field("enabled", FieldValue::Bool(false)));
+    assert_eq!(plugin.library_path, "plugins/demo.dylib");
+    assert!(!plugin.enabled);
+
+    assert!(!plugin.set_field("library_path", FieldValue::Int(0)));
+    assert!(!plugin.set_field("enabled", FieldValue::String("false".into())));
+    assert!(!plugin.set_field("unknown", FieldValue::Bool(false)));
+}
+
 

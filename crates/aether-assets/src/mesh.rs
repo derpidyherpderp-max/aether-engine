@@ -642,7 +642,27 @@ pub fn load_obj(path: &Path) -> Result<MeshData, AssetError> {
             path: path.to_path_buf(),
             message: e.to_string(),
         })?;
+    models_to_mesh_data(models, path)
+}
 
+/// Loads and merges all meshes from an in-memory Wavefront `.obj` byte slice.
+///
+/// External `mtllib` references are ignored so OBJ geometry loads cleanly from `.aetherpak`
+/// archives without touching the filesystem.
+pub fn load_obj_from_bytes(bytes: &[u8], label: &Path) -> Result<MeshData, AssetError> {
+    let mut reader = std::io::BufReader::new(bytes);
+    let (models, _materials) =
+        tobj::load_obj_buf(&mut reader, &tobj::GPU_LOAD_OPTIONS, |_| {
+            Ok((Vec::new(), Default::default()))
+        })
+        .map_err(|e| AssetError::Obj {
+            path: label.to_path_buf(),
+            message: e.to_string(),
+        })?;
+    models_to_mesh_data(models, label)
+}
+
+fn models_to_mesh_data(models: Vec<tobj::Model>, path: &Path) -> Result<MeshData, AssetError> {
     if models.is_empty() {
         return Err(AssetError::Obj {
             path: path.to_path_buf(),
@@ -712,7 +732,26 @@ pub fn load_gltf(path: &Path) -> Result<Vec<(String, MeshData)>, AssetError> {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
+    Ok(extract_gltf_meshes(&document, &buffers))
+}
 
+/// Loads all triangle mesh primitives from an in-memory `.glb` or self-contained `.gltf` slice.
+pub fn load_gltf_from_bytes(
+    bytes: &[u8],
+    label: &Path,
+) -> Result<Vec<(String, MeshData)>, AssetError> {
+    let (document, buffers, _images) =
+        gltf::import_slice(bytes).map_err(|e| AssetError::Gltf {
+            path: label.to_path_buf(),
+            message: e.to_string(),
+        })?;
+    Ok(extract_gltf_meshes(&document, &buffers))
+}
+
+fn extract_gltf_meshes(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+) -> Vec<(String, MeshData)> {
     let mut result = Vec::new();
     for mesh in document.meshes() {
         let base_name = mesh
@@ -789,5 +828,5 @@ pub fn load_gltf(path: &Path) -> Result<Vec<(String, MeshData)>, AssetError> {
         }
     }
 
-    Ok(result)
+    result
 }

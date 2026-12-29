@@ -2,15 +2,19 @@
 
 use std::path::PathBuf;
 
+use aether_export::{ExportConfig, ExportPipeline, ExportTarget, PakCompressionPreset};
 use aether_render::{RenderPath, ShadingMode};
 use aether_runtime::{run_windowed, write_showcase_assets, GameRunner, RunnerConfig};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 struct CliArgs {
     config: RunnerConfig,
     headless_frames: Option<u32>,
     screenshot: Option<PathBuf>,
     export_showcase: Option<PathBuf>,
+    export_target: Option<ExportTarget>,
+    export_out: Option<PathBuf>,
+    export_compression: PakCompressionPreset,
 }
 
 fn parse_render_path(val: &str) -> Result<RenderPath> {
@@ -37,11 +41,43 @@ fn parse_shading_mode(val: &str) -> Result<ShadingMode> {
     }
 }
 
+fn parse_export_target(val: &str) -> Result<ExportTarget> {
+    match val.to_ascii_lowercase().as_str() {
+        "linux" | "linux-x64" => Ok(ExportTarget::LinuxX64),
+        "windows" | "windows-x64" | "win64" => Ok(ExportTarget::WindowsX64),
+        "macos-arm64" | "darwin-arm64" => Ok(ExportTarget::MacOsArm64),
+        "macos-x64" | "darwin-x64" => Ok(ExportTarget::MacOsX64),
+        "webgpu" | "wasm" | "wasm32" | "wasm32-webgpu" => Ok(ExportTarget::WebAssemblyWebGpu),
+        _ => bail!(
+            "invalid --export value '{val}' (expected: linux | windows | macos-arm64 | macos-x64 | webgpu)"
+        ),
+    }
+}
+
+fn parse_export_compression(val: &str) -> Result<PakCompressionPreset> {
+    match val.to_ascii_lowercase().as_str() {
+        "lz4" | "fast" | "fast-lz4" => Ok(PakCompressionPreset::FastLz4),
+        "deflate" | "compact" | "compact-deflate" => Ok(PakCompressionPreset::CompactDeflate),
+        "store" | "none" | "uncompressed" => Ok(PakCompressionPreset::Uncompressed),
+        _ => bail!("invalid --export-compression value '{val}' (expected: lz4 | deflate | store)"),
+    }
+}
+
+fn normalize_export_entry_scene(scene_path: &std::path::Path, assets_dir: &std::path::Path) -> String {
+    if let Ok(stripped) = scene_path.strip_prefix(assets_dir) {
+        return stripped.to_string_lossy().replace('\\', "/");
+    }
+    scene_path.to_string_lossy().replace('\\', "/")
+}
+
 fn parse_args() -> Result<CliArgs> {
     let mut config = RunnerConfig::default();
     let mut headless_frames = None;
     let mut screenshot = None;
     let mut export_showcase = None;
+    let mut export_target = None;
+    let mut export_out = None;
+    let mut export_compression = PakCompressionPreset::FastLz4;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -55,6 +91,38 @@ fn parse_args() -> Result<CliArgs> {
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--assets-root requires a path"))?;
                 config.assets_root = Some(PathBuf::from(val));
+            }
+            "--pak" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--pak requires an .aetherpak archive path"))?;
+                config.pak_path = Some(PathBuf::from(val));
+            }
+            "--plugin" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--plugin requires a shared library path"))?;
+                config.plugin_paths.push(PathBuf::from(val));
+            }
+            "--export" => {
+                let val = args.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--export requires linux|windows|macos-arm64|macos-x64|webgpu"
+                    )
+                })?;
+                export_target = Some(parse_export_target(&val)?);
+            }
+            "--export-out" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--export-out requires a directory path"))?;
+                export_out = Some(PathBuf::from(val));
+            }
+            "--export-compression" => {
+                let val = args.next().ok_or_else(|| {
+                    anyhow::anyhow!("--export-compression requires lz4|deflate|store")
+                })?;
+                export_compression = parse_export_compression(&val)?;
             }
             "--headless-frames" => {
                 let val = args
@@ -139,6 +207,9 @@ fn parse_args() -> Result<CliArgs> {
         headless_frames,
         screenshot,
         export_showcase,
+        export_target,
+        export_out,
+        export_compression,
     })
 }
 
@@ -153,6 +224,11 @@ USAGE:
 OPTIONS:
     --scene <path.aether.ron>    Scene file to load (defaults to examples/showcase/assets/scenes/demo_3d.aether.ron)
     --assets-root <path>         Asset root directory (auto-inferred when scene is inside assets/scenes/)
+    --pak <archive.aetherpak>    Mount a compressed .aetherpak virtual asset bundle before loading scene
+    --plugin <path.so>           Load a native hot-reloadable gameplay plugin library (repeatable)
+    --export <target>            Export bundle: linux | windows | macos-arm64 | macos-x64 | webgpu
+    --export-out <dir>           Output directory for --export (default: target/export/<target>)
+    --export-compression <mode>  Compression for --export: lz4 | deflate | store (default: lz4)
     --headless-frames <N>        Run N fixed 60 Hz steps headlessly and exit
     --screenshot <out.png>       Save rendered PNG at the end of a headless run
     --width <W>                  Viewport width in pixels (default: 1280)
@@ -177,7 +253,7 @@ fn main() -> Result<()> {
     if let Some(dir) = cli.export_showcase {
         let paths = write_showcase_assets(&dir)?;
         tracing::info!(
-            "Exported M4 showcase assets under {}: 3D={}, 2D={}, world={}, bp={}, orbit={}, beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}, fx_sparks={}, fx_embers={}, fx_aura={}, terrain={}, navmesh={}, bt={}, fsm={}, ui={}, input={}",
+            "Exported M5 showcase assets under {}: 3D={}, 2D={}, world={}, bp={}, orbit={}, beacon={}, wasm_beacon={}, prefab={}, variant={}, plasma={}, iridescent={}, checker={}, anim={}, seq={}, fx_sparks={}, fx_embers={}, fx_aura={}, terrain={}, navmesh={}, bt={}, fsm={}, ui={}, input={}, export_preset={}",
             dir.display(),
             paths.scene_3d.display(),
             paths.scene_2d.display(),
@@ -185,6 +261,7 @@ fn main() -> Result<()> {
             paths.blueprint_spin_bob.display(),
             paths.script_orbit_light.display(),
             paths.script_beacon_2d.display(),
+            paths.script_orbital_beacon_wat.display(),
             paths.prefab_crate.display(),
             paths.prefab_gold_crate_variant.display(),
             paths.matgraph_plasma_energy.display(),
@@ -201,8 +278,57 @@ fn main() -> Result<()> {
             paths.fsm_npc_guardian.display(),
             paths.ui_world_hud.display(),
             paths.input_gameplay.display(),
+            paths.export_showcase_linux.display(),
         );
-        if cli.headless_frames.is_none() && cli.config.scene_path.is_none() {
+        if cli.headless_frames.is_none()
+            && cli.config.scene_path.is_none()
+            && cli.export_target.is_none()
+        {
+            return Ok(());
+        }
+    }
+
+    if let Some(target) = cli.export_target {
+        let mut export_cfg = match target {
+            ExportTarget::WebAssemblyWebGpu => ExportConfig::preset_showcase_webgpu(),
+            _ => ExportConfig::preset_showcase_linux(),
+        };
+        export_cfg.target = target;
+        export_cfg.compression = cli.export_compression;
+        export_cfg.assets_dir = cli
+            .config
+            .assets_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("examples/showcase/assets"));
+        export_cfg.entry_scene = cli
+            .config
+            .scene_path
+            .as_deref()
+            .map(|p| normalize_export_entry_scene(p, &export_cfg.assets_dir))
+            .unwrap_or_else(|| "scenes/demo_world.aether.ron".to_string());
+        export_cfg.output_dir = cli
+            .export_out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(format!("target/export/{}", target.short_id())));
+        export_cfg.window_width = cli.config.width;
+        export_cfg.window_height = cli.config.height;
+
+        let report = ExportPipeline::export(&export_cfg)
+            .with_context(|| format!("export failed for target {}", target.short_id()))?;
+        tracing::info!(
+            "Export complete: target={} pak={} entries={} raw={}B compressed={}B savings={:.1}% verified={} files={:?} warnings={:?} duration_ms={:.1}",
+            report.target.short_id(),
+            report.pak_path.display(),
+            report.pak_stats.entry_count,
+            report.pak_stats.total_uncompressed_bytes,
+            report.pak_stats.total_compressed_bytes,
+            report.pak_stats.savings_percent(),
+            report.verify_report.ok,
+            report.generated_files,
+            report.warnings,
+            report.duration_ms,
+        );
+        if cli.headless_frames.is_none() {
             return Ok(());
         }
     }
@@ -217,7 +343,7 @@ fn main() -> Result<()> {
         )?;
         let wp = runner.world_partition_stats();
         tracing::info!(
-            "Headless run complete: scene='{}' mode_2d={} path={:?} shading={:?} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={} meshlets={}/{} culled={} particles={} clusters={} transient={}/{} foliage={} dyn_meshes={} ui_quads={} wp_loaded={}/{} nav_polys={} ai_agents={}",
+            "Headless run complete: scene='{}' mode_2d={} path={:?} shading={:?} frames={} draws={} tris={} sprites={} tiles={} lights={} lights2d={} skinned={} matgraphs={} meshlets={}/{} culled={} particles={} clusters={} transient={}/{} foliage={} dyn_meshes={} ui_quads={} wp_loaded={}/{} nav_polys={} ai_agents={} gpu_ms={:.3} hw_ts={} wasm={} plugins={} pak_entries={}",
             runner.scene.name,
             runner.is_2d_mode(),
             runner.render_path,
@@ -245,6 +371,11 @@ fn main() -> Result<()> {
             wp.loaded_cells + wp.loading_cells + wp.unloaded_cells,
             runner.navmesh_poly_count(),
             runner.ai_agent_count(),
+            stats.gpu_frame_us as f32 / 1000.0,
+            stats.gpu_hardware_timestamps,
+            runner.wasm_module_count(),
+            runner.loaded_plugin_count(),
+            runner.pak_entry_count(),
         );
         return Ok(());
     }

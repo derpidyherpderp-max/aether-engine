@@ -386,5 +386,35 @@
             enabled: true,
             sort_order: 0,
         )),
+    ), (
+        guid: ("ae74e200-0000-0000-0000-000000003041"),
+        name: "WasmOrbitalBeacon",
+        active: Some((true)),
+        layer_mask: Some((1)),
+        transform: Some((
+            position: (6.0, 5.5, -4.0),
+            rotation: (0.0, 0.0, 0.0, 1.0),
+            scale: (0.65, 0.65, 0.65),
+        )),
+        global_transform: Some(((0.65, 0.0, 0.0, 0.0, 0.0, 0.65, 0.0, 0.0, 0.0, 0.0, 0.65, 0.0, 6.0, 5.5, -4.0, 1.0))),
+        mesh_renderer: Some((
+            mesh: Primitive(Sphere),
+            material: (
+                base_color: (0.18, 0.85, 1.0, 1.0),
+                metallic: 0.35,
+                roughness: 0.16,
+                emissive: (0.35, 0.65, 1.0),
+                emissive_strength: 2.2,
+                albedo_texture: None,
+            ),
+            cast_shadows: false,
+            visible: true,
+            use_meshlets: false,
+        )),
+        wasm_script_ref: Some((
+            path: "scripts/orbital_beacon.wat",
+            enabled: true,
+            fuel_budget: 500000,
+        )),
     )],
 )

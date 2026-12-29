@@ -2839,3 +2839,141 @@ impl Reflect for UiCanvasComponent {
         }
     }
 }
+
+fn default_wasm_fuel() -> u64 {
+    500_000
+}
+
+/// Reference to a sandboxed WebAssembly script module (`.wasm`) attached to an entity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WasmScriptRef {
+    pub path: String,
+    pub enabled: bool,
+    #[serde(default = "default_wasm_fuel")]
+    pub fuel_budget: u64,
+}
+
+impl Default for WasmScriptRef {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            enabled: true,
+            fuel_budget: default_wasm_fuel(),
+        }
+    }
+}
+
+const WASM_SCRIPT_REF_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("path", FieldWidget::AssetPath("wasm"), false),
+    FieldMeta::new("enabled", FieldWidget::Default, false),
+    FieldMeta::new("fuel_budget", FieldWidget::Default, false),
+];
+
+impl Reflect for WasmScriptRef {
+    fn type_name(&self) -> &'static str {
+        "WasmScriptRef"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        WASM_SCRIPT_REF_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "path" => Some(FieldValue::String(self.path.clone())),
+            "enabled" => Some(FieldValue::Bool(self.enabled)),
+            "fuel_budget" => Some(FieldValue::Int(
+                i64::try_from(self.fuel_budget).unwrap_or(i64::MAX),
+            )),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "path" => match value {
+                FieldValue::String(s) => {
+                    self.path = s;
+                    true
+                }
+                _ => false,
+            },
+            "enabled" => match value {
+                FieldValue::Bool(v) => {
+                    self.enabled = v;
+                    true
+                }
+                _ => false,
+            },
+            "fuel_budget" => match value {
+                FieldValue::Int(v) => {
+                    self.fuel_budget = v.max(0) as u64;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Reference to a native hot-reloadable gameplay plugin library (`.so`/`.dylib`/`.dll`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativePluginRef {
+    pub library_path: String,
+    pub enabled: bool,
+}
+
+impl Default for NativePluginRef {
+    fn default() -> Self {
+        Self {
+            library_path: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+const NATIVE_PLUGIN_REF_FIELDS: &[FieldMeta] = &[
+    FieldMeta::new("library_path", FieldWidget::AssetPath("so,dylib,dll"), false),
+    FieldMeta::new("enabled", FieldWidget::Default, false),
+];
+
+impl Reflect for NativePluginRef {
+    fn type_name(&self) -> &'static str {
+        "NativePluginRef"
+    }
+
+    fn fields(&self) -> &'static [FieldMeta] {
+        NATIVE_PLUGIN_REF_FIELDS
+    }
+
+    fn get_field(&self, name: &str) -> Option<FieldValue> {
+        match name {
+            "library_path" => Some(FieldValue::String(self.library_path.clone())),
+            "enabled" => Some(FieldValue::Bool(self.enabled)),
+            _ => None,
+        }
+    }
+
+    fn set_field(&mut self, name: &str, value: FieldValue) -> bool {
+        match name {
+            "library_path" => match value {
+                FieldValue::String(s) => {
+                    self.library_path = s;
+                    true
+                }
+                _ => false,
+            },
+            "enabled" => match value {
+                FieldValue::Bool(v) => {
+                    self.enabled = v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}

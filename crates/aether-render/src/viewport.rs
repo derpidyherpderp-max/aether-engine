@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{mpsc, Arc};
 
 use aether_animation::MAX_JOINTS;
+use aether_core::GpuPassTiming;
 use aether_assets::{
     create_capsule, create_cube, create_cylinder, create_plane, create_quad, create_torus,
     create_uv_sphere, white_1x1, AssetServer, MeshData, RiggedModelData, SkinVertexData,
@@ -32,6 +33,7 @@ use wgpu::util::DeviceExt;
 use crate::camera::ViewportCamera;
 use crate::context::GpuContext;
 use crate::error::RenderError;
+use crate::gpu_profiler::GpuTimestampProfiler;
 use crate::graph::{AliasingPlan, RenderGraph};
 use crate::ibl::IblEnvironment;
 use crate::m3_gpu::{
@@ -196,6 +198,16 @@ pub struct RenderStats {
     pub foliage_instances: u32,
     pub dynamic_meshes: u32,
     pub ui_quads: u32,
+    pub gpu_frame_us: u32,
+    pub gpu_passes_timed: u32,
+    pub gpu_hardware_timestamps: bool,
+}
+
+impl RenderStats {
+    /// Returns the last completed GPU frame duration in milliseconds.
+    pub fn gpu_frame_ms(self) -> f32 {
+        self.gpu_frame_us as f32 / 1000.0
+    }
 }
 
 #[repr(C)]
@@ -628,6 +640,9 @@ pub struct ViewportRenderer {
     // Precomputed transient resource aliasing plans
     forward_aliasing_plan: AliasingPlan,
     deferred_aliasing_plan: AliasingPlan,
+
+    // Hardware timestamp query profiler
+    gpu_profiler: GpuTimestampProfiler,
 }
 
 impl ViewportRenderer {
@@ -2608,6 +2623,7 @@ impl ViewportRenderer {
             .compile_aliasing_plan(&RenderGraph::default_transient_specs())?;
         let deferred_aliasing_plan = RenderGraph::deferred_frame_graph()
             .compile_aliasing_plan(&RenderGraph::deferred_transient_specs())?;
+        let gpu_profiler = GpuTimestampProfiler::new(&device);
 
         Ok(Self {
             device,
@@ -2771,6 +2787,7 @@ impl ViewportRenderer {
             failed_fx_paths: HashSet::new(),
             forward_aliasing_plan,
             deferred_aliasing_plan,
+            gpu_profiler,
         })
     }
 
@@ -2782,6 +2799,21 @@ impl ViewportRenderer {
     /// Current viewport target dimensions `(width, height)`.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Returns the most recently completed per-pass GPU timings (aggregated by pass name).
+    pub fn last_gpu_timings(&self) -> &[GpuPassTiming] {
+        self.gpu_profiler.last_timings()
+    }
+
+    /// Returns `true` when hardware GPU timestamp queries are enabled on this device.
+    pub fn supports_gpu_timestamps(&self) -> bool {
+        self.gpu_profiler.supports_timestamps()
+    }
+
+    /// Blocks until any in-flight GPU timestamp readback completes and updates timings.
+    pub fn flush_gpu_timings(&mut self) {
+        self.gpu_profiler.flush(&self.device, &self.queue);
     }
 
     /// Registers an authored [`FxSystemAsset`] under `key` for GPU compute particle simulation.
@@ -3831,7 +3863,13 @@ impl ViewportRenderer {
             foliage_instances,
             dynamic_meshes: self.dynamic_meshes.len() as u32,
             ui_quads,
+            gpu_frame_us: 0,
+            gpu_passes_timed: 0,
+            gpu_hardware_timestamps: false,
         };
+
+        self.gpu_profiler.begin_frame();
+        let ts_qs = self.gpu_profiler.query_set().cloned();
 
         let mut encoder = self
             .device
@@ -3844,9 +3882,10 @@ impl ViewportRenderer {
         // Hi-Z sampling and step 9 builds the initial pyramid without racing over `hiz_params_buffer`.
         if !opts.mode_2d {
             {
+                let ts = self.gpu_profiler.compute_pass_writes("ClusteredLights");
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("aether clustered lights compute"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 cpass.set_pipeline(&self.cluster_lights_pipeline);
                 cpass.set_bind_group(0, &self.cluster_bg, &[]);
@@ -3854,9 +3893,10 @@ impl ViewportRenderer {
             }
 
             if !meshlet_batches.is_empty() {
+                let ts = self.gpu_profiler.compute_pass_writes("GpuCull");
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("aether gpu cull compute"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 cpass.set_pipeline(&self.gpu_cull_pipeline);
                 cpass.set_bind_group(2, &self.cull_indirect_bg, &[]);
@@ -3871,9 +3911,10 @@ impl ViewportRenderer {
             }
 
             if !particle_sim_keys.is_empty() {
+                let ts = self.gpu_profiler.compute_pass_writes("ParticleSim");
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("aether particles sim compute"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 cpass.set_pipeline(&self.particles_sim_pipeline);
                 for key in &particle_sim_keys {
@@ -3888,6 +3929,13 @@ impl ViewportRenderer {
         // 2. 3-Cascade Shadow Map (CSM) pass.
         if do_csm {
             for c_idx in 0..(SHADOW_CASCADES as usize) {
+                let ts = self.gpu_profiler.render_pass_writes("ShadowCSM").and_then(|w| {
+                    ts_qs.as_ref().map(|qs| wgpu::RenderPassTimestampWrites {
+                        query_set: qs,
+                        beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                        end_of_pass_write_index: w.end_of_pass_write_index,
+                    })
+                });
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("aether shadow csm pass"),
                     color_attachments: &[],
@@ -3899,7 +3947,7 @@ impl ViewportRenderer {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -3937,6 +3985,13 @@ impl ViewportRenderer {
 
         // 3. Geometry & Lighting (Forward+ OR Deferred PBR MRT -> Lighting -> Custom Shader Graphs).
         if opts.mode_2d || opts.render_path == RenderPath::ForwardPlus {
+            let ts = self.gpu_profiler.render_pass_writes("Forward+ HDR").and_then(|w| {
+                ts_qs.as_ref().map(|qs| wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                    end_of_pass_write_index: w.end_of_pass_write_index,
+                })
+            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aether main forward+ hdr pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3956,7 +4011,7 @@ impl ViewportRenderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4085,6 +4140,13 @@ impl ViewportRenderer {
             // DEFERRED PBR PATH:
             // 3a. MRT G-Buffer pass (opaque non-matgraph meshes + meshlet indirect draws).
             {
+                let ts = self.gpu_profiler.render_pass_writes("GBuffer").and_then(|w| {
+                    ts_qs.as_ref().map(|qs| wgpu::RenderPassTimestampWrites {
+                        query_set: qs,
+                        beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                        end_of_pass_write_index: w.end_of_pass_write_index,
+                    })
+                });
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("aether deferred gbuffer pass"),
                     color_attachments: &[
@@ -4124,7 +4186,7 @@ impl ViewportRenderer {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -4194,6 +4256,7 @@ impl ViewportRenderer {
 
             // 3b. Sky + Fullscreen Deferred Lighting pass (no depth attachment so depth_tex can be read).
             {
+                let ts = self.gpu_profiler.render_pass_writes("DeferredLighting");
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("aether deferred sky and lighting pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4206,7 +4269,7 @@ impl ViewportRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -4222,6 +4285,13 @@ impl ViewportRenderer {
 
             // 3c. Forward overlay: custom .matgraph.ron meshes + particles + grid + sprites.
             {
+                let ts = self.gpu_profiler.render_pass_writes("DeferredOverlay").and_then(|w| {
+                    ts_qs.as_ref().map(|qs| wgpu::RenderPassTimestampWrites {
+                        query_set: qs,
+                        beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                        end_of_pass_write_index: w.end_of_pass_write_index,
+                    })
+                });
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("aether deferred forward overlay pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4241,7 +4311,7 @@ impl ViewportRenderer {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -4321,6 +4391,7 @@ impl ViewportRenderer {
 
         // 4. Depth-based half-res SSAO pass (3D mode only).
         if do_ssao {
+            let ts = self.gpu_profiler.render_pass_writes("SSAO");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aether ssao pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4333,7 +4404,7 @@ impl ViewportRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4344,6 +4415,7 @@ impl ViewportRenderer {
 
         // 5. Half-res SSGI + Analytical SDFGI pass.
         if do_gi {
+            let ts = self.gpu_profiler.render_pass_writes("SSGI/SDFGI");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aether ssgi_sdfgi pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4356,7 +4428,7 @@ impl ViewportRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4367,6 +4439,7 @@ impl ViewportRenderer {
 
         // 6. Half-res 24-step CSM Volumetric Fog pass.
         if do_fog {
+            let ts = self.gpu_profiler.render_pass_writes("VolumetricFog");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aether volumetric fog pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4384,7 +4457,7 @@ impl ViewportRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4396,6 +4469,7 @@ impl ViewportRenderer {
         // 7. Multi-pass half-res HDR Bloom (extract -> horizontal Gaussian -> vertical Gaussian).
         if do_bloom {
             {
+                let ts = self.gpu_profiler.render_pass_writes("Bloom");
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("aether bloom extract pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4408,7 +4482,7 @@ impl ViewportRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -4417,6 +4491,7 @@ impl ViewportRenderer {
                 pass.draw(0..3, 0..1);
             }
             {
+                let ts = self.gpu_profiler.render_pass_writes("Bloom");
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("aether bloom blur h pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4429,7 +4504,7 @@ impl ViewportRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -4438,6 +4513,7 @@ impl ViewportRenderer {
                 pass.draw(0..3, 0..1);
             }
             {
+                let ts = self.gpu_profiler.render_pass_writes("Bloom");
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("aether bloom blur v pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4450,7 +4526,7 @@ impl ViewportRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -4462,6 +4538,7 @@ impl ViewportRenderer {
 
         // 8. Post-process tonemap pass (SSAO + GI + Fog + Bloom + Volume Grading + ACES -> Rgba8UnormSrgb).
         {
+            let ts = self.gpu_profiler.render_pass_writes("Tonemap");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aether tonemap pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4474,7 +4551,7 @@ impl ViewportRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4496,6 +4573,7 @@ impl ViewportRenderer {
                 0,
                 bytemuck::bytes_of(&ui_params),
             );
+            let ts = self.gpu_profiler.render_pass_writes("UI Overlay");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aether ui overlay pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4508,7 +4586,7 @@ impl ViewportRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4526,7 +4604,16 @@ impl ViewportRenderer {
             self.hiz.prev_cam_pos = camera.position;
         }
 
+        let readback_slot = self.gpu_profiler.resolve_into(&mut encoder);
         self.queue.submit(std::iter::once(encoder.finish()));
+        self.gpu_profiler
+            .after_submit(readback_slot, &self.device, &self.queue, false);
+
+        let last_timings = self.gpu_profiler.last_timings();
+        let total_ms = self.gpu_profiler.last_total_ms();
+        stats.gpu_frame_us = (total_ms * 1000.0).round().max(0.0) as u32;
+        stats.gpu_passes_timed = last_timings.len() as u32;
+        stats.gpu_hardware_timestamps = last_timings.iter().any(|t| t.hardware_timestamp);
         stats
     }
 
@@ -5761,7 +5848,7 @@ impl ViewportRenderer {
         }
     }
 
-    fn encode_hiz_build(&self, encoder: &mut wgpu::CommandEncoder, clear: bool) {
+    fn encode_hiz_build(&mut self, encoder: &mut wgpu::CommandEncoder, clear: bool) {
         let params =
             create_hiz_dispatch_params(self.hiz.width, self.hiz.height, self.width, self.height, clear);
         for (mip, p) in params.iter().enumerate() {
@@ -5774,18 +5861,20 @@ impl ViewportRenderer {
 
         // Separate compute pass per mip guarantees no intra-pass storage/sampled resource aliasing.
         {
+            let ts = self.gpu_profiler.compute_pass_writes("HiZBuild");
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("aether hiz mip0"),
-                timestamp_writes: None,
+                timestamp_writes: ts,
             });
             cpass.set_pipeline(&self.hiz_from_depth_pipeline);
             cpass.set_bind_group(0, &self.hiz.from_depth_bgs, &[0]);
             cpass.dispatch_workgroups(params[0].info[0].div_ceil(8), params[0].info[1].div_ceil(8), 1);
         }
         for mip in 1..HIZ_MIPS as usize {
+            let ts = self.gpu_profiler.compute_pass_writes("HiZBuild");
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("aether hiz downsample"),
-                timestamp_writes: None,
+                timestamp_writes: ts,
             });
             cpass.set_pipeline(&self.hiz_downsample_pipeline);
             cpass.set_bind_group(

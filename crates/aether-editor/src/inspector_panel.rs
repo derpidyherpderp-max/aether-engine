@@ -8,11 +8,11 @@ use aether_scene::{
     Active, AudioListenerTag, AudioSourceDesc, BehaviorTreeRef, BlueprintRef, BodyType,
     CameraComponent, CameraProjection, Collider2DDesc, Collider2DShape, Collider3DDesc,
     Collider3DShape, EditorCommand, FsmRef, Light2D, Light2DKind, LightComponent, LightKind,
-    MaterialData, MeshRenderer, MeshSource, Name, NavAgentComponent, ParticleEmitterComponent,
-    PostProcessVolume, PrefabInstance, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc,
-    RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D, Tag,
-    TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
-    VoxelTerrainComponent, WorldPartitionComponent,
+    MaterialData, MeshRenderer, MeshSource, Name, NativePluginRef, NavAgentComponent,
+    ParticleEmitterComponent, PostProcessVolume, PrefabInstance, PrimitiveKind, RhaiScriptRef,
+    RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D,
+    Tag, TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
+    VoxelTerrainComponent, WasmScriptRef, WorldPartitionComponent,
 };
 use egui::{Button, Color32, ComboBox, CornerRadius, DragValue, RichText, ScrollArea, Slider, Stroke, TextEdit};
 use glam::{Vec2, Vec3};
@@ -118,6 +118,7 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut pending_open_terrain = false;
     let mut pending_open_ai = false;
     let mut pending_open_ui = false;
+    let mut pending_open_plugins = false;
     let mut remove_mesh = false;
     let mut remove_light = false;
     let mut remove_cam = false;
@@ -135,6 +136,8 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut remove_col2d = false;
     let mut remove_bp = false;
     let mut remove_rhai = false;
+    let mut remove_wasm = false;
+    let mut remove_plugin = false;
     let mut remove_audio = false;
     let mut remove_listener = false;
     let mut remove_terrain = false;
@@ -1662,6 +1665,76 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
 
+            // WasmScriptRef Card
+            if let Some(mut ws) = app
+                .scene
+                .world
+                .get::<&WasmScriptRef>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                let tel = app.wasm.module_telemetry(&ws.path).cloned();
+                theme::card_frame().show(ui, |ui| {
+                    remove_wasm = section_header(ui, "WASM Script", theme::ACCENT_VIOLET, true);
+                    changed |= ui.checkbox(&mut ws.enabled, "Enabled").changed();
+                    changed |= ui.text_edit_singleline(&mut ws.path).changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Fuel Budget").size(10.0).color(theme::TEXT_MUTED));
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut ws.fuel_budget)
+                                    .range(1_000..=10_000_000)
+                                    .speed(1_000.0),
+                            )
+                            .changed();
+                    });
+                    if let Some(ref t) = tel {
+                        ui.label(
+                            RichText::new(format!(
+                                "Rev #{} · {} fuel · {} traps",
+                                t.revision, t.last_fuel_used, t.total_traps
+                            ))
+                            .monospace()
+                            .size(9.5)
+                            .color(if t.total_traps > 0 {
+                                theme::ACCENT_RED
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
+                        );
+                    }
+                    if ui.small_button("Open Plugins & WASM").clicked() {
+                        pending_open_plugins = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, ws);
+                }
+            }
+
+            // NativePluginRef Card
+            if let Some(mut np) = app
+                .scene
+                .world
+                .get::<&NativePluginRef>(entity)
+                .ok()
+                .map(|c| (*c).clone())
+            {
+                let mut changed = false;
+                theme::card_frame().show(ui, |ui| {
+                    remove_plugin = section_header(ui, "Native Plugin", theme::ACCENT_TEAL, true);
+                    changed |= ui.checkbox(&mut np.enabled, "Enabled").changed();
+                    changed |= ui.text_edit_singleline(&mut np.library_path).changed();
+                    if ui.small_button("Open Plugins & WASM").clicked() {
+                        pending_open_plugins = true;
+                    }
+                });
+                if changed {
+                    let _ = app.scene.world.insert_one(entity, np);
+                }
+            }
+
             ui.add_space(6.0);
 
             // "+ Add Component" popover
@@ -1840,6 +1913,27 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                             );
                             ui.close();
                         }
+                        if ui.button("WASM Script").clicked() {
+                            let _ = app.scene.world.insert_one(
+                                entity,
+                                WasmScriptRef {
+                                    path: "scripts/orbital_beacon.wat".to_string(),
+                                    enabled: true,
+                                    fuel_budget: 500_000,
+                                },
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Native Plugin").clicked() {
+                            let _ = app.scene.world.insert_one(
+                                entity,
+                                NativePluginRef {
+                                    library_path: app.plugins_editor.plugin_path.clone(),
+                                    enabled: true,
+                                },
+                            );
+                            ui.close();
+                        }
                         if ui.button("Audio Source").clicked() {
                             let _ = app.scene.world.insert_one(entity, AudioSourceDesc::default());
                             ui.close();
@@ -1904,6 +1998,13 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     if remove_rhai {
         let _ = app.scene.world.remove_one::<RhaiScriptRef>(entity);
     }
+    if remove_wasm {
+        let _ = app.scene.world.remove_one::<WasmScriptRef>(entity);
+        app.started_wasm.remove(&entity);
+    }
+    if remove_plugin {
+        let _ = app.scene.world.remove_one::<NativePluginRef>(entity);
+    }
     if remove_audio {
         let _ = app.scene.world.remove_one::<AudioSourceDesc>(entity);
     }
@@ -1960,6 +2061,9 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if pending_open_ui {
         focus_tab(&mut app.dock_state, EditorTab::UiDesigner);
+    }
+    if pending_open_plugins {
+        focus_tab(&mut app.dock_state, EditorTab::Plugins);
     }
 }
 

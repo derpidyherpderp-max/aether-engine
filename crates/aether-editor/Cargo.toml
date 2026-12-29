@@ -18,6 +18,10 @@ aether-fx.workspace = true
 aether-terrain.workspace = true
 aether-ai.workspace = true
 aether-ui.workspace = true
+aether-pak.workspace = true
+aether-wasm.workspace = true
+aether-plugin.workspace = true
+aether-export.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 egui = { workspace = true, features = ["default_fonts"] }

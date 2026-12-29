@@ -5,15 +5,18 @@
 pub mod camera;
 pub mod context;
 pub mod error;
+pub mod gpu_profiler;
 pub mod graph;
 pub mod ibl;
 mod m3_gpu;
 pub mod shaders;
 pub mod viewport;
 
+pub use aether_core::GpuPassTiming;
 pub use camera::ViewportCamera;
 pub use context::GpuContext;
 pub use error::RenderError;
+pub use gpu_profiler::GpuTimestampProfiler;
 pub use graph::{
     AliasedSlot, AliasingPlan, RenderGraph, RenderPassId, RenderPassNode, TransientResourceSpec,
 };
@@ -1787,5 +1790,181 @@ mod tests {
             },
         );
         assert_eq!(after_remove.dynamic_meshes, 0);
+    }
+
+    #[test]
+    fn gpu_timestamp_profiler_records_real_pass_timings_on_headless_device() {
+        let ctx = GpuContext::new_headless().expect("headless gpu context");
+        let (w, h) = (320u32, 240u32);
+        let mut renderer = ViewportRenderer::new_headless(&ctx, w, h).expect("viewport renderer");
+        let mut assets = AssetServer::new(PathBuf::from("."));
+
+        let mut scene = Scene::new("gpu_profiler_test");
+        let floor = scene.spawn_entity("Floor");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(floor).unwrap();
+            tf.scale = Vec3::new(16.0, 1.0, 16.0);
+        }
+        let _ = scene.world.insert_one(
+            floor,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Plane),
+                material: MaterialData {
+                    base_color: [0.35, 0.36, 0.38, 1.0],
+                    roughness: 0.85,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+        let cube = scene.spawn_entity("Cube");
+        {
+            let mut tf = scene.world.get::<&mut Transform>(cube).unwrap();
+            tf.position = Vec3::new(0.0, 0.8, 0.0);
+            tf.scale = Vec3::splat(1.4);
+        }
+        let _ = scene.world.insert_one(
+            cube,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Cube),
+                material: MaterialData {
+                    base_color: [0.85, 0.25, 0.2, 1.0],
+                    metallic: 0.2,
+                    roughness: 0.4,
+                    ..Default::default()
+                },
+                cast_shadows: true,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+        spawn_sun(&mut scene);
+        scene.propagate_transforms();
+
+        let camera = ViewportCamera::from_look_at(
+            Vec3::new(0.0, 2.0, 5.0),
+            Vec3::new(0.0, 0.7, 0.0),
+            Vec3::Y,
+            55.0,
+        );
+
+        let hw_supported = renderer.supports_gpu_timestamps();
+        let is_lavapipe = ctx.adapter_name.to_ascii_lowercase().contains("llvmpipe")
+            || ctx.adapter_name.to_ascii_lowercase().contains("lavapipe");
+        if is_lavapipe {
+            assert!(
+                hw_supported,
+                "expected TIMESTAMP_QUERY support on Lavapipe ({})",
+                ctx.adapter_name
+            );
+        } else if !hw_supported {
+            eprintln!(
+                "note: adapter '{}' does not expose TIMESTAMP_QUERY; testing software pass-list fallback",
+                ctx.adapter_name
+            );
+        }
+
+        for path in [RenderPath::ForwardPlus, RenderPath::Deferred] {
+            let opts = RenderOptions {
+                render_path: path,
+                show_grid: true,
+                enable_csm: true,
+                enable_ssao: true,
+                enable_gi: true,
+                enable_volumetric_fog: true,
+                enable_bloom: true,
+                show_ui_overlay: false,
+                ..Default::default()
+            };
+
+            let mut last_stats = RenderStats::default();
+            for _ in 0..3 {
+                last_stats = renderer.render_scene(&scene, &mut assets, &camera, &opts);
+            }
+            renderer.flush_gpu_timings();
+
+            let timings = renderer.last_gpu_timings();
+            assert!(
+                !timings.is_empty(),
+                "{path:?}: expected non-empty GPU pass timings after flush"
+            );
+            assert!(
+                last_stats.gpu_passes_timed > 0,
+                "{path:?}: expected RenderStats.gpu_passes_timed > 0 across 3 frames, got {:?}",
+                last_stats
+            );
+            assert!(
+                last_stats.gpu_frame_ms().is_finite() && last_stats.gpu_frame_ms() >= 0.0,
+                "{path:?}: expected finite non-negative gpu_frame_ms, got {}",
+                last_stats.gpu_frame_ms()
+            );
+
+            // Check no duplicate pass names after aggregation.
+            let mut seen = std::collections::HashSet::new();
+            for entry in timings {
+                assert!(
+                    seen.insert(entry.name.as_str()),
+                    "{path:?}: duplicate aggregated pass name '{}'",
+                    entry.name
+                );
+                assert!(
+                    entry.duration_ms.is_finite() && entry.duration_ms >= 0.0,
+                    "{path:?}: invalid duration for '{}': {}",
+                    entry.name,
+                    entry.duration_ms
+                );
+                if hw_supported {
+                    assert!(
+                        entry.hardware_timestamp,
+                        "{path:?}: expected hardware_timestamp=true for '{}'",
+                        entry.name
+                    );
+                } else {
+                    assert!(!entry.hardware_timestamp);
+                    assert_eq!(entry.duration_ms, 0.0);
+                }
+            }
+
+            let expected_passes: &[&str] = match path {
+                RenderPath::ForwardPlus => &[
+                    "ClusteredLights",
+                    "ShadowCSM",
+                    "Forward+ HDR",
+                    "SSAO",
+                    "SSGI/SDFGI",
+                    "VolumetricFog",
+                    "Bloom",
+                    "Tonemap",
+                    "HiZBuild",
+                ],
+                RenderPath::Deferred => &[
+                    "ClusteredLights",
+                    "ShadowCSM",
+                    "GBuffer",
+                    "DeferredLighting",
+                    "DeferredOverlay",
+                    "SSAO",
+                    "SSGI/SDFGI",
+                    "VolumetricFog",
+                    "Bloom",
+                    "Tonemap",
+                    "HiZBuild",
+                ],
+            };
+            for &name in expected_passes {
+                assert!(
+                    timings.iter().any(|t| t.name == name),
+                    "{path:?}: missing pass '{name}' in timings: {timings:?}"
+                );
+            }
+            if hw_supported {
+                assert!(
+                    last_stats.gpu_hardware_timestamps,
+                    "{path:?}: expected RenderStats.gpu_hardware_timestamps == true"
+                );
+            }
+        }
     }
 }

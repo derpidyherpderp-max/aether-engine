@@ -621,6 +621,7 @@ fn show_mini_canvas(state: &mut UiEditorState, ui: &mut egui::Ui, width: f32, he
                 );
             }
 
+            let wclip = painter.with_clip_rect(nr.intersect(rect));
             match &node.widget {
                 UiWidget::Label { text, color, font_scale, align } => {
                     let a2 = match align {
@@ -633,7 +634,7 @@ fn show_mini_canvas(state: &mut UiEditorState, ui: &mut egui::Ui, width: f32, he
                         TextAlign::Center => nr.center(),
                         TextAlign::Right => Pos2::new(nr.right() - 2.0, nr.center().y),
                     };
-                    painter.text(
+                    wclip.text(
                         p,
                         a2,
                         text,
@@ -642,7 +643,7 @@ fn show_mini_canvas(state: &mut UiEditorState, ui: &mut egui::Ui, width: f32, he
                     );
                 }
                 UiWidget::Button { text, text_color, .. } => {
-                    painter.text(
+                    wclip.text(
                         nr.center(),
                         Align2::CENTER_CENTER,
                         text,
@@ -651,15 +652,15 @@ fn show_mini_canvas(state: &mut UiEditorState, ui: &mut egui::Ui, width: f32, he
                     );
                 }
                 UiWidget::ProgressBar { value, min, max, fill_color, track_color, label } => {
-                    painter.rect_filled(nr, CornerRadius::same(cr), to_color32(*track_color));
+                    wclip.rect_filled(nr, CornerRadius::same(cr), to_color32(*track_color));
                     let frac = ((*value - *min) / (*max - *min).max(0.001)).clamp(0.0, 1.0);
-                    painter.rect_filled(
+                    wclip.rect_filled(
                         Rect::from_min_size(nr.min, egui::vec2(nr.width() * frac, nr.height())),
                         CornerRadius::same(cr),
                         to_color32(*fill_color),
                     );
                     if !label.is_empty() {
-                        painter.text(
+                        wclip.text(
                             nr.center(),
                             Align2::CENTER_CENTER,
                             label,
@@ -671,12 +672,12 @@ fn show_mini_canvas(state: &mut UiEditorState, ui: &mut egui::Ui, width: f32, he
                 UiWidget::Slider { value, min, max, fill_color, handle_color, .. } => {
                     let frac = ((*value - *min) / (*max - *min).max(0.001)).clamp(0.0, 1.0);
                     let cy = nr.center().y;
-                    painter.line_segment(
+                    wclip.line_segment(
                         [Pos2::new(nr.left(), cy), Pos2::new(nr.right(), cy)],
                         Stroke::new(3.0, Color32::from_rgb(0x28, 0x35, 0x48)),
                     );
                     let hx = nr.left() + nr.width() * frac;
-                    painter.line_segment(
+                    wclip.line_segment(
                         [Pos2::new(nr.left(), cy), Pos2::new(hx, cy)],
                         Stroke::new(3.0, to_color32(*fill_color)),
                     );
@@ -688,11 +689,11 @@ fn show_mini_canvas(state: &mut UiEditorState, ui: &mut egui::Ui, width: f32, he
                         Pos2::new(nr.left() + 2.0, nr.center().y - box_s * 0.5),
                         egui::vec2(box_s, box_s),
                     );
-                    painter.rect_stroke(br, CornerRadius::same(2), Stroke::new(1.0, theme::TEXT_MUTED), StrokeKind::Inside);
+                    wclip.rect_stroke(br, CornerRadius::same(2), Stroke::new(1.0, theme::TEXT_MUTED), StrokeKind::Inside);
                     if *checked {
-                        painter.rect_filled(br.shrink(2.0), CornerRadius::same(1), to_color32(*check_color));
+                        wclip.rect_filled(br.shrink(2.0), CornerRadius::same(1), to_color32(*check_color));
                     }
-                    painter.text(
+                    wclip.text(
                         Pos2::new(br.right() + 4.0, nr.center().y),
                         Align2::LEFT_CENTER,
                         label,
@@ -701,7 +702,7 @@ fn show_mini_canvas(state: &mut UiEditorState, ui: &mut egui::Ui, width: f32, he
                     );
                 }
                 UiWidget::Image { color, .. } => {
-                    painter.rect_filled(nr, CornerRadius::same(cr), to_color32(*color));
+                    wclip.rect_filled(nr, CornerRadius::same(cr), to_color32(*color));
                 }
                 UiWidget::Panel | UiWidget::Spacer { .. } => {}
             }

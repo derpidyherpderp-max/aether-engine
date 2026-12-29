@@ -16,11 +16,14 @@ use aether_assets::{AssetServer, MeshData};
 use aether_audio::{AudioBus, AudioEngine, SoundInstanceId};
 use aether_core::hecs::Entity;
 use aether_core::{
-    ConsoleLogBuffer, EngineTime, EntityGuid, InputMap, InputState, SignalBus, SignalPayload,
+    ConsoleLogBuffer, EngineTime, EntityGuid, FrameProfiler, GpuPassTiming, InputMap, InputState,
+    SignalBus, SignalPayload, SpanCategory,
 };
 use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
+use aether_pak::PakStats;
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
+use aether_plugin::PluginHost;
 use aether_render::{
     GpuContext, RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportCamera,
     ViewportRenderer,
@@ -28,10 +31,11 @@ use aether_render::{
 use aether_scene::{
     load_scene_ron, resolve_post_process, Active, AudioListenerTag, AudioSourceDesc,
     BehaviorTreeRef, BlueprintRef, CameraComponent, CameraProjection, FsmRef, GlobalTransform,
-    LightComponent, MeshRenderer, NavAgentComponent, ParticleEmitterComponent, ResolvedCameraPose,
-    ResolvedPostProcess, RhaiScriptRef, Scene, SequencePlayerRef, SkinnedMesh, SplineComponent,
-    Sprite2D, TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCameraBrain,
-    VoxelTerrainComponent, WorldPartitionComponent,
+    LightComponent, MeshRenderer, NativePluginRef, NavAgentComponent, ParticleEmitterComponent,
+    ResolvedCameraPose, ResolvedPostProcess, RhaiScriptRef, Scene, SequencePlayerRef,
+    SerializedScene, SkinnedMesh, SplineComponent, Sprite2D, TerrainComponent, Tilemap2D,
+    Transform, UiCanvasComponent, VirtualCameraBrain, VoxelTerrainComponent, WasmScriptRef,
+    WorldPartitionComponent,
 };
 use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
@@ -43,6 +47,7 @@ use aether_terrain::{
     TerrainAsset, VoxelVolume, WorldPartitionConfig, WorldPartitionGrid, WorldPartitionStats,
 };
 use aether_ui::{build_ui_draw_list, compute_layout, UiDocument, UiInteractionState};
+use aether_wasm::WasmScriptRuntime;
 use anyhow::{Context, Result};
 use glam::{Quat, Vec2, Vec3};
 
@@ -57,6 +62,8 @@ const MAX_FIXED_SUBSTEPS: usize = 8;
 pub struct RunnerConfig {
     pub scene_path: Option<PathBuf>,
     pub assets_root: Option<PathBuf>,
+    pub pak_path: Option<PathBuf>,
+    pub plugin_paths: Vec<PathBuf>,
     pub width: u32,
     pub height: u32,
     pub show_grid: bool,
@@ -72,6 +79,8 @@ impl Default for RunnerConfig {
         Self {
             scene_path: None,
             assets_root: None,
+            pak_path: None,
+            plugin_paths: Vec::new(),
             width: 1280,
             height: 720,
             show_grid: false,
@@ -183,6 +192,9 @@ pub struct GameRunner {
     pub logs: ConsoleLogBuffer,
     pub audio: AudioEngine,
     pub rhai: RhaiScriptRuntime,
+    pub wasm: WasmScriptRuntime,
+    pub plugins: PluginHost,
+    pub profiler: FrameProfiler,
     pub show_grid: bool,
     pub show_navmesh: bool,
     pub show_ui_overlay: bool,
@@ -195,6 +207,11 @@ pub struct GameRunner {
     blueprint_instances: HashMap<Entity, (String, BlueprintInstance)>,
     rhai_bindings: HashMap<Entity, String>,
     started_rhai: HashSet<Entity>,
+    started_wasm: HashSet<Entity>,
+    wasm_loaded_paths: HashSet<String>,
+    failed_wasm_scripts: HashSet<String>,
+    plugin_loaded_paths: HashSet<PathBuf>,
+    failed_plugin_paths: HashSet<PathBuf>,
     started_audio: HashSet<Entity>,
     active_audio_emitters: HashMap<Entity, SoundInstanceId>,
     loaded_material_graphs: HashMap<String, MaterialGraph>,
@@ -255,31 +272,79 @@ impl GameRunner {
     }
 
     fn from_config_inner(config: &RunnerConfig, force_headless_audio: bool) -> Result<Self> {
-        let (scene, resolved_scene_path) = if let Some(explicit) = &config.scene_path {
-            let loaded = load_scene_ron(explicit)
-                .with_context(|| format!("failed to load scene {}", explicit.display()))?;
-            (loaded, Some(explicit.clone()))
+        let inferred_assets_root = match &config.assets_root {
+            Some(root) => root.clone(),
+            None => config
+                .scene_path
+                .as_deref()
+                .map(infer_assets_root)
+                .unwrap_or_else(default_assets_root),
+        };
+
+        let mut assets = AssetServer::new(&inferred_assets_root);
+        if inferred_assets_root.is_dir() {
+            if let Err(err) = assets.scan() {
+                tracing::warn!(
+                    "AssetServer scan failed for {}: {err}",
+                    inferred_assets_root.display()
+                );
+            }
+        }
+
+        if let Some(pak_path) = &config.pak_path {
+            let stats: PakStats = assets
+                .mount_pak(pak_path)
+                .with_context(|| format!("failed to mount pak archive {}", pak_path.display()))?;
+            tracing::info!(
+                "Mounted pak archive {} ({} entries, {} bytes, {:.1}% savings)",
+                pak_path.display(),
+                stats.entry_count,
+                stats.archive_size_bytes,
+                stats.savings_percent()
+            );
+        }
+
+        let scene = if let Some(explicit) = &config.scene_path {
+            if explicit.is_file() {
+                load_scene_ron(explicit)
+                    .with_context(|| format!("failed to load scene {}", explicit.display()))?
+            } else if config.pak_path.is_some() {
+                let rel = explicit.to_string_lossy().replace('\\', "/");
+                let text = assets
+                    .read_to_string(&rel)
+                    .with_context(|| format!("failed to read scene '{rel}' from pak/assets"))?;
+                let serialized: SerializedScene = ron::from_str(&text)
+                    .with_context(|| format!("failed to parse scene RON '{rel}'"))?;
+                serialized
+                    .into_scene()
+                    .with_context(|| format!("failed to instantiate scene '{rel}'"))?
+            } else {
+                load_scene_ron(explicit)
+                    .with_context(|| format!("failed to load scene {}", explicit.display()))?
+            }
+        } else if config.pak_path.is_some() && assets.has_asset("scenes/demo_3d.aether.ron") {
+            let rel = "scenes/demo_3d.aether.ron";
+            let text = assets
+                .read_to_string(rel)
+                .with_context(|| format!("failed to read default scene '{rel}' from pak/assets"))?;
+            let serialized: SerializedScene = ron::from_str(&text)
+                .with_context(|| format!("failed to parse default scene RON '{rel}'"))?;
+            serialized
+                .into_scene()
+                .with_context(|| format!("failed to instantiate default scene '{rel}'"))?
         } else {
             let candidate = default_scene_path();
             if candidate.exists() {
-                let loaded = load_scene_ron(&candidate)
-                    .with_context(|| format!("failed to load default scene {}", candidate.display()))?;
-                (loaded, Some(candidate))
+                load_scene_ron(&candidate).with_context(|| {
+                    format!("failed to load default scene {}", candidate.display())
+                })?
             } else {
                 tracing::info!(
                     "Default scene {} not found; launching programmatic 3D showcase",
                     candidate.display()
                 );
-                (showcase::build_demo_3d_scene(), None)
+                showcase::build_demo_3d_scene()
             }
-        };
-
-        let assets_root = match &config.assets_root {
-            Some(root) => root.clone(),
-            None => resolved_scene_path
-                .as_deref()
-                .map(infer_assets_root)
-                .unwrap_or_else(default_assets_root),
         };
 
         let audio = if force_headless_audio {
@@ -288,9 +353,9 @@ impl GameRunner {
             AudioEngine::new()
         };
 
-        let mut runner = Self::from_scene_with_audio(
+        let mut runner = Self::from_scene_with_assets(
             scene,
-            assets_root,
+            assets,
             config.show_grid,
             config.fixed_dt,
             audio,
@@ -299,6 +364,14 @@ impl GameRunner {
         runner.show_ui_overlay = config.show_ui_overlay;
         runner.render_path = config.render_path;
         runner.shading_mode = config.shading_mode;
+
+        for plugin_path in &config.plugin_paths {
+            runner.plugins.load_plugin(plugin_path).with_context(|| {
+                format!("failed to load native plugin {}", plugin_path.display())
+            })?;
+            runner.plugin_loaded_paths.insert(plugin_path.clone());
+        }
+
         Ok(runner)
     }
 
@@ -309,13 +382,12 @@ impl GameRunner {
 
     /// Builds a runner directly from an in-memory [`Scene`] using the provided [`AudioEngine`].
     pub fn from_scene_with_audio(
-        mut scene: Scene,
+        scene: Scene,
         assets_root: PathBuf,
         show_grid: bool,
         fixed_dt: f32,
         audio: AudioEngine,
     ) -> Self {
-        scene.propagate_transforms();
         let mut assets = AssetServer::new(&assets_root);
         if assets_root.is_dir() {
             if let Err(err) = assets.scan() {
@@ -325,20 +397,23 @@ impl GameRunner {
                 );
             }
         }
+        Self::from_scene_with_assets(scene, assets, show_grid, fixed_dt, audio)
+    }
+
+    fn from_scene_with_assets(
+        mut scene: Scene,
+        assets: AssetServer,
+        show_grid: bool,
+        fixed_dt: f32,
+        audio: AudioEngine,
+    ) -> Self {
+        scene.propagate_transforms();
         let mut time = EngineTime::new();
         if fixed_dt.is_finite() && fixed_dt > 0.0 {
             time.fixed_dt = fixed_dt;
         }
         let mode_2d = detect_2d_mode(&scene);
-        let input_path = assets_root.join("input/gameplay.input.ron");
-        let input_map = if input_path.exists() {
-            InputMap::load_ron(&input_path).unwrap_or_else(|err| {
-                tracing::warn!("failed to load {}: {err}; using default input map", input_path.display());
-                InputMap::preset_default_gameplay()
-            })
-        } else {
-            InputMap::preset_default_gameplay()
-        };
+        let input_map = load_input_map(&assets);
 
         Self {
             scene,
@@ -351,6 +426,9 @@ impl GameRunner {
             logs: ConsoleLogBuffer::new(),
             audio,
             rhai: RhaiScriptRuntime::new(),
+            wasm: WasmScriptRuntime::default(),
+            plugins: PluginHost::new(),
+            profiler: FrameProfiler::new(),
             show_grid,
             show_navmesh: false,
             show_ui_overlay: true,
@@ -363,6 +441,11 @@ impl GameRunner {
             blueprint_instances: HashMap::new(),
             rhai_bindings: HashMap::new(),
             started_rhai: HashSet::new(),
+            started_wasm: HashSet::new(),
+            wasm_loaded_paths: HashSet::new(),
+            failed_wasm_scripts: HashSet::new(),
+            plugin_loaded_paths: HashSet::new(),
+            failed_plugin_paths: HashSet::new(),
             started_audio: HashSet::new(),
             active_audio_emitters: HashMap::new(),
             loaded_material_graphs: HashMap::new(),
@@ -418,6 +501,26 @@ impl GameRunner {
     /// Returns render stats from the most recent frame rendered with [`Self::render_into`].
     pub fn last_render_stats(&self) -> RenderStats {
         self.last_render_stats
+    }
+
+    /// Returns the most recently recorded per-pass GPU timings.
+    pub fn last_gpu_timings(&self) -> &[GpuPassTiming] {
+        self.profiler.last_gpu_passes()
+    }
+
+    /// Returns the total number of entries across all mounted `.aetherpak` bundles.
+    pub fn pak_entry_count(&self) -> usize {
+        self.assets.pak_entry_count()
+    }
+
+    /// Returns the number of compiled WebAssembly script modules loaded in the runtime.
+    pub fn wasm_module_count(&self) -> usize {
+        self.wasm.module_count()
+    }
+
+    /// Returns the number of loaded native hot-reloadable gameplay plugins.
+    pub fn loaded_plugin_count(&self) -> usize {
+        self.plugins.plugins().len()
     }
 
     /// Returns the number of cached compiled Blueprint programs.
@@ -567,6 +670,8 @@ impl GameRunner {
         self.mode_2d = detect_2d_mode(&self.scene);
 
         self.sync_script_assets();
+        self.sync_wasm_scripts();
+        self.sync_native_plugins();
         self.sync_material_graphs();
         self.sync_fx_systems();
         self.sync_world_assets();
@@ -612,6 +717,9 @@ impl GameRunner {
             }
         }
 
+        // Fire WASM on_start once per entity in deterministic entity-id order.
+        self.run_pending_wasm_starts();
+
         self.sync_ai_agents();
         self.step_world_partition();
         self.step_skinned_meshes(0.0);
@@ -633,7 +741,9 @@ impl GameRunner {
         self.time.delta_secs = clamped_dt;
         self.time.elapsed_secs += f64::from(clamped_dt);
         self.time.frame_count += 1;
+        self.profiler.begin_frame();
         self.step_sim(clamped_dt);
+        self.profiler.end_frame();
     }
 
     /// Advances timing by `raw_dt` and runs up to `MAX_FIXED_SUBSTEPS` fixed simulation steps.
@@ -655,6 +765,8 @@ impl GameRunner {
 
     fn step_sim(&mut self, dt: f32) {
         self.sync_script_assets();
+        self.sync_wasm_scripts();
+        self.sync_native_plugins();
         self.sync_material_graphs();
         self.sync_fx_systems();
         if !self.world_synced {
@@ -662,10 +774,13 @@ impl GameRunner {
         }
 
         // 1. Advance unified 3D & 2D physics worlds.
+        self.profiler.begin_span("Physics", SpanCategory::Physics);
         self.physics3d.step(dt, &mut self.scene, &mut self.signals);
         self.physics2d.step(dt, &mut self.scene, &mut self.signals);
+        self.profiler.end_span();
 
         // 2. Drain queued signals (firing Blueprint OnCollision & matching OnSignal handlers).
+        self.profiler.begin_span("Signals", SpanCategory::Simulation);
         let pending_signals = self.signals.drain();
         if !pending_signals.is_empty() {
             let bp_entities = self.sorted_blueprint_entities();
@@ -692,18 +807,21 @@ impl GameRunner {
                 }
             }
         }
+        self.profiler.end_span();
 
         // 3. Step timeline sequences before Blueprints/Rhai so additive gameplay scripts stay harmonious
         //    while emitted EventSignals remain visible on SignalBus until the next step's drain.
+        self.profiler.begin_span("Sequences", SpanCategory::Simulation);
         self.step_sequences(dt);
+        self.profiler.end_span();
 
-        // 4. Fire Blueprint OnUpdate for every enabled Blueprint entity.
+        // 4. Fire Blueprint OnUpdate and Rhai on_update for every enabled scripted entity.
+        self.profiler.begin_span("Scripts", SpanCategory::Script);
         let bp_entities = self.sorted_blueprint_entities();
         for entity in bp_entities {
             self.fire_blueprint_event(entity, &BpEvent::OnUpdate);
         }
 
-        // 5. Fire Rhai on_update for every enabled Rhai entity.
         let rhai_entities = self.sorted_rhai_entities();
         for entity in rhai_entities {
             if let Some(script_key) = self.rhai_bindings.get(&entity).cloned() {
@@ -728,21 +846,112 @@ impl GameRunner {
                 }
             }
         }
+        self.profiler.end_span();
 
-        // 6. Step World Partition streaming & AI (FSM + BehaviorTree + Crowd steering).
+        // 5. Tick sandboxed WASM script entities (fuel-metered via wasmtime).
+        self.profiler.begin_span("Wasm", SpanCategory::Wasm);
+        self.run_pending_wasm_starts();
+        let wasm_entities = self.sorted_wasm_entities();
+        for (entity, path, fuel_budget) in wasm_entities {
+            if !self.wasm.has_module(&path) {
+                continue;
+            }
+            let guid = self.scene.guid_of(entity).unwrap_or_default();
+            let mut host = SceneScriptHost::new(
+                &mut self.scene,
+                &mut self.physics3d,
+                &mut self.physics2d,
+                &mut self.signals,
+                &self.input,
+                &self.logs,
+                entity,
+                guid,
+                dt,
+                self.time.elapsed_secs as f32,
+            );
+            if let Err(err) = self
+                .wasm
+                .run_on_update_with_fuel(guid.0, &path, dt, fuel_budget, &mut host)
+            {
+                self.logs
+                    .error("wasm", format!("on_update failed for '{path}': {err}"));
+            }
+        }
+        self.profiler.end_span();
+
+        // 6. Poll native plugin hot-reload and tick all loaded native plugins.
+        self.profiler.begin_span("Plugins", SpanCategory::Plugin);
+        for reload_res in self.plugins.poll_hot_reload() {
+            match reload_res {
+                Ok(ev) => {
+                    self.logs.info(
+                        "plugin",
+                        format!(
+                            "hot-reloaded '{}' v{} (rev #{}, {} bytes state)",
+                            ev.name, ev.new_version, ev.reload_count, ev.state_bytes_preserved
+                        ),
+                    );
+                }
+                Err(err) => {
+                    self.logs
+                        .error("plugin", format!("hot-reload failed: {err}"));
+                }
+            }
+        }
+        if !self.plugins.plugins().is_empty() {
+            let host_entity = self
+                .sorted_native_plugin_entities()
+                .into_iter()
+                .next()
+                .or_else(|| {
+                    self.scene
+                        .world
+                        .query::<Entity>()
+                        .iter()
+                        .min_by_key(|e| e.to_bits())
+                });
+            if let Some(entity) = host_entity {
+                let guid = self.scene.guid_of(entity).unwrap_or_default();
+                let mut host = SceneScriptHost::new(
+                    &mut self.scene,
+                    &mut self.physics3d,
+                    &mut self.physics2d,
+                    &mut self.signals,
+                    &self.input,
+                    &self.logs,
+                    entity,
+                    guid,
+                    dt,
+                    self.time.elapsed_secs as f32,
+                );
+                for (id, err) in self.plugins.tick_all(&mut host, dt) {
+                    self.logs
+                        .error("plugin", format!("{id} tick failed: {err}"));
+                }
+            }
+        }
+        self.profiler.end_span();
+
+        // 7. Step World Partition streaming & AI (FSM + BehaviorTree + Crowd steering).
+        self.profiler.begin_span("AI", SpanCategory::Ai);
         self.step_world_partition();
         self.sync_ai_agents();
         self.step_ai(dt);
+        self.profiler.end_span();
 
-        // 7. Step skeletal animation state machines & clips, writing skinning matrices.
+        // 8. Step skeletal animation state machines & clips, writing skinning matrices.
+        self.profiler.begin_span("Animation", SpanCategory::Simulation);
         self.step_skinned_meshes(dt);
+        self.profiler.end_span();
 
-        // 8. Propagate final world transforms, refresh 2D mode, step virtual cameras, sync spatial audio & decay meters.
+        // 9. Propagate final world transforms, refresh 2D mode, step virtual cameras, sync spatial audio & decay meters.
+        self.profiler.begin_span("SceneSync", SpanCategory::Simulation);
         self.scene.propagate_transforms();
         self.mode_2d = detect_2d_mode(&self.scene);
         self.active_vcam_pose = self.virtual_camera_brain.evaluate(&self.scene, dt);
         self.sync_audio(false);
         self.audio.tick_meters(dt);
+        self.profiler.end_span();
     }
 
     /// Ensures all active entities with `BlueprintRef` or `RhaiScriptRef` have compiled assets
@@ -767,8 +976,7 @@ impl GameRunner {
 
         for (entity, path) in bp_refs {
             if !self.blueprint_programs.contains_key(&path) {
-                let full_path = self.resolve_asset_path(&path);
-                match self.load_and_compile_blueprint(&full_path) {
+                match self.load_and_compile_blueprint(&path) {
                     Ok(program) => {
                         self.blueprint_programs.insert(path.clone(), program);
                     }
@@ -809,17 +1017,135 @@ impl GameRunner {
             .retain(|e| live_rhai_entities.contains(e));
 
         for (entity, path) in rhai_refs {
-            let full_path = self.resolve_asset_path(&path);
-            let key = full_path.to_string_lossy().into_owned();
+            let key = path.clone();
             if !self.rhai.has_script(&key) {
-                if let Err(diag) = self.rhai.load_file(&full_path) {
-                    self.logs.error("rhai", format!("{path}: {}", diag.message));
-                    continue;
+                match self.assets.read_to_string(&path) {
+                    Ok(code) => {
+                        if let Err(diag) = self.rhai.compile_source(key.clone(), &code) {
+                            self.logs.error("rhai", format!("{path}: {}", diag.message));
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        self.logs.error("rhai", format!("{path}: {err}"));
+                        continue;
+                    }
                 }
             }
             let prev = self.rhai_bindings.insert(entity, key.clone());
             if prev.as_deref() != Some(key.as_str()) {
                 self.started_rhai.remove(&entity);
+            }
+        }
+    }
+
+    /// Loads any referenced `WasmScriptRef` modules from disk or mounted `.aetherpak` bundles.
+    fn sync_wasm_scripts(&mut self) {
+        let wasm_refs = self.sorted_wasm_entities();
+        let live_entities: HashSet<Entity> = wasm_refs.iter().map(|(e, _, _)| *e).collect();
+        self.started_wasm.retain(|e| live_entities.contains(e));
+        self.wasm_loaded_paths.retain(|p| self.wasm.has_module(p));
+
+        for (_, path, _) in wasm_refs {
+            if self.wasm_loaded_paths.contains(&path) || self.failed_wasm_scripts.contains(&path) {
+                continue;
+            }
+            if self.wasm.has_module(&path) {
+                self.wasm_loaded_paths.insert(path);
+                continue;
+            }
+            match self.assets.read_bytes(&path) {
+                Ok(bytes) => match self.wasm.load_bytes(&path, &bytes) {
+                    Ok(()) => {
+                        self.wasm_loaded_paths.insert(path);
+                    }
+                    Err(err) => {
+                        self.failed_wasm_scripts.insert(path.clone());
+                        let msg = format!("failed to compile WASM module '{path}': {err}");
+                        self.logs.error("wasm", msg.clone());
+                        tracing::warn!(target: "aether_runtime::wasm", "{msg}");
+                    }
+                },
+                Err(err) => {
+                    self.failed_wasm_scripts.insert(path.clone());
+                    let msg = format!("failed to load WASM module '{path}': {err}");
+                    self.logs.error("wasm", msg.clone());
+                    tracing::warn!(target: "aether_runtime::wasm", "{msg}");
+                }
+            }
+        }
+    }
+
+    fn run_pending_wasm_starts(&mut self) {
+        let wasm_entities = self.sorted_wasm_entities();
+        for (entity, path, _) in wasm_entities {
+            if self.started_wasm.contains(&entity) || !self.wasm.has_module(&path) {
+                continue;
+            }
+            let guid = self.scene.guid_of(entity).unwrap_or_default();
+            let mut host = SceneScriptHost::new(
+                &mut self.scene,
+                &mut self.physics3d,
+                &mut self.physics2d,
+                &mut self.signals,
+                &self.input,
+                &self.logs,
+                entity,
+                guid,
+                self.time.fixed_dt,
+                self.time.elapsed_secs as f32,
+            );
+            if let Err(err) = self.wasm.run_on_start(guid.0, &path, &mut host) {
+                self.logs
+                    .error("wasm", format!("on_start failed for '{path}': {err}"));
+            }
+            self.started_wasm.insert(entity);
+        }
+    }
+
+    /// Loads any enabled `NativePluginRef` shared libraries referenced by scene entities.
+    fn sync_native_plugins(&mut self) {
+        let plugin_entities = self.sorted_native_plugin_entities();
+        let mut paths: Vec<String> = Vec::new();
+        for entity in plugin_entities {
+            if let Ok(np) = self.scene.world.get::<&NativePluginRef>(entity) {
+                if np.enabled && !np.library_path.trim().is_empty() {
+                    paths.push(np.library_path.clone());
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+
+        for lib_path in paths {
+            let resolved = {
+                let p = Path::new(&lib_path);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    let under_assets = self.assets.root().join(p);
+                    if under_assets.exists() {
+                        under_assets
+                    } else {
+                        p.to_path_buf()
+                    }
+                }
+            };
+            if self.plugin_loaded_paths.contains(&resolved)
+                || self.failed_plugin_paths.contains(&resolved)
+            {
+                continue;
+            }
+            match self.plugins.load_plugin(&resolved) {
+                Ok(_) => {
+                    self.plugin_loaded_paths.insert(resolved);
+                }
+                Err(err) => {
+                    self.failed_plugin_paths.insert(resolved);
+                    let msg = format!("failed to load native plugin '{lib_path}': {err}");
+                    self.logs.error("plugin", msg.clone());
+                    tracing::warn!(target: "aether_runtime::plugin", "{msg}");
+                }
             }
         }
     }
@@ -852,17 +1178,18 @@ impl GameRunner {
             {
                 continue;
             }
-            let full_path = self.resolve_asset_path(&key);
-            match MaterialGraph::load_ron(&full_path) {
+            match self
+                .assets
+                .read_to_string(&key)
+                .map_err(|e| e.to_string())
+                .and_then(|text| MaterialGraph::from_ron_string(&text).map_err(|e| e.to_string()))
+            {
                 Ok(graph) => {
                     self.loaded_material_graphs.insert(key, graph);
                 }
                 Err(err) => {
                     self.failed_material_graphs.insert(key.clone());
-                    let msg = format!(
-                        "failed to load material graph '{key}' ({}): {err}",
-                        full_path.display()
-                    );
+                    let msg = format!("failed to load material graph '{key}': {err}");
                     self.logs.warn("material", msg.clone());
                     tracing::warn!(target: "aether_runtime::material", "{msg}");
                 }
@@ -892,17 +1219,18 @@ impl GameRunner {
             if self.loaded_fx_systems.contains_key(&key) || self.failed_fx_systems.contains(&key) {
                 continue;
             }
-            let full_path = self.resolve_asset_path(&key);
-            match FxSystemAsset::load_ron(&full_path) {
+            match self
+                .assets
+                .read_to_string(&key)
+                .map_err(|e| e.to_string())
+                .and_then(|text| FxSystemAsset::from_ron_string(&text).map_err(|e| e.to_string()))
+            {
                 Ok(asset) => {
                     self.loaded_fx_systems.insert(key, asset);
                 }
                 Err(err) => {
                     self.failed_fx_systems.insert(key.clone());
-                    let msg = format!(
-                        "failed to load FX system '{key}' ({}): {err}",
-                        full_path.display()
-                    );
+                    let msg = format!("failed to load FX system '{key}': {err}");
                     self.logs.warn("fx", msg.clone());
                     tracing::warn!(target: "aether_runtime::fx", "{msg}");
                 }
@@ -992,18 +1320,21 @@ impl GameRunner {
                     .get(&entity)
                     .is_none_or(|(bound_path, _)| bound_path != anim_path);
                 if needs_load && !self.failed_anim_assets.contains(anim_path) {
-                    let full_path = self.resolve_asset_path(anim_path);
-                    match AnimStateMachine::load_ron(&full_path) {
+                    match self
+                        .assets
+                        .read_to_string(anim_path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|text| {
+                            AnimStateMachine::from_ron_string(&text).map_err(|e| e.to_string())
+                        })
+                    {
                         Ok(sm) => {
                             self.anim_machines
                                 .insert(entity, (anim_path.to_string(), sm));
                         }
                         Err(err) => {
                             self.failed_anim_assets.insert(anim_path.to_string());
-                            let msg = format!(
-                                "failed to load animator '{anim_path}' ({}): {err}",
-                                full_path.display()
-                            );
+                            let msg = format!("failed to load animator '{anim_path}': {err}");
                             self.logs.warn("animation", msg.clone());
                             tracing::warn!(target: "aether_runtime::animation", "{msg}");
                         }
@@ -1075,17 +1406,20 @@ impl GameRunner {
 
         for (entity, path, playing, looping, ref_time) in refs {
             if !self.sequences.contains_key(&path) && !self.failed_sequences.contains(&path) {
-                let full_path = self.resolve_asset_path(&path);
-                match SequenceAsset::load_ron(&full_path) {
+                match self
+                    .assets
+                    .read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| {
+                        SequenceAsset::from_ron_string(&text).map_err(|e| e.to_string())
+                    })
+                {
                     Ok(asset) => {
                         self.sequences.insert(path.clone(), asset);
                     }
                     Err(err) => {
                         self.failed_sequences.insert(path.clone());
-                        let msg = format!(
-                            "failed to load sequence '{path}' ({}): {err}",
-                            full_path.display()
-                        );
+                        let msg = format!("failed to load sequence '{path}': {err}");
                         self.logs.warn("sequencer", msg.clone());
                         tracing::warn!(target: "aether_runtime::sequencer", "{msg}");
                         continue;
@@ -1188,8 +1522,13 @@ impl GameRunner {
             let asset_res = if tc.asset_path.trim().is_empty() {
                 Ok(TerrainAsset::preset_highland_valley())
             } else {
-                let full_path = self.resolve_asset_path(&tc.asset_path);
-                TerrainAsset::load_ron(&full_path).map_err(|e| format!("{}: {e}", full_path.display()))
+                self.assets
+                    .read_to_string(&tc.asset_path)
+                    .map_err(|e| format!("{}: {e}", tc.asset_path))
+                    .and_then(|text| {
+                        ron::from_str::<TerrainAsset>(&text)
+                            .map_err(|e| format!("{}: {e}", tc.asset_path))
+                    })
             };
             match asset_res {
                 Ok(t) => {
@@ -1395,27 +1734,32 @@ impl GameRunner {
             .any(|(na, active)| na.active && active.is_none_or(|a| a.0));
         if self.terrain.is_some() || has_nav_agents {
             let mut nav_loaded: Option<NavMesh> = None;
-            let mut candidates: Vec<PathBuf> = Vec::new();
+            let mut candidates: Vec<String> = Vec::new();
             if let Some(ref terrain_rel) = self.terrain_asset_path {
                 let file_name = Path::new(terrain_rel)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
                 if let Some(stem) = file_name.strip_suffix(".terrain.ron") {
-                    candidates.push(self.assets.root().join(format!("navmesh/{stem}.navmesh.ron")));
+                    candidates.push(format!("navmesh/{stem}.navmesh.ron"));
                 }
             }
-            candidates.push(self.assets.root().join("navmesh/highland_valley.navmesh.ron"));
+            candidates.push("navmesh/highland_valley.navmesh.ron".to_string());
 
             for cand in candidates {
-                if cand.exists() {
-                    match NavMesh::load_ron(&cand) {
+                if self.assets.has_asset(&cand) {
+                    match self
+                        .assets
+                        .read_to_string(&cand)
+                        .map_err(|e| e.to_string())
+                        .and_then(|text| ron::from_str::<NavMesh>(&text).map_err(|e| e.to_string()))
+                    {
                         Ok(nav) => {
                             nav_loaded = Some(nav);
                             break;
                         }
                         Err(err) => {
-                            let msg = format!("failed to load navmesh {}: {err}", cand.display());
+                            let msg = format!("failed to load navmesh '{cand}': {err}");
                             self.logs.warn("ai", msg.clone());
                             tracing::warn!(target: "aether_runtime::ai", "{msg}");
                         }
@@ -1456,8 +1800,12 @@ impl GameRunner {
             .collect();
         ui_entries.sort();
         if let Some((_, _, path)) = ui_entries.into_iter().next() {
-            let full_path = self.resolve_asset_path(&path);
-            match UiDocument::load_ron(&full_path) {
+            match self
+                .assets
+                .read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| UiDocument::from_ron_string(&text).map_err(|e| e.to_string()))
+            {
                 Ok(doc) => {
                     self.ui_document = Some(doc);
                     self.ui_doc_path = Some(path);
@@ -1465,7 +1813,7 @@ impl GameRunner {
                 Err(err) => {
                     self.ui_document = None;
                     self.ui_doc_path = None;
-                    let msg = format!("failed to load UI document '{path}' ({}): {err}", full_path.display());
+                    let msg = format!("failed to load UI document '{path}': {err}");
                     self.logs.warn("ui", msg.clone());
                     tracing::warn!(target: "aether_runtime::ui", "{msg}");
                 }
@@ -1556,17 +1904,20 @@ impl GameRunner {
             if let Some(ref path) = bt_path {
                 if !self.behavior_trees.contains_key(path) && !self.failed_behavior_trees.contains(path)
                 {
-                    let full_path = self.resolve_asset_path(path);
-                    match BehaviorTreeAsset::load_ron(&full_path) {
+                    match self
+                        .assets
+                        .read_to_string(path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|text| {
+                            ron::from_str::<BehaviorTreeAsset>(&text).map_err(|e| e.to_string())
+                        })
+                    {
                         Ok(asset) => {
                             self.behavior_trees.insert(path.clone(), asset);
                         }
                         Err(err) => {
                             self.failed_behavior_trees.insert(path.clone());
-                            let msg = format!(
-                                "failed to load behavior tree '{path}' ({}): {err}",
-                                full_path.display()
-                            );
+                            let msg = format!("failed to load behavior tree '{path}': {err}");
                             self.logs.warn("ai", msg.clone());
                             tracing::warn!(target: "aether_runtime::ai", "{msg}");
                         }
@@ -1576,17 +1927,18 @@ impl GameRunner {
 
             if let Some(ref path) = fsm_path {
                 if !self.fsms.contains_key(path) && !self.failed_fsms.contains(path) {
-                    let full_path = self.resolve_asset_path(path);
-                    match FsmAsset::load_ron(&full_path) {
+                    match self
+                        .assets
+                        .read_to_string(path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|text| ron::from_str::<FsmAsset>(&text).map_err(|e| e.to_string()))
+                    {
                         Ok(asset) => {
                             self.fsms.insert(path.clone(), asset);
                         }
                         Err(err) => {
                             self.failed_fsms.insert(path.clone());
-                            let msg = format!(
-                                "failed to load FSM '{path}' ({}): {err}",
-                                full_path.display()
-                            );
+                            let msg = format!("failed to load FSM '{path}': {err}");
                             self.logs.warn("ai", msg.clone());
                             tracing::warn!(target: "aether_runtime::ai", "{msg}");
                         }
@@ -1816,8 +2168,14 @@ impl GameRunner {
         renderer.set_ui_draw_list(Some(&draw_list));
     }
 
-    fn load_and_compile_blueprint(&self, path: &Path) -> std::result::Result<BlueprintProgram, String> {
-        let content = fs::read_to_string(path).map_err(|e| format!("I/O error: {e}"))?;
+    fn load_and_compile_blueprint(
+        &self,
+        rel_or_abs: &str,
+    ) -> std::result::Result<BlueprintProgram, String> {
+        let content = self
+            .assets
+            .read_to_string(rel_or_abs)
+            .map_err(|e| format!("I/O error: {e}"))?;
         let graph =
             BlueprintGraph::from_ron_string(&content).map_err(|e| format!("parse error: {e}"))?;
         compile_blueprint(&graph).map_err(|diags| {
@@ -1837,6 +2195,40 @@ impl GameRunner {
 
     fn sorted_rhai_entities(&self) -> Vec<Entity> {
         let mut entities: Vec<Entity> = self.rhai_bindings.keys().copied().collect();
+        entities.sort_by_key(|e| e.to_bits());
+        entities
+    }
+
+    fn sorted_wasm_entities(&self) -> Vec<(Entity, String, u64)> {
+        let mut entities: Vec<(Entity, String, u64)> = self
+            .scene
+            .world
+            .query::<(Entity, &WasmScriptRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(entity, ws, active)| {
+                if !ws.enabled || ws.path.trim().is_empty() || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                Some((entity, ws.path.clone(), ws.fuel_budget))
+            })
+            .collect();
+        entities.sort_by_key(|(e, _, _)| e.to_bits());
+        entities
+    }
+
+    fn sorted_native_plugin_entities(&self) -> Vec<Entity> {
+        let mut entities: Vec<Entity> = self
+            .scene
+            .world
+            .query::<(Entity, &NativePluginRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(entity, np, active)| {
+                if !np.enabled || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                Some(entity)
+            })
+            .collect();
         entities.sort_by_key(|e| e.to_bits());
         entities
     }
@@ -2103,14 +2495,20 @@ impl GameRunner {
 
         let camera = self.active_camera();
         let opts = self.render_options();
+        self.profiler.begin_span("Render", SpanCategory::Render);
         let stats = renderer.render_scene(&self.scene, &mut self.assets, &camera, &opts);
+        self.profiler.end_span();
+        self.profiler.entity_count = self.scene.entity_count();
+        self.profiler.draw_calls = stats.draw_calls;
+        self.profiler.triangles = u64::from(stats.triangles);
         self.last_render_stats = stats;
         stats
     }
 
     /// Executes a deterministic headless simulation for `frames` fixed steps (`1.0 / 60.0`s),
-    /// renders the final frame using `GpuContext::new_headless()` + `ViewportRenderer`, and
-    /// optionally writes a PNG screenshot to `screenshot`.
+    /// renders the final frame using `GpuContext::new_headless()` + `ViewportRenderer`, flushes
+    /// GPU pass timings into the profiler and [`RenderStats`], and optionally writes a PNG
+    /// screenshot to `screenshot`.
     pub fn run_headless(
         &mut self,
         frames: u32,
@@ -2128,7 +2526,18 @@ impl GameRunner {
             self.step_fixed(dt);
         }
 
-        let stats = self.render_into(&mut renderer);
+        self.profiler.begin_frame();
+        let mut stats = self.render_into(&mut renderer);
+        renderer.flush_gpu_timings();
+        let gpu_timings = renderer.last_gpu_timings().to_vec();
+        let total_ms: f32 = gpu_timings.iter().map(|t| t.duration_ms).sum();
+        stats.gpu_frame_us = (total_ms * 1000.0).round().max(0.0) as u32;
+        stats.gpu_passes_timed = gpu_timings.len() as u32;
+        stats.gpu_hardware_timestamps = gpu_timings.iter().any(|t| t.hardware_timestamp);
+        self.profiler.record_gpu_timings(gpu_timings);
+        self.profiler.end_frame();
+        self.last_render_stats = stats;
+
         if let Some(out_path) = screenshot {
             if let Some(parent) = out_path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -2143,6 +2552,24 @@ impl GameRunner {
         }
 
         Ok(stats)
+    }
+}
+
+fn load_input_map(assets: &AssetServer) -> InputMap {
+    const INPUT_REL: &str = "input/gameplay.input.ron";
+    if assets.has_asset(INPUT_REL) {
+        match assets.read_to_string(INPUT_REL) {
+            Ok(text) => InputMap::from_ron_string(&text).unwrap_or_else(|err| {
+                tracing::warn!("failed to parse {INPUT_REL}: {err}; using default input map");
+                InputMap::preset_default_gameplay()
+            }),
+            Err(err) => {
+                tracing::warn!("failed to read {INPUT_REL}: {err}; using default input map");
+                InputMap::preset_default_gameplay()
+            }
+        }
+    } else {
+        InputMap::preset_default_gameplay()
     }
 }
 

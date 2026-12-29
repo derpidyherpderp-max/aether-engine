@@ -30,6 +30,10 @@ fn kind_badge(kind: AssetKind) -> (&'static str, Color32) {
         AssetKind::Fsm => ("FSM", theme::ACCENT_AMBER),
         AssetKind::UiDocument => ("UI", theme::ACCENT_TEAL),
         AssetKind::InputMap => ("INPUT", theme::ACCENT_CYAN),
+        AssetKind::WasmScript => ("WASM", theme::ACCENT_VIOLET),
+        AssetKind::NativePlugin => ("PLUGIN", theme::ACCENT_TEAL),
+        AssetKind::PakArchive => ("PAK", theme::ACCENT_AMBER),
+        AssetKind::ExportPreset => ("EXPORT", theme::ACCENT_CYAN),
         AssetKind::Unknown => ("FILE", theme::TEXT_DIM),
     }
 }
@@ -49,6 +53,10 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut open_fsm: Option<String> = None;
     let mut open_ui: Option<String> = None;
     let mut open_input: Option<String> = None;
+    let mut open_wasm: Option<String> = None;
+    let mut open_plugin: Option<PathBuf> = None;
+    let mut inspect_pak: Option<PathBuf> = None;
+    let mut open_export_preset: Option<PathBuf> = None;
     let mut spawn_prefab: Option<String> = None;
     let mut spawn_mesh: Option<String> = None;
     let mut rescan = false;
@@ -79,6 +87,10 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
             (Some(AssetKind::Tilemap), "Tilemaps"),
             (Some(AssetKind::Blueprint), "Blueprints"),
             (Some(AssetKind::Script), "Scripts"),
+            (Some(AssetKind::WasmScript), "WASM"),
+            (Some(AssetKind::NativePlugin), "Plugins"),
+            (Some(AssetKind::PakArchive), "Paks"),
+            (Some(AssetKind::ExportPreset), "Exports"),
             (Some(AssetKind::Mesh), "Meshes"),
         ] {
             let active = app.content_state.kind_filter == filter;
@@ -275,6 +287,18 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         AssetKind::Script if ui.small_button("Edit").clicked() => {
                                             open_script = Some(entry.rel_path.clone());
                                         }
+                                        AssetKind::WasmScript if ui.small_button("Edit").clicked() => {
+                                            open_wasm = Some(entry.rel_path.clone());
+                                        }
+                                        AssetKind::NativePlugin if ui.small_button("Load").clicked() => {
+                                            open_plugin = Some(entry.abs_path.clone());
+                                        }
+                                        AssetKind::PakArchive if ui.small_button("Inspect").clicked() => {
+                                            inspect_pak = Some(entry.abs_path.clone());
+                                        }
+                                        AssetKind::ExportPreset if ui.small_button("Open").clicked() => {
+                                            open_export_preset = Some(entry.abs_path.clone());
+                                        }
                                         AssetKind::Prefab
                                             if ui.add(Button::new(RichText::new("Spawn").size(10.5))).clicked() =>
                                         {
@@ -306,6 +330,10 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 AssetKind::InputMap => open_input = Some(entry.rel_path.clone()),
                                 AssetKind::Blueprint => open_bp = Some(entry.rel_path.clone()),
                                 AssetKind::Script => open_script = Some(entry.rel_path.clone()),
+                                AssetKind::WasmScript => open_wasm = Some(entry.rel_path.clone()),
+                                AssetKind::NativePlugin => open_plugin = Some(entry.abs_path.clone()),
+                                AssetKind::PakArchive => inspect_pak = Some(entry.abs_path.clone()),
+                                AssetKind::ExportPreset => open_export_preset = Some(entry.abs_path.clone()),
                                 AssetKind::Prefab => spawn_prefab = Some(entry.rel_path.clone()),
                                 AssetKind::Mesh => spawn_mesh = Some(entry.rel_path.clone()),
                                 _ => {}
@@ -354,6 +382,46 @@ pub fn show(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if let Some(p) = open_script {
         app.open_script(&p);
+    }
+    if let Some(p) = open_wasm {
+        app.plugins_editor.wasm_source_key = p.clone();
+        if let Ok(bytes) = app.assets.read_bytes(&p) {
+            if let Ok(text) = String::from_utf8(bytes.clone()) {
+                app.plugins_editor.wasm_code = text;
+            }
+            match app.wasm.load_bytes(p.clone(), &bytes) {
+                Ok(()) => {
+                    app.plugins_editor.status_msg = format!("Loaded WASM '{p}'");
+                    app.plugins_editor.last_error = None;
+                }
+                Err(e) => {
+                    app.plugins_editor.last_error = Some(e.to_string());
+                }
+            }
+        }
+        crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Plugins);
+    }
+    if let Some(p) = open_plugin {
+        app.plugins_editor.plugin_path = p.to_string_lossy().into_owned();
+        crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Plugins);
+    }
+    if let Some(p) = inspect_pak {
+        app.export_editor.pak_inspect_path = p.to_string_lossy().into_owned();
+        app.export_editor.inspect_pak_at(&p);
+        crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Export);
+    }
+    if let Some(p) = open_export_preset {
+        match aether_export::ExportConfig::load_ron(&p) {
+            Ok(cfg) => {
+                app.export_editor.config = cfg;
+                app.export_editor.status_msg = format!("Loaded preset '{}'", p.display());
+                app.export_editor.last_error = None;
+            }
+            Err(e) => {
+                app.export_editor.last_error = Some(e.to_string());
+            }
+        }
+        crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Export);
     }
     if let Some(p) = spawn_prefab {
         app.spawn_prefab_asset(&p);

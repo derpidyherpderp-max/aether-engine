@@ -25,4 +25,6 @@ pub enum AssetError {
     NotFound(PathBuf),
     #[error("invalid asset data: {0}")]
     InvalidData(String),
+    #[error("pak archive error: {0}")]
+    Pak(String),
 }

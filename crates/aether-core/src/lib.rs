@@ -19,7 +19,10 @@ pub use input_map::{
     binding_display_label, ActionKind, AxisDir, InputActionDef, InputBinding, InputConflict,
     InputMap, InputMapError,
 };
-pub use profiler::{ConsoleLogBuffer, FrameProfiler, LogEntry, LogLevel, ScopeGuard};
+pub use profiler::{
+    ConsoleLogBuffer, FlameSpan, FlamegraphFrame, FrameProfiler, GpuPassTiming, LogEntry, LogLevel,
+    ScopeGuard, SpanCategory,
+};
 pub use reflect::{FieldMeta, FieldValue, FieldWidget, Reflect, TypeRegistration, TypeRegistry};
 pub use schedule::{Schedule, Stage, SystemAccess, SystemContext};
 pub use signals::{SignalBus, SignalEvent, SignalPayload};

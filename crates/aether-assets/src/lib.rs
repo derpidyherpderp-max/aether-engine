@@ -12,10 +12,17 @@ pub use database::{
 pub use error::AssetError;
 pub use mesh::{
     create_capsule, create_cube, create_cylinder, create_plane, create_quad, create_torus,
-    create_uv_sphere, load_gltf, load_obj, Aabb, MeshData, SkinVertexData, Vertex3D,
+    create_uv_sphere, load_gltf, load_gltf_from_bytes, load_obj, load_obj_from_bytes, Aabb,
+    MeshData, SkinVertexData, Vertex3D,
 };
-pub use skinning::{create_rigged_biped, load_gltf_rigged, RiggedModelData, BUILTIN_RIGGED_BIPED};
-pub use texture::{checkerboard, flat_normal_1x1, load_texture, uv_grid, white_1x1, TextureData};
+pub use skinning::{
+    create_rigged_biped, load_gltf_rigged, load_gltf_rigged_from_bytes, RiggedModelData,
+    BUILTIN_RIGGED_BIPED,
+};
+pub use texture::{
+    checkerboard, flat_normal_1x1, load_texture, load_texture_from_bytes, uv_grid, white_1x1,
+    TextureData,
+};
 
 #[cfg(test)]
 mod tests {
@@ -755,5 +762,353 @@ f 1/1 2/2 3/3
         let skin = rigged.meshes[0].1.skin.as_ref().expect("fallback skin");
         assert_eq!(skin.len(), 3);
         assert!(skin.iter().all(|s| *s == SkinVertexData::default()));
+    }
+
+    #[test]
+    fn m5_asset_kinds_classify_extensions_and_export_ron_suffix() {
+        let cases = [
+            ("scripts/ai.wasm", AssetKind::WasmScript),
+            ("scripts/ORBIT.WASM", AssetKind::WasmScript),
+            ("scripts/beacon.wat", AssetKind::WasmScript),
+            ("scripts/BEACON.WAT", AssetKind::WasmScript),
+            ("plugins/libgame.so", AssetKind::NativePlugin),
+            ("plugins/LIBGAME.SO", AssetKind::NativePlugin),
+            ("plugins/libgame.dylib", AssetKind::NativePlugin),
+            ("plugins/LIBGAME.DYLIB", AssetKind::NativePlugin),
+            ("plugins/game.dll", AssetKind::NativePlugin),
+            ("plugins/GAME.DLL", AssetKind::NativePlugin),
+            ("bundles/game.aetherpak", AssetKind::PakArchive),
+            ("bundles/PATCH.AETHERPAK", AssetKind::PakArchive),
+            ("exports/linux.export.ron", AssetKind::ExportPreset),
+            ("exports/WEBGPU.EXPORT.RON", AssetKind::ExportPreset),
+            ("exports/plain.ron", AssetKind::Unknown),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                AssetKind::from_path(std::path::Path::new(path)),
+                expected,
+                "unexpected kind for {path}"
+            );
+        }
+
+        let tmp = TempDir::new("aether_m5_kinds");
+        fs::write(tmp.0.join("beacon.wasm"), b"\0asm").expect("write wasm");
+        fs::write(tmp.0.join("beacon.wat"), "(module)").expect("write wat");
+        fs::write(tmp.0.join("libdemo.so"), b"elf").expect("write so");
+        fs::write(tmp.0.join("libdemo.dylib"), b"macho").expect("write dylib");
+        fs::write(tmp.0.join("demo.dll"), b"pe").expect("write dll");
+        fs::write(tmp.0.join("game.aetherpak"), b"AETHPAK\0").expect("write pak");
+        fs::write(tmp.0.join("linux.export.ron"), "()").expect("write export preset");
+
+        let mut server = AssetServer::new(&tmp.0);
+        assert_eq!(server.scan().expect("scan"), 7);
+        assert_eq!(server.entries_of_kind(AssetKind::WasmScript).len(), 2);
+        assert_eq!(server.entries_of_kind(AssetKind::NativePlugin).len(), 3);
+        assert_eq!(server.entries_of_kind(AssetKind::PakArchive).len(), 1);
+        assert_eq!(server.entries_of_kind(AssetKind::ExportPreset).len(), 1);
+    }
+
+    #[test]
+    fn vfs_mount_read_has_asset_and_unmount() {
+        let tmp = TempDir::new("aether_vfs_mount");
+        let pak_path = tmp.0.join("base.aetherpak");
+
+        let mut builder = aether_pak::PakBuilder::new();
+        builder
+            .add_bytes(
+                "config/hello.txt",
+                b"hello from pak",
+                None,
+                "Unknown",
+                aether_pak::CompressionMethod::Lz4,
+            )
+            .expect("add hello");
+        builder
+            .add_bytes(
+                "bin/raw.bin",
+                [0xFFu8, 0xFE, 0x00, 0x80],
+                None,
+                "Unknown",
+                aether_pak::CompressionMethod::Store,
+            )
+            .expect("add raw");
+        builder.write_to_file(&pak_path).expect("write pak");
+
+        let missing_root = tmp.0.join("does_not_exist");
+        let mut server = AssetServer::new(&missing_root);
+        assert_eq!(server.mounted_paks().len(), 0);
+        assert_eq!(server.pak_entry_count(), 0);
+        assert!(!server.has_asset("config/hello.txt"));
+
+        let stats = server.mount_pak(&pak_path).expect("mount pak");
+        assert_eq!(stats.entry_count, 2);
+        assert_eq!(server.mounted_paks().len(), 1);
+        assert_eq!(server.pak_entry_count(), 2);
+
+        // Verify normalized lookup variants including ./, leading /, \, and self.root prefix.
+        let root_prefixed = format!("{}/config/hello.txt", missing_root.display());
+        let root_prefixed_backslash = format!("{}\\config\\hello.txt", missing_root.display());
+        for query in [
+            "config/hello.txt",
+            "./config/hello.txt",
+            "/config/hello.txt",
+            "config\\hello.txt",
+            root_prefixed.as_str(),
+            root_prefixed_backslash.as_str(),
+        ] {
+            assert!(server.has_asset(query), "expected has_asset({query})");
+            assert_eq!(
+                server.read_to_string(query).expect("read string"),
+                "hello from pak",
+                "unexpected contents for {query}"
+            );
+        }
+
+        // Prefix collision safety: root2/config/hello.txt must not strip root.
+        let sibling_root_path = format!("{}2/config/hello.txt", missing_root.display());
+        assert!(!server.has_asset(&sibling_root_path));
+        assert!(matches!(
+            server.read_bytes(&sibling_root_path),
+            Err(AssetError::NotFound(_))
+        ));
+
+        assert_eq!(
+            server.read_bytes("bin/raw.bin").expect("read raw"),
+            vec![0xFF, 0xFE, 0x00, 0x80]
+        );
+        assert!(matches!(
+            server.read_to_string("bin/raw.bin"),
+            Err(AssetError::InvalidData(_))
+        ));
+        assert!(!server.has_asset("config/missing.txt"));
+        assert!(matches!(
+            server.read_bytes("config/missing.txt"),
+            Err(AssetError::NotFound(_))
+        ));
+
+        server.unmount_all_paks();
+        assert_eq!(server.mounted_paks().len(), 0);
+        assert_eq!(server.pak_entry_count(), 0);
+        assert!(!server.has_asset("config/hello.txt"));
+    }
+
+    #[test]
+    fn vfs_precedence_loose_overrides_pak_and_last_pak_wins() {
+        let tmp = TempDir::new("aether_vfs_override");
+        let assets_dir = tmp.0.join("assets");
+        fs::create_dir_all(assets_dir.join("data")).expect("mkdir");
+        fs::write(assets_dir.join("data/loose.txt"), b"from disk").expect("write loose");
+
+        let mut base_builder = aether_pak::PakBuilder::new();
+        base_builder
+            .add_bytes(
+                "data/loose.txt",
+                b"from base pak",
+                None,
+                "Unknown",
+                aether_pak::CompressionMethod::Store,
+            )
+            .expect("add base loose");
+        base_builder
+            .add_bytes(
+                "data/shared.txt",
+                b"from base pak",
+                None,
+                "Unknown",
+                aether_pak::CompressionMethod::Store,
+            )
+            .expect("add base shared");
+        base_builder
+            .add_bytes(
+                "data/only_base.txt",
+                b"only base",
+                None,
+                "Unknown",
+                aether_pak::CompressionMethod::Store,
+            )
+            .expect("add only_base");
+        let (base_bytes, _) = base_builder.finish_to_vec().expect("finish base pak");
+
+        let mut patch_builder = aether_pak::PakBuilder::new();
+        patch_builder
+            .add_bytes(
+                "data/shared.txt",
+                b"from patch pak",
+                None,
+                "Unknown",
+                aether_pak::CompressionMethod::Deflate,
+            )
+            .expect("add patch shared");
+        let (patch_bytes, _) = patch_builder.finish_to_vec().expect("finish patch pak");
+
+        let mut server = AssetServer::new(&assets_dir);
+        server.mount_pak_archive(aether_pak::PakArchive::from_bytes(base_bytes).expect("open base"));
+        assert_eq!(
+            server.read_to_string("data/shared.txt").expect("base shared"),
+            "from base pak"
+        );
+
+        server
+            .mount_pak_archive(aether_pak::PakArchive::from_bytes(patch_bytes).expect("open patch"));
+        assert_eq!(server.pak_entry_count(), 4);
+        assert_eq!(
+            server.read_to_string("data/loose.txt").expect("loose wins"),
+            "from disk"
+        );
+        assert_eq!(
+            server
+                .read_to_string("data/shared.txt")
+                .expect("last pak wins"),
+            "from patch pak"
+        );
+        assert_eq!(
+            server
+                .read_to_string("data/only_base.txt")
+                .expect("fallback to base"),
+            "only base"
+        );
+    }
+
+    #[test]
+    fn vfs_loads_obj_glb_and_png_directly_from_pak_without_disk_root() {
+        let tmp = TempDir::new("aether_vfs_media");
+        let nonexistent_root = tmp.0.join("no_such_assets_dir");
+        assert!(!nonexistent_root.exists());
+
+        let obj_bytes_v1 = b"\
+mtllib missing.mtl
+v 0.0 0.0 0.0
+v 1.0 0.0 0.0
+v 0.0 1.0 0.0
+vt 0.0 0.0
+vt 1.0 0.0
+vt 0.0 1.0
+f 1/1 2/2 3/3
+";
+        let obj_bytes_v2 = b"\
+v 0.0 0.0 0.0
+v 2.0 0.0 0.0
+v 0.0 2.0 0.0
+f 1 2 3
+";
+
+        // Encode a 2x2 RGBA PNG in memory.
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 255, 0, 255]));
+        img.put_pixel(0, 1, image::Rgba([0, 0, 255, 255]));
+        img.put_pixel(1, 1, image::Rgba([255, 255, 255, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+
+        // Build a minimal self-contained GLB triangle in memory.
+        let mut bin = Vec::new();
+        let (pos_off, pos_len) = push_f32s(
+            &mut bin,
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        );
+        let glb_json = format!(
+            r#"{{
+  "asset": {{ "version": "2.0" }},
+  "buffers": [{{ "byteLength": {} }}],
+  "bufferViews": [{{ "buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len} }}],
+  "accessors": [{{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] }}],
+  "meshes": [{{ "name": "PakTri", "primitives": [{{ "attributes": {{ "POSITION": 0 }} }}] }}],
+  "nodes": [{{ "mesh": 0 }}],
+  "scenes": [{{ "nodes": [0] }}],
+  "scene": 0
+}}"#,
+            bin.len()
+        );
+        let glb_bytes = build_glb(&glb_json, &bin);
+
+        let pak_path = tmp.0.join("bundle.aetherpak");
+        let mut builder = aether_pak::PakBuilder::new();
+        builder
+            .add_bytes(
+                "models/tri.obj",
+                obj_bytes_v1,
+                None,
+                "Mesh",
+                aether_pak::CompressionMethod::Lz4,
+            )
+            .expect("add obj");
+        builder
+            .add_bytes(
+                "models/tri.glb",
+                &glb_bytes,
+                None,
+                "Mesh",
+                aether_pak::CompressionMethod::Lz4,
+            )
+            .expect("add glb");
+        builder
+            .add_bytes(
+                "textures/quad.png",
+                &png_bytes,
+                None,
+                "Texture",
+                aether_pak::CompressionMethod::Store,
+            )
+            .expect("add png");
+        builder.write_to_file(&pak_path).expect("write pak");
+
+        let mut server = AssetServer::new(&nonexistent_root);
+        server.mount_pak(&pak_path).expect("mount bundle");
+
+        let mesh = server.load_mesh("models/tri.obj").expect("load obj from pak");
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices.len(), 3);
+        assert_valid_mesh(&mesh, false);
+        assert!((mesh.aabb.max.x - 1.0).abs() < 1e-4);
+
+        // Cache hit on repeated load.
+        let mesh_cached = server.load_mesh("models/tri.obj").expect("cached obj");
+        assert!(std::sync::Arc::ptr_eq(&mesh, &mesh_cached));
+
+        let glb_mesh = server.load_mesh("models/tri.glb").expect("load glb from pak");
+        assert_eq!(glb_mesh.vertices.len(), 3);
+        assert_eq!(glb_mesh.indices.len(), 3);
+
+        let rigged = server
+            .load_rigged_model("models/tri.glb")
+            .expect("load rigged glb from pak");
+        assert_eq!(rigged.skeleton.joints.len(), 1);
+        assert_eq!(rigged.meshes.len(), 1);
+
+        let tex = server
+            .load_texture("textures/quad.png", true)
+            .expect("load png from pak");
+        assert_eq!((tex.width, tex.height, tex.srgb), (2, 2, true));
+        assert_eq!(&tex.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&tex.rgba[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&tex.rgba[8..12], &[0, 0, 255, 255]);
+        assert_eq!(&tex.rgba[12..16], &[255, 255, 255, 255]);
+
+        // Mounting a patch pak invalidates cached mesh entries overridden by the new pak.
+        let mut patch_builder = aether_pak::PakBuilder::new();
+        patch_builder
+            .add_bytes(
+                "models/tri.obj",
+                obj_bytes_v2,
+                None,
+                "Mesh",
+                aether_pak::CompressionMethod::Store,
+            )
+            .expect("add patch obj");
+        let (patch_bytes, _) = patch_builder.finish_to_vec().expect("finish patch");
+        server.mount_pak_archive(aether_pak::PakArchive::from_bytes(patch_bytes).expect("open patch"));
+
+        let patched = server.load_mesh("models/tri.obj").expect("load patched obj");
+        assert!(!std::sync::Arc::ptr_eq(&mesh, &patched));
+        assert!((patched.aabb.max.x - 2.0).abs() < 1e-4);
+
+        // Unmounting clears pak-backed cache entries so loads fail cleanly.
+        server.unmount_all_paks();
+        assert!(matches!(
+            server.load_mesh("models/tri.obj"),
+            Err(AssetError::NotFound(_))
+        ));
     }
 }

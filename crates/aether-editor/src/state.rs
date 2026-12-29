@@ -8,36 +8,42 @@ use aether_assets::{AssetKind, AssetServer};
 use aether_audio::AudioEngine;
 use aether_core::{
     ConsoleLogBuffer, EngineTime, EntityGuid, FrameProfiler, InputState, KeyCode, SignalBus,
+    SpanCategory,
 };
 use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
 use aether_physics::{PhysicsWorld2D, PhysicsWorld3D};
+use aether_plugin::PluginHost;
 use aether_render::{RenderOptions, RenderPath, RenderStats, ShadingMode, ViewportCamera};
 use aether_scene::{
     instantiate_prefab, load_prefab_ron, load_scene_ron, resolve_post_process, save_prefab_ron,
     save_scene_ron, Active, BehaviorTreeRef, BlueprintRef, CameraComponent, CameraProjection,
     CommandHistory, EditorCommand, FsmRef, GlobalTransform, Light2D, LightComponent, LightKind,
-    MaterialData, MeshRenderer, MeshSource, Name, ParticleEmitterComponent,
+    MaterialData, MeshRenderer, MeshSource, Name, NativePluginRef, ParticleEmitterComponent,
     PostProcessVolume, PrefabData, PrimitiveKind, ResolvedCameraPose, ResolvedPostProcess,
     RhaiScriptRef, Scene, SceneSnapshot, SequencePlayerRef, SkinnedMesh, SplineComponent,
     Sprite2D, Tag, TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
-    VirtualCameraBrain, VoxelTerrainComponent, WorldPartitionComponent,
+    VirtualCameraBrain, VoxelTerrainComponent, WasmScriptRef, WorldPartitionComponent,
 };
 use aether_scripting::{
     compile_blueprint, BlueprintGraph, BlueprintInstance, BlueprintProgram, BlueprintVm, BpEvent,
     CompileDiagnostic, NodeId, PinId, RhaiScriptRuntime, ScriptDiagnostic,
 };
 use aether_terrain::{Spline3D, SplineControlPoint, SplineKind, WorldPartitionConfig};
+use aether_wasm::{demo_orbital_beacon_wat, WasmSandboxConfig, WasmScriptRuntime};
 use glam::{Quat, Vec2, Vec3};
 use hecs::Entity;
 
 use crate::ai_panel::AiEditorState;
 use crate::default_scene::{build_default_2d_scene, build_default_3d_scene};
 use crate::dock::{focus_tab, EditorTab, LayoutPreset};
+use crate::export_panel::ExportEditorState;
 use crate::fx_panel::{FxEditorState, FxPreset};
 use crate::gizmo::{GizmoAxis, GizmoDragState, GizmoSpace, GizmoTool};
 use crate::host_bridge::EditorScriptHost;
 use crate::input_panel::InputEditorState;
+use crate::plugins_panel::PluginsEditorState;
+use crate::profiler_panel::ProfilerUiState;
 use crate::sequencer_panel::{apply_sequence_to_scene, emit_sequence_events, SequencerEditorState};
 use crate::shader_graph_panel::ShaderGraphEditorState;
 use crate::terrain_panel::TerrainEditorState;
@@ -349,6 +355,8 @@ pub struct EditorApp {
     pub audio: AudioEngine,
     pub history: CommandHistory,
     pub rhai_runtime: RhaiScriptRuntime,
+    pub wasm: WasmScriptRuntime,
+    pub plugins: PluginHost,
     pub blueprint_vm: BlueprintVm,
     pub blueprint_programs: HashMap<String, BlueprintProgram>,
     pub blueprint_instances: HashMap<EntityGuid, BlueprintInstance>,
@@ -357,6 +365,7 @@ pub struct EditorApp {
     pub play_state: PlayState,
     pub pie_elapsed: f32,
     pub pie_started_scripts: HashSet<EntityGuid>,
+    pub started_wasm: HashSet<Entity>,
 
     pub selected_entity: Option<Entity>,
     pub gizmo_tool: GizmoTool,
@@ -400,6 +409,9 @@ pub struct EditorApp {
     pub ai_editor: AiEditorState,
     pub ui_editor: UiEditorState,
     pub input_editor: InputEditorState,
+    pub export_editor: ExportEditorState,
+    pub plugins_editor: PluginsEditorState,
+    pub profiler_ui: ProfilerUiState,
     pub show_navmesh: bool,
     pub show_ui_overlay: bool,
     pub blueprint_editor: BlueprintEditorState,
@@ -541,9 +553,39 @@ impl EditorApp {
         let ai_editor = AiEditorState::default();
         let ui_editor = UiEditorState::default();
         let input_editor = InputEditorState::default();
+        let export_editor = ExportEditorState::new(&assets_root);
+        let mut plugins_editor = PluginsEditorState::default();
+        let profiler_ui = ProfilerUiState::default();
+        let mut wasm = WasmScriptRuntime::new(WasmSandboxConfig {
+            fuel_per_call: plugins_editor.wasm_fuel_budget,
+            ..WasmSandboxConfig::default()
+        })
+        .unwrap_or_default();
+        match wasm.load_bytes(
+            plugins_editor.wasm_source_key.clone(),
+            plugins_editor.wasm_code.as_bytes(),
+        ) {
+            Ok(()) => {
+                plugins_editor.status_msg =
+                    format!("Compiled '{}' (Rev #1)", plugins_editor.wasm_source_key);
+                console.info(
+                    "wasm",
+                    format!(
+                        "Pre-compiled demo module '{}'",
+                        plugins_editor.wasm_source_key
+                    ),
+                );
+            }
+            Err(err) => {
+                plugins_editor.status_msg = "Compile Error".to_string();
+                plugins_editor.last_error = Some(err.to_string());
+                console.warn("wasm", format!("Demo module compile failed: {err}"));
+            }
+        }
+        let plugins = PluginHost::new();
 
         let entity_count = scene.entity_count();
-        console.info("engine", "Aether Engine Studio v0.4.0 ready");
+        console.info("engine", "Aether Engine Studio v0.5.0 ready");
         console.info(
             "scene",
             format!("Active scene '{}' ({} entities)", scene.name, entity_count),
@@ -568,6 +610,8 @@ impl EditorApp {
             audio: AudioEngine::new_headless(),
             history: CommandHistory::default(),
             rhai_runtime,
+            wasm,
+            plugins,
             blueprint_vm: BlueprintVm::default(),
             blueprint_programs,
             blueprint_instances: HashMap::new(),
@@ -576,6 +620,7 @@ impl EditorApp {
             play_state: PlayState::Editing,
             pie_elapsed: 0.0,
             pie_started_scripts: HashSet::new(),
+            started_wasm: HashSet::new(),
 
             selected_entity,
             gizmo_tool: GizmoTool::Move,
@@ -618,6 +663,9 @@ impl EditorApp {
             ai_editor,
             ui_editor,
             input_editor,
+            export_editor,
+            plugins_editor,
+            profiler_ui,
             show_navmesh: false,
             show_ui_overlay: has_ui_canvas || has_terrain,
             blueprint_editor,
@@ -778,6 +826,8 @@ impl EditorApp {
                 self.gizmo_drag = None;
                 self.pie_elapsed = 0.0;
                 self.pie_started_scripts.clear();
+                self.started_wasm.clear();
+                self.wasm.clear_instances();
                 self.blueprint_instances.clear();
                 self.signals.clear();
 
@@ -830,6 +880,8 @@ impl EditorApp {
         self.physics_2d.reset();
         self.blueprint_instances.clear();
         self.pie_started_scripts.clear();
+        self.started_wasm.clear();
+        self.wasm.clear_instances();
         self.signals.clear();
         self.audio.stop_all();
         self.virtual_camera_brain.reset();
@@ -841,8 +893,8 @@ impl EditorApp {
         self.console.info("pie", "Play-in-Editor stopped (scene restored)");
     }
 
-    /// Advances live M2/M3/M4 systems (shaders, audio meters, skinning, sequencer, virtual cameras,
-    /// World Partition streaming, crowd AI), PIE simulation, profiler, and toasts.
+    /// Advances live M2/M3/M4/M5 systems (shaders, audio meters, skinning, sequencer, virtual cameras,
+    /// World Partition streaming, crowd AI, plugin hot-reload watch), PIE simulation, profiler, and toasts.
     pub fn tick_frame(&mut self, raw_dt: f32) {
         self.time.tick(raw_dt);
         let dt = self.time.delta_secs;
@@ -857,15 +909,55 @@ impl EditorApp {
             }
         }
 
+        if self.plugins_editor.auto_watch {
+            self.profiler
+                .begin_span("PluginWatch", SpanCategory::Plugin);
+            for res in self.plugins.poll_hot_reload() {
+                match res {
+                    Ok(ev) => {
+                        let msg = format!(
+                            "Auto-reloaded '{}' rev #{} ({} B state preserved)",
+                            ev.name, ev.reload_count, ev.state_bytes_preserved
+                        );
+                        self.plugins_editor.status_msg = msg.clone();
+                        self.plugins_editor.last_error = None;
+                        self.console.info("plugin", msg);
+                    }
+                    Err(err) => {
+                        let msg = format!("Auto-reload failed: {err}");
+                        self.plugins_editor.last_error = Some(msg.clone());
+                        self.console.error("plugin", msg);
+                    }
+                }
+            }
+            self.profiler.end_span();
+        }
+
+        self.profiler
+            .begin_span("WorldTick", SpanCategory::Simulation);
+
         // Advance active skeletal meshes and sequencer tracks in both Edit and PIE modes
         // so live previews (waving biped, plasma shader, timeline playback) animate smoothly.
+        self.profiler
+            .begin_span("Skinning", SpanCategory::Simulation);
         self.tick_skinned_meshes(dt);
+        self.profiler.end_span();
+
+        self.profiler
+            .begin_span("Sequencer", SpanCategory::Simulation);
         self.tick_sequencer(dt);
+        self.profiler.end_span();
 
         // Keep World Partition cell statuses streaming live around the camera pivot.
+        self.profiler
+            .begin_span("WorldPartition", SpanCategory::Simulation);
         self.terrain_editor.tick_world_partition(self.camera.pivot);
+        self.profiler.end_span();
+
         if self.ai_editor.crowd_sim_running && !self.ai_editor.navmesh.polygons.is_empty() {
+            self.profiler.begin_span("CrowdAI", SpanCategory::Ai);
             self.ai_editor.crowd.step(dt, &self.ai_editor.navmesh);
+            self.profiler.end_span();
         }
 
         if self.play_state == PlayState::Playing {
@@ -883,6 +975,8 @@ impl EditorApp {
         } else {
             self.active_vcam_pose = None;
         }
+
+        self.profiler.end_span(); // WorldTick
 
         self.profiler.record_frame_ms((raw_dt * 1000.0).clamp(0.1, 250.0));
         self.profiler.entity_count = self.scene.entity_count();
@@ -1065,13 +1159,19 @@ impl EditorApp {
 
     fn step_simulation(&mut self, dt: f32) {
         self.pie_elapsed += dt;
+        self.profiler
+            .begin_span("Simulation", SpanCategory::Simulation);
+
         let t_phys = std::time::Instant::now();
+        self.profiler.begin_span("Physics", SpanCategory::Physics);
         self.physics_3d.step(dt, &mut self.scene, &mut self.signals);
         self.physics_2d.step(dt, &mut self.scene, &mut self.signals);
+        self.profiler.end_span();
         self.profiler
             .record_scope("Physics", t_phys.elapsed().as_secs_f32() * 1000.0);
 
         let t_script = std::time::Instant::now();
+        self.profiler.begin_span("Scripts", SpanCategory::Script);
         let events = self.signals.drain();
         let mut collided: HashSet<EntityGuid> = HashSet::new();
         for ev in events {
@@ -1164,10 +1264,126 @@ impl EditorApp {
                 }
             }
         }
-
-        self.scene.propagate_transforms();
+        self.profiler.end_span(); // Scripts
         self.profiler
             .record_scope("Scripts", t_script.elapsed().as_secs_f32() * 1000.0);
+
+        // Sandboxed WASM scripts (wasmtime)
+        let t_wasm = std::time::Instant::now();
+        self.profiler.begin_span("Wasm", SpanCategory::Wasm);
+        let wasm_entities: Vec<(Entity, EntityGuid, String, u64)> = self
+            .scene
+            .world
+            .query::<(Entity, &WasmScriptRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, ws, active)| {
+                if !ws.enabled || ws.path.is_empty() || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                let guid = self.scene.guid_of(e)?;
+                Some((e, guid, ws.path.clone(), ws.fuel_budget))
+            })
+            .collect();
+
+        for (entity, guid, path, fuel_budget) in wasm_entities {
+            if self.wasm.has_module(&path) {
+                let needs_start = self.started_wasm.insert(entity);
+                let mut host = EditorScriptHost::new(
+                    &mut self.scene,
+                    entity,
+                    &mut self.physics_3d,
+                    &mut self.physics_2d,
+                    &mut self.signals,
+                    &self.input,
+                    &self.console,
+                    dt,
+                    self.pie_elapsed,
+                );
+                if needs_start {
+                    if let Err(err) = self.wasm.run_on_start(guid.0, &path, &mut host) {
+                        self.console.error("wasm", format!("{path} on_start: {err}"));
+                    }
+                }
+                if let Err(err) =
+                    self.wasm
+                        .run_on_update_with_fuel(guid.0, &path, dt, fuel_budget, &mut host)
+                {
+                    self.console.error("wasm", format!("{path}: {err}"));
+                }
+            }
+        }
+        self.profiler.end_span(); // Wasm
+        self.profiler
+            .record_scope("Wasm", t_wasm.elapsed().as_secs_f32() * 1000.0);
+
+        // Native hot-reloadable gameplay plugins (cdylib C ABI)
+        let t_plugin = std::time::Instant::now();
+        self.profiler.begin_span("Plugins", SpanCategory::Plugin);
+        let plugin_entities: Vec<(Entity, String)> = self
+            .scene
+            .world
+            .query::<(Entity, &NativePluginRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, np, active)| {
+                if !np.enabled || np.library_path.is_empty() || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                Some((e, np.library_path.clone()))
+            })
+            .collect();
+
+        let loaded_plugins = self.plugins.plugins();
+        if !loaded_plugins.is_empty() {
+            if !plugin_entities.is_empty() {
+                for (entity, lib_path) in plugin_entities {
+                    let target_path = Path::new(&lib_path);
+                    let matched_id = loaded_plugins
+                        .iter()
+                        .find(|p| p.source_path == target_path)
+                        .map(|p| p.id);
+                    if let Some(id) = matched_id {
+                        let mut host = EditorScriptHost::new(
+                            &mut self.scene,
+                            entity,
+                            &mut self.physics_3d,
+                            &mut self.physics_2d,
+                            &mut self.signals,
+                            &self.input,
+                            &self.console,
+                            dt,
+                            self.pie_elapsed,
+                        );
+                        if let Err(err) = self.plugins.tick_plugin(id, &mut host, dt) {
+                            self.console.error("plugin", format!("{id}: {err}"));
+                        }
+                    }
+                }
+            } else if let Some(target_entity) = self
+                .selected_entity
+                .filter(|&e| self.scene.is_alive(e))
+            {
+                let mut host = EditorScriptHost::new(
+                    &mut self.scene,
+                    target_entity,
+                    &mut self.physics_3d,
+                    &mut self.physics_2d,
+                    &mut self.signals,
+                    &self.input,
+                    &self.console,
+                    dt,
+                    self.pie_elapsed,
+                );
+                for (id, err) in self.plugins.tick_all(&mut host, dt) {
+                    self.console.error("plugin", format!("{id}: {err}"));
+                }
+            }
+        }
+        self.profiler.end_span(); // Plugins
+        self.profiler
+            .record_scope("Plugins", t_plugin.elapsed().as_secs_f32() * 1000.0);
+
+        self.scene.propagate_transforms();
+        self.profiler.end_span(); // Simulation
     }
 
     fn run_start_events(&mut self) {
@@ -1242,6 +1458,39 @@ impl EditorApp {
                 }
             }
         }
+
+        let wasm_entities: Vec<(Entity, EntityGuid, String)> = self
+            .scene
+            .world
+            .query::<(Entity, &WasmScriptRef, Option<&Active>)>()
+            .iter()
+            .filter_map(|(e, ws, active)| {
+                if !ws.enabled || ws.path.is_empty() || active.is_some_and(|a| !a.0) {
+                    return None;
+                }
+                let guid = self.scene.guid_of(e)?;
+                Some((e, guid, ws.path.clone()))
+            })
+            .collect();
+
+        for (entity, guid, path) in wasm_entities {
+            if self.started_wasm.insert(entity) && self.wasm.has_module(&path) {
+                let mut host = EditorScriptHost::new(
+                    &mut self.scene,
+                    entity,
+                    &mut self.physics_3d,
+                    &mut self.physics_2d,
+                    &mut self.signals,
+                    &self.input,
+                    &self.console,
+                    self.time.fixed_dt,
+                    self.pie_elapsed,
+                );
+                if let Err(err) = self.wasm.run_on_start(guid.0, &path, &mut host) {
+                    self.console.error("wasm", format!("{path}: {err}"));
+                }
+            }
+        }
         self.scene.propagate_transforms();
     }
 
@@ -1291,6 +1540,47 @@ impl EditorApp {
                     let _ = self
                         .rhai_runtime
                         .compile_source(path, RhaiScriptRuntime::demo_orbit_light_source());
+                }
+            }
+        }
+
+        let wasm_paths: Vec<String> = self
+            .scene
+            .world
+            .query::<&WasmScriptRef>()
+            .iter()
+            .map(|ws| ws.path.clone())
+            .filter(|p| !p.is_empty())
+            .collect();
+        for path in wasm_paths {
+            if !self.wasm.has_module(&path) {
+                if let Ok(bytes) = self.assets.read_bytes(&path) {
+                    if let Err(err) = self.wasm.load_bytes(path.clone(), &bytes) {
+                        self.console.error("wasm", format!("Load '{path}' failed: {err}"));
+                    }
+                } else if path.contains("orbital_beacon") {
+                    let _ = self
+                        .wasm
+                        .load_bytes(path, demo_orbital_beacon_wat().as_bytes());
+                }
+            }
+        }
+
+        let plugin_paths: Vec<String> = self
+            .scene
+            .world
+            .query::<&NativePluginRef>()
+            .iter()
+            .map(|np| np.library_path.clone())
+            .filter(|p| !p.is_empty())
+            .collect();
+        for lib_path in plugin_paths {
+            let path = Path::new(&lib_path);
+            let already_loaded = self.plugins.plugins().iter().any(|p| p.source_path == path);
+            if !already_loaded && path.exists() {
+                if let Err(err) = self.plugins.load_plugin(path) {
+                    self.console
+                        .error("plugin", format!("Load '{}' failed: {err}", path.display()));
                 }
             }
         }
@@ -2395,6 +2685,56 @@ impl EditorApp {
         self.queue_current_fx_system();
         self.selected_entity = Some(e);
         self.set_toast("Created FX Emitter");
+        e
+    }
+
+    pub fn spawn_wasm_beacon(&mut self) -> Entity {
+        let key = "scripts/orbital_beacon.wat".to_string();
+        if !self.wasm.has_module(&key) {
+            let _ = self
+                .wasm
+                .load_bytes(key.clone(), demo_orbital_beacon_wat().as_bytes());
+        }
+        let before = SceneSnapshot::capture(&self.scene);
+        let e = self.scene.spawn_entity("WasmOrbitalBeacon");
+        if let Ok(mut tf) = self.scene.world.get::<&mut Transform>(e) {
+            tf.position = Vec3::new(6.0, 5.5, -4.0);
+            tf.scale = Vec3::splat(0.65);
+        }
+        let _ = self.scene.world.insert_one(
+            e,
+            MeshRenderer {
+                mesh: MeshSource::Primitive(PrimitiveKind::Sphere),
+                material: MaterialData {
+                    base_color: [0.35, 0.85, 1.0, 1.0],
+                    metallic: 0.2,
+                    roughness: 0.25,
+                    emissive: [0.15, 0.75, 1.0],
+                    emissive_strength: 2.5,
+                    ..Default::default()
+                },
+                cast_shadows: false,
+                visible: true,
+                use_meshlets: false,
+            },
+        );
+        let _ = self.scene.world.insert_one(
+            e,
+            WasmScriptRef {
+                path: key,
+                enabled: true,
+                fuel_budget: self.plugins_editor.wasm_fuel_budget,
+            },
+        );
+        self.scene.propagate_transforms();
+        let after = SceneSnapshot::capture(&self.scene);
+        self.history.push(EditorCommand::Snapshot {
+            label: "Add WASM Beacon".to_string(),
+            before,
+            after,
+        });
+        self.selected_entity = Some(e);
+        self.set_toast("Created WASM Orbital Beacon");
         e
     }
 

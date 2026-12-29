@@ -3,10 +3,11 @@
 use crate::components::{
     Active, AudioListenerTag, AudioSourceDesc, BehaviorTreeRef, BlueprintRef, CameraComponent,
     Collider2DDesc, Collider3DDesc, FsmRef, GlobalTransform, LayerMask, Light2D, LightComponent,
-    MeshRenderer, Name, NavAgentComponent, ParticleEmitterComponent, PostProcessVolume,
-    PrefabInstance, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc, SequencePlayerRef,
-    SkinnedMesh, SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D, Transform,
-    UiCanvasComponent, VirtualCamera, VoxelTerrainComponent, WorldPartitionComponent,
+    MeshRenderer, Name, NativePluginRef, NavAgentComponent, ParticleEmitterComponent,
+    PostProcessVolume, PrefabInstance, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
+    SequencePlayerRef, SkinnedMesh, SplineComponent, Sprite2D, Tag, TerrainComponent, Tilemap2D,
+    Transform, UiCanvasComponent, VirtualCamera, VoxelTerrainComponent, WasmScriptRef,
+    WorldPartitionComponent,
 };
 use crate::scene::{Scene, SceneError};
 use aether_core::{EntityGuid, FieldValue, Reflect};
@@ -92,6 +93,10 @@ pub struct SerializedEntity {
     pub fsm_ref: Option<FsmRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_canvas: Option<UiCanvasComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_script_ref: Option<WasmScriptRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_plugin_ref: Option<NativePluginRef>,
 }
 
 /// Serializable full scene document (`.aether.ron`).
@@ -309,6 +314,16 @@ fn extract_entity(scene: &Scene, entity: Entity) -> Option<SerializedEntity> {
             .get::<&UiCanvasComponent>(entity)
             .ok()
             .map(|c| (*c).clone()),
+        wasm_script_ref: scene
+            .world
+            .get::<&WasmScriptRef>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
+        native_plugin_ref: scene
+            .world
+            .get::<&NativePluginRef>(entity)
+            .ok()
+            .map(|c| (*c).clone()),
     })
 }
 
@@ -412,6 +427,12 @@ fn apply_entity_components(scene: &mut Scene, entity: Entity, record: Serialized
         let _ = scene.world.insert_one(entity, c);
     }
     if let Some(c) = record.ui_canvas {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.wasm_script_ref {
+        let _ = scene.world.insert_one(entity, c);
+    }
+    if let Some(c) = record.native_plugin_ref {
         let _ = scene.world.insert_one(entity, c);
     }
 }

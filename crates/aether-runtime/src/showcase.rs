@@ -8,6 +8,7 @@ use aether_ai::{bake_navmesh, BehaviorTreeAsset, FsmAsset, NavBuildConfig, NavMe
 use aether_animation::{AnimStateMachine, SequenceAsset};
 use aether_assets::{AssetId, AssetKind, AssetMeta, MeshData, BUILTIN_RIGGED_BIPED};
 use aether_core::{EntityGuid, FieldValue, InputMap};
+use aether_export::ExportConfig;
 use aether_fx::FxSystemAsset;
 use aether_material::MaterialGraph;
 use aether_render::ViewportCamera;
@@ -20,11 +21,12 @@ use aether_scene::{
     PostProcessVolume, PrefabData, PrimitiveKind, RhaiScriptRef, RigidBody2DDesc, RigidBody3DDesc,
     Scene, SequencePlayerRef, SerializedScene, SkinnedMesh, SplineComponent, Sprite2D, Tag,
     TerrainComponent, Tilemap2D, Transform, UiCanvasComponent, VirtualCamera,
-    VoxelTerrainComponent, WorldPartitionComponent,
+    VoxelTerrainComponent, WasmScriptRef, WorldPartitionComponent,
 };
 use aether_scripting::BlueprintGraph;
 use aether_terrain::{build_terrain_mesh, Spline3D, TerrainAsset};
 use aether_ui::UiDocument;
+use aether_wasm::demo_orbital_beacon_wat;
 use anyhow::{Context, Result};
 use glam::{Quat, Vec2, Vec3};
 use uuid::Uuid;
@@ -42,6 +44,7 @@ pub struct ShowcaseAssetPaths {
     pub blueprint_spin_bob: PathBuf,
     pub script_orbit_light: PathBuf,
     pub script_beacon_2d: PathBuf,
+    pub script_orbital_beacon_wat: PathBuf,
     pub prefab_crate: PathBuf,
     pub prefab_gold_crate_variant: PathBuf,
     pub matgraph_plasma_energy: PathBuf,
@@ -58,6 +61,7 @@ pub struct ShowcaseAssetPaths {
     pub fsm_npc_guardian: PathBuf,
     pub ui_world_hud: PathBuf,
     pub input_gameplay: PathBuf,
+    pub export_showcase_linux: PathBuf,
 }
 
 /// Deterministic UUID generator so exported showcase assets stay byte-stable across runs.
@@ -1897,6 +1901,43 @@ pub fn build_demo_world_scene() -> Scene {
         },
     );
 
+    // Sandboxed WASM orbital beacon hovering gracefully above the eastern ridge clearing.
+    let wasm_beacon = spawn_named(
+        &mut scene,
+        0x3041,
+        "WasmOrbitalBeacon",
+        Transform::from_pos_rot_scale(
+            Vec3::new(6.0, 5.5, -4.0),
+            Quat::IDENTITY,
+            Vec3::splat(0.65),
+        ),
+    );
+    let _ = scene.world.insert_one(
+        wasm_beacon,
+        MeshRenderer {
+            mesh: MeshSource::Primitive(PrimitiveKind::Sphere),
+            material: MaterialData {
+                base_color: [0.18, 0.85, 1.0, 1.0],
+                metallic: 0.35,
+                roughness: 0.16,
+                emissive: [0.35, 0.65, 1.0],
+                emissive_strength: 2.2,
+                ..Default::default()
+            },
+            cast_shadows: false,
+            visible: true,
+            use_meshlets: false,
+        },
+    );
+    let _ = scene.world.insert_one(
+        wasm_beacon,
+        WasmScriptRef {
+            path: "scripts/orbital_beacon.wat".to_string(),
+            enabled: true,
+            fuel_budget: 500_000,
+        },
+    );
+
     rebuild_scene_with_fresh_guids(scene)
 }
 
@@ -2082,6 +2123,7 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let blueprint_spin_bob = assets_root.join("blueprints/spin_and_bob.bp.ron");
     let script_orbit_light = assets_root.join("scripts/orbit_light.rhai");
     let script_beacon_2d = assets_root.join("scripts/beacon_2d.rhai");
+    let script_orbital_beacon_wat = assets_root.join("scripts/orbital_beacon.wat");
     let prefab_crate = assets_root.join("prefabs/physics_crate.prefab.ron");
     let prefab_gold_crate_variant = assets_root.join("prefabs/gold_crate_variant.prefab.ron");
     let matgraph_plasma_energy = assets_root.join("materials/plasma_energy.matgraph.ron");
@@ -2098,6 +2140,7 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     let fsm_npc_guardian = assets_root.join("ai/npc_guardian.fsm.ron");
     let ui_world_hud = assets_root.join("ui/world_hud.ui.ron");
     let input_gameplay = assets_root.join("input/gameplay.input.ron");
+    let export_showcase_linux = assets_root.join("export/showcase_linux.export.ron");
 
     let bp = BlueprintGraph::demo_spin_and_bob();
     bp.save_ron(&blueprint_spin_bob)
@@ -2201,6 +2244,16 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
     save_scene_deterministic(&sworld, &scene_world)?;
     write_asset_meta(&scene_world, 0x0107, AssetKind::Scene)?;
 
+    // M5 WASM script and multi-platform export preset assets.
+    write_text_file(&script_orbital_beacon_wat, demo_orbital_beacon_wat())?;
+    write_asset_meta(&script_orbital_beacon_wat, 0x0108, AssetKind::WasmScript)?;
+
+    let linux_export = ExportConfig::preset_showcase_linux();
+    let linux_export_ron = ron::ser::to_string_pretty(&linux_export, ron::ser::PrettyConfig::default())
+        .with_context(|| format!("serialize export preset {}", export_showcase_linux.display()))?;
+    write_text_file(&export_showcase_linux, &linux_export_ron)?;
+    write_asset_meta(&export_showcase_linux, 0x0109, AssetKind::ExportPreset)?;
+
     Ok(ShowcaseAssetPaths {
         scene_3d,
         scene_2d,
@@ -2208,6 +2261,7 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
         blueprint_spin_bob,
         script_orbit_light,
         script_beacon_2d,
+        script_orbital_beacon_wat,
         prefab_crate,
         prefab_gold_crate_variant,
         matgraph_plasma_energy,
@@ -2224,5 +2278,6 @@ pub fn write_showcase_assets(assets_root: &Path) -> Result<ShowcaseAssetPaths> {
         fsm_npc_guardian,
         ui_world_hud,
         input_gameplay,
+        export_showcase_linux,
     })
 }

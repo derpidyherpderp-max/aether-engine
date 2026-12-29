@@ -1,0 +1,16 @@
+(
+    app_name: "Aether Showcase",
+    app_id: "com.aether.showcase",
+    version: "0.1.0",
+    entry_scene: "scenes/showcase.aether.ron",
+    assets_dir: "assets",
+    output_dir: "exports/linux-x64",
+    target: LinuxX64,
+    profile: Release,
+    compression: FastLz4,
+    window_width: 1280,
+    window_height: 720,
+    fullscreen: false,
+    compile_binary: true,
+    include_debug_symbols: false,
+)

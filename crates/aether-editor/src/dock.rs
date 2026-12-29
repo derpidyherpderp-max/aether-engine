@@ -22,11 +22,13 @@ pub enum EditorTab {
     ContentBrowser,
     Console,
     Profiler,
+    Export,
+    Plugins,
 }
 
 impl EditorTab {
     #[cfg(test)]
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::Viewport,
         Self::Outliner,
         Self::Inspector,
@@ -44,6 +46,8 @@ impl EditorTab {
         Self::ContentBrowser,
         Self::Console,
         Self::Profiler,
+        Self::Export,
+        Self::Plugins,
     ];
 
     pub fn title(self) -> &'static str {
@@ -65,6 +69,8 @@ impl EditorTab {
             Self::ContentBrowser => "Content Browser",
             Self::Console => "Console",
             Self::Profiler => "Profiler",
+            Self::Export => "Export & Pak",
+            Self::Plugins => "Plugins & WASM",
         }
     }
 
@@ -88,6 +94,8 @@ impl EditorTab {
             "content" | "content-browser" | "contentbrowser" => Some(Self::ContentBrowser),
             "console" => Some(Self::Console),
             "profiler" => Some(Self::Profiler),
+            "export" | "pak" | "package" => Some(Self::Export),
+            "plugins" | "plugin" | "wasm" | "dylib" => Some(Self::Plugins),
             _ => None,
         }
     }
@@ -103,19 +111,21 @@ pub enum LayoutPreset {
     VfxLab,
     WorldBuilder,
     AiUiLab,
+    BuildAndProfile,
     Cinematics,
     BlueprintWorkspace,
     WideViewport,
 }
 
 impl LayoutPreset {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::DefaultStudio,
         Self::Mode2D,
         Self::ShaderStudio,
         Self::VfxLab,
         Self::WorldBuilder,
         Self::AiUiLab,
+        Self::BuildAndProfile,
         Self::Cinematics,
         Self::BlueprintWorkspace,
         Self::WideViewport,
@@ -129,6 +139,7 @@ impl LayoutPreset {
             Self::VfxLab => "VFX Lab",
             Self::WorldBuilder => "World Builder",
             Self::AiUiLab => "AI & UI Lab",
+            Self::BuildAndProfile => "Build & Profile",
             Self::Cinematics => "Cinematics",
             Self::BlueprintWorkspace => "Blueprint Workspace",
             Self::WideViewport => "Wide Viewport",
@@ -171,6 +182,8 @@ impl LayoutPreset {
                         EditorTab::AudioMixer,
                         EditorTab::Console,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ]
                 } else {
                     vec![
@@ -181,6 +194,8 @@ impl LayoutPreset {
                         EditorTab::AudioMixer,
                         EditorTab::Console,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ]
                 };
                 let [_top, _bottom] = tree.split_below(center, 0.66, bottom_tabs);
@@ -212,6 +227,8 @@ impl LayoutPreset {
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ],
                 );
                 let [_shader, _vp] = tree.split_right(top_row, 0.56, vec![EditorTab::Viewport]);
@@ -241,6 +258,8 @@ impl LayoutPreset {
                         EditorTab::AudioMixer,
                         EditorTab::Console,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ],
                 );
                 let [_fx, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
@@ -270,6 +289,8 @@ impl LayoutPreset {
                         EditorTab::AudioMixer,
                         EditorTab::Console,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ],
                 );
                 let [_terrain, _vp] = tree.split_right(top_row, 0.46, vec![EditorTab::Viewport]);
@@ -301,9 +322,41 @@ impl LayoutPreset {
                         EditorTab::AudioMixer,
                         EditorTab::Console,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ],
                 );
                 let [_lab, _vp] = tree.split_right(top_row, 0.50, vec![EditorTab::Viewport]);
+                state
+            }
+            Self::BuildAndProfile => {
+                // Side-by-side Export/Plugins + live Viewport, wide Profiler bottom dock, Inspector right.
+                let mut state = DockState::new(vec![EditorTab::Export, EditorTab::Plugins]);
+                let tree = state.main_surface_mut();
+                let [main_left, _inspector] =
+                    tree.split_right(NodeIndex::root(), 0.78, vec![EditorTab::Inspector]);
+                let [top_row, _bottom] = tree.split_below(
+                    main_left,
+                    0.56,
+                    vec![
+                        EditorTab::Profiler,
+                        EditorTab::ContentBrowser,
+                        EditorTab::Console,
+                        EditorTab::Outliner,
+                        EditorTab::ShaderGraph,
+                        EditorTab::AetherFx,
+                        EditorTab::Terrain,
+                        EditorTab::BehaviorTree,
+                        EditorTab::UiDesigner,
+                        EditorTab::InputMap,
+                        EditorTab::Blueprint,
+                        EditorTab::Script,
+                        EditorTab::Sequencer,
+                        EditorTab::Tilemap,
+                        EditorTab::AudioMixer,
+                    ],
+                );
+                let [_build_tabs, _vp] = tree.split_right(top_row, 0.58, vec![EditorTab::Viewport]);
                 state
             }
             Self::Cinematics => {
@@ -334,6 +387,8 @@ impl LayoutPreset {
                         EditorTab::Tilemap,
                         EditorTab::Console,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ],
                 );
                 state
@@ -366,6 +421,8 @@ impl LayoutPreset {
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ],
                 );
                 state
@@ -398,6 +455,8 @@ impl LayoutPreset {
                         EditorTab::Tilemap,
                         EditorTab::AudioMixer,
                         EditorTab::Profiler,
+                        EditorTab::Export,
+                        EditorTab::Plugins,
                     ],
                 );
                 state
@@ -426,9 +485,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn every_layout_preset_contains_all_seventeen_tabs_exactly_once() {
-        assert_eq!(EditorTab::ALL.len(), 17);
-        assert_eq!(LayoutPreset::ALL.len(), 9);
+    fn every_layout_preset_contains_all_nineteen_tabs_exactly_once() {
+        assert_eq!(EditorTab::ALL.len(), 19);
+        assert_eq!(LayoutPreset::ALL.len(), 10);
         for preset in LayoutPreset::ALL {
             let state = preset.build();
             let tabs: Vec<EditorTab> = state.iter_all_tabs().map(|(_, &t)| t).collect();
@@ -465,6 +524,8 @@ mod tests {
             EditorTab::Tilemap,
             EditorTab::AudioMixer,
             EditorTab::Blueprint,
+            EditorTab::Export,
+            EditorTab::Plugins,
         ] {
             assert!(focus_tab(&mut state, tab));
             let found = state.iter_all_tabs().find(|(_, &t)| t == tab);
@@ -498,6 +559,13 @@ mod tests {
         assert_eq!(EditorTab::from_cli_name("content"), Some(EditorTab::ContentBrowser));
         assert_eq!(EditorTab::from_cli_name("console"), Some(EditorTab::Console));
         assert_eq!(EditorTab::from_cli_name("profiler"), Some(EditorTab::Profiler));
+        assert_eq!(EditorTab::from_cli_name("export"), Some(EditorTab::Export));
+        assert_eq!(EditorTab::from_cli_name("pak"), Some(EditorTab::Export));
+        assert_eq!(EditorTab::from_cli_name("package"), Some(EditorTab::Export));
+        assert_eq!(EditorTab::from_cli_name("plugins"), Some(EditorTab::Plugins));
+        assert_eq!(EditorTab::from_cli_name("plugin"), Some(EditorTab::Plugins));
+        assert_eq!(EditorTab::from_cli_name("wasm"), Some(EditorTab::Plugins));
+        assert_eq!(EditorTab::from_cli_name("dylib"), Some(EditorTab::Plugins));
         assert_eq!(EditorTab::from_cli_name("unknown-panel"), None);
     }
 }

@@ -33,6 +33,26 @@ pub fn load_gltf_rigged(path: &Path) -> Result<RiggedModelData, AssetError> {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
+    Ok(build_rigged_model(&document, &buffers))
+}
+
+/// Loads a rigged model from an in-memory `.glb` or self-contained `.gltf` byte slice.
+pub fn load_gltf_rigged_from_bytes(
+    bytes: &[u8],
+    label: &Path,
+) -> Result<RiggedModelData, AssetError> {
+    let (document, buffers, _images) =
+        gltf::import_slice(bytes).map_err(|e| AssetError::Gltf {
+            path: label.to_path_buf(),
+            message: e.to_string(),
+        })?;
+    Ok(build_rigged_model(&document, &buffers))
+}
+
+fn build_rigged_model(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+) -> RiggedModelData {
 
     // Map child node index -> parent node index for hierarchy reconstruction.
     let mut parent_node_map: HashMap<usize, usize> = HashMap::new();
@@ -237,13 +257,13 @@ pub fn load_gltf_rigged(path: &Path) -> Result<RiggedModelData, AssetError> {
         }
     }
 
-    let clips = extract_gltf_animations(&document, &buffers, &skeleton, &node_to_joint);
+    let clips = extract_gltf_animations(document, buffers, &skeleton, &node_to_joint);
 
-    Ok(RiggedModelData {
+    RiggedModelData {
         meshes,
         skeleton,
         clips,
-    })
+    }
 }
 
 fn safe_normalize_quat(q: Quat) -> Quat {

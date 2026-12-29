@@ -28,6 +28,39 @@ pub fn load_texture(path: &Path, srgb: bool) -> Result<TextureData, AssetError> 
     })
 }
 
+/// Decodes an image buffer (PNG/JPEG/BMP/TGA) from memory into RGBA8 pixel bytes.
+pub fn load_texture_from_bytes(
+    bytes: &[u8],
+    label: &Path,
+    srgb: bool,
+) -> Result<TextureData, AssetError> {
+    let img = match image::load_from_memory(bytes) {
+        Ok(img) => img,
+        Err(first_err) => {
+            if let Ok(fmt) = image::ImageFormat::from_path(label) {
+                image::load_from_memory_with_format(bytes, fmt).map_err(|e| AssetError::Image {
+                    path: label.to_path_buf(),
+                    message: e.to_string(),
+                })?
+            } else {
+                return Err(AssetError::Image {
+                    path: label.to_path_buf(),
+                    message: first_err.to_string(),
+                });
+            }
+        }
+    };
+    let rgba_img = img.to_rgba8();
+    let width = rgba_img.width();
+    let height = rgba_img.height();
+    Ok(TextureData {
+        width,
+        height,
+        rgba: rgba_img.into_raw(),
+        srgb,
+    })
+}
+
 /// Creates a 1x1 opaque white sRGB fallback texture.
 pub fn white_1x1() -> TextureData {
     TextureData {

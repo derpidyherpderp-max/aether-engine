@@ -580,6 +580,7 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&first.blueprint_spin_bob).unwrap(),
         fs::read(&first.script_orbit_light).unwrap(),
         fs::read(&first.script_beacon_2d).unwrap(),
+        fs::read(&first.script_orbital_beacon_wat).unwrap(),
         fs::read(&first.prefab_crate).unwrap(),
         fs::read(&first.prefab_gold_crate_variant).unwrap(),
         fs::read(&first.matgraph_plasma_energy).unwrap(),
@@ -597,6 +598,7 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&first.fsm_npc_guardian).unwrap(),
         fs::read(&first.ui_world_hud).unwrap(),
         fs::read(&first.input_gameplay).unwrap(),
+        fs::read(&first.export_showcase_linux).unwrap(),
     ];
 
     let second = write_showcase_assets(&tmp.0).expect("second export");
@@ -606,6 +608,7 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&second.blueprint_spin_bob).unwrap(),
         fs::read(&second.script_orbit_light).unwrap(),
         fs::read(&second.script_beacon_2d).unwrap(),
+        fs::read(&second.script_orbital_beacon_wat).unwrap(),
         fs::read(&second.prefab_crate).unwrap(),
         fs::read(&second.prefab_gold_crate_variant).unwrap(),
         fs::read(&second.matgraph_plasma_energy).unwrap(),
@@ -623,8 +626,9 @@ fn write_showcase_assets_is_byte_deterministic() {
         fs::read(&second.fsm_npc_guardian).unwrap(),
         fs::read(&second.ui_world_hud).unwrap(),
         fs::read(&second.input_gameplay).unwrap(),
+        fs::read(&second.export_showcase_linux).unwrap(),
     ];
-    assert_eq!(first_bytes.len(), 22);
+    assert_eq!(first_bytes.len(), 24);
     for (idx, (a, b)) in first_bytes.iter().zip(second_bytes.iter()).enumerate() {
         assert_eq!(a, b, "exported showcase asset #{idx} was not byte-deterministic");
     }

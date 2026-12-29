@@ -1,0 +1,14 @@
+[package]
+name = "aether-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-scripting.workspace = true
+libloading.workspace = true
+glam.workspace = true
+serde.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

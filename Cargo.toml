@@ -15,8 +15,13 @@ members = [
     "crates/aether-terrain",
     "crates/aether-ai",
     "crates/aether-ui",
+    "crates/aether-pak",
+    "crates/aether-plugin",
+    "crates/aether-wasm",
+    "crates/aether-export",
     "crates/aether-editor",
     "crates/aether-runtime",
+    "examples/gameplay-plugin",
 ]
 
 [workspace.package]
@@ -40,6 +45,10 @@ aether-fx = { path = "crates/aether-fx" }
 aether-terrain = { path = "crates/aether-terrain" }
 aether-ai = { path = "crates/aether-ai" }
 aether-ui = { path = "crates/aether-ui" }
+aether-pak = { path = "crates/aether-pak" }
+aether-plugin = { path = "crates/aether-plugin" }
+aether-wasm = { path = "crates/aether-wasm" }
+aether-export = { path = "crates/aether-export" }
 
 # Graphics, Windowing & Studio UI (aligned to egui-wgpu 0.38.1 -> wgpu ^30.0)
 wgpu = "30.0.2"
@@ -64,15 +73,20 @@ rapier3d = { version = "0.36.1", features = ["serde-serialize"] }
 rapier2d = { version = "0.36.1", features = ["serde-serialize"] }
 nalgebra = "0.35.0"
 
-# Scripting & Audio
+# Scripting, Plugins, WASM & Audio
 rhai = { version = "1.28.0", features = ["sync", "serde"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
+libloading = "0.8.9"
 kira = "0.12.6"
 
-# Assets & Serialization
+# Assets, Compression & Serialization
 gltf = "1.4.1"
 tobj = "4.0.5"
 meshopt = "0.7.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
+lz4_flex = "1.0.1"
+flate2 = "1.2.0"
+crc32fast = "1.5.6"
 serde = { version = "1.0.230", features = ["derive"] }
 ron = "0.12.3"
 notify = "9.0.1"

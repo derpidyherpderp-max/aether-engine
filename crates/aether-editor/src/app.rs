@@ -9,10 +9,12 @@ use crate::blueprint_panel;
 use crate::console_panel;
 use crate::content_panel;
 use crate::dock::EditorTab;
+use crate::export_panel;
 use crate::fx_panel;
 use crate::input_panel;
 use crate::inspector_panel;
 use crate::outliner_panel;
+use crate::plugins_panel;
 use crate::profiler_panel;
 use crate::script_panel;
 use crate::sequencer_panel;
@@ -59,6 +61,8 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::ContentBrowser => content_panel::show(self.app, ui),
             EditorTab::Console => console_panel::show(self.app, ui),
             EditorTab::Profiler => profiler_panel::show(self.app, ui),
+            EditorTab::Export => export_panel::show(self.app, ui),
+            EditorTab::Plugins => plugins_panel::show(self.app, ui),
         }
     }
 
@@ -84,7 +88,9 @@ impl TabViewer for EditorTabViewer<'_> {
             | EditorTab::Console
             | EditorTab::Outliner
             | EditorTab::Inspector
-            | EditorTab::Profiler => [false, false],
+            | EditorTab::Profiler
+            | EditorTab::Export
+            | EditorTab::Plugins => [false, false],
         }
     }
 }

@@ -8,6 +8,7 @@ mod console_panel;
 mod content_panel;
 mod default_scene;
 mod dock;
+mod export_panel;
 mod fx_panel;
 mod gizmo;
 mod gpu_bridge;
@@ -15,6 +16,7 @@ mod host_bridge;
 mod input_panel;
 mod inspector_panel;
 mod outliner_panel;
+mod plugins_panel;
 mod profiler_panel;
 mod script_panel;
 mod sequencer_panel;
@@ -109,7 +111,7 @@ where
                     .ok_or_else(|| anyhow::anyhow!("--focus-tab requires a tab name"))?;
                 let tab = EditorTab::from_cli_name(&name).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|terrain|world|ai|bt|navmesh|ui|hud|input|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|outliner|inspector)"
+                        "unknown tab '{name}' (expected: viewport|shader-graph|fx|terrain|world|ai|bt|navmesh|ui|hud|input|sequencer|tilemap|audio-mixer|blueprint|script|content|console|profiler|export|pak|package|plugins|plugin|wasm|dylib|outliner|inspector)"
                     )
                 })?;
                 focus_tab = Some(tab);
@@ -225,6 +227,13 @@ mod tests {
         assert_eq!(parse_args_from(["--focus-tab", "ui-designer"]).unwrap().focus_tab, Some(EditorTab::UiDesigner));
         assert_eq!(parse_args_from(["--focus-tab", "hud"]).unwrap().focus_tab, Some(EditorTab::UiDesigner));
         assert_eq!(parse_args_from(["--focus-tab", "input-map"]).unwrap().focus_tab, Some(EditorTab::InputMap));
+        assert_eq!(parse_args_from(["--focus-tab", "export"]).unwrap().focus_tab, Some(EditorTab::Export));
+        assert_eq!(parse_args_from(["--focus-tab", "pak"]).unwrap().focus_tab, Some(EditorTab::Export));
+        assert_eq!(parse_args_from(["--focus-tab", "package"]).unwrap().focus_tab, Some(EditorTab::Export));
+        assert_eq!(parse_args_from(["--focus-tab", "plugins"]).unwrap().focus_tab, Some(EditorTab::Plugins));
+        assert_eq!(parse_args_from(["--focus-tab", "plugin"]).unwrap().focus_tab, Some(EditorTab::Plugins));
+        assert_eq!(parse_args_from(["--focus-tab", "wasm"]).unwrap().focus_tab, Some(EditorTab::Plugins));
+        assert_eq!(parse_args_from(["--focus-tab", "dylib"]).unwrap().focus_tab, Some(EditorTab::Plugins));
 
         assert!(parse_args_from(["--focus-tab", "does-not-exist"]).is_err());
         assert!(parse_args_from(["--focus-tab"]).is_err());

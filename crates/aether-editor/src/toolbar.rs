@@ -45,6 +45,10 @@ pub fn show_menu_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
                 app.save_scene();
                 ui.close();
             }
+            if ui.button("Export Project...").clicked() {
+                crate::dock::focus_tab(&mut app.dock_state, crate::dock::EditorTab::Export);
+                ui.close();
+            }
             ui.separator();
             if ui.button("Exit").clicked() {
                 app.should_exit = true;
@@ -155,6 +159,10 @@ pub fn show_menu_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
             if ui.button("FX Emitter").clicked() {
                 app.spawn_fx_emitter();
+                ui.close();
+            }
+            if ui.button("WASM Orbital Beacon").clicked() {
+                app.spawn_wasm_beacon();
                 ui.close();
             }
         });
